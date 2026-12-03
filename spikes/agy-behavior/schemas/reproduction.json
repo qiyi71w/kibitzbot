@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "properties": {
+    "reproduced": {"type": "boolean"},
+    "summary": {"type": "string"},
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string"},
+          "exit_code": {"type": "integer"},
+          "output_excerpt": {"type": "string"}
+        },
+        "required": ["command", "exit_code", "output_excerpt"]
+      }
+    },
+    "observed": {"type": "string"},
+    "expected": {"type": "string"},
+    "suspected_location": {"type": "array", "items": {"type": "string"}},
+    "unable_reason": {"type": "string"}
+  },
+  "required": ["reproduced", "summary", "commands", "observed", "expected", "suspected_location", "unable_reason"]
+}

@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "primary": {"type": "string", "enum": ["bug", "documentation", "enhancement", "proposal", "question", "wontfix", "invalid", "duplicate"]},
+    "rationale": {"type": "string"},
+    "duplicate_of": {"type": "integer"},
+    "priority": {"type": "string", "enum": ["p0", "p1", "p2", "p3", "none"]},
+    "needs_reproduction": {"type": "boolean"},
+    "reproduction_plan": {"type": "string"},
+    "reply_language": {"type": "string"},
+    "code_refs": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["primary", "rationale", "duplicate_of", "priority", "needs_reproduction", "reproduction_plan", "reply_language", "code_refs"]
+}
