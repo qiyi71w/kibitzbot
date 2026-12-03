@@ -52,6 +52,10 @@ _Avoid_: 预览、草案、pending comment
 在指定的历史代码版本上对已关闭的 issue 重新分诊，以该 issue 的真实结局作为评分标准。
 _Avoid_: 回测、benchmark
 
+**Quota reserve**:
+Harness 账号的每个额度窗口里留给账号所有者本人使用的部分，按距下次重置的时间等比例缩小；bot 的非必要运行不能占用它。
+_Avoid_: 阈值、额度线
+
 ## 分诊
 
 **Classification**:
