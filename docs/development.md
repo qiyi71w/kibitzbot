@@ -1,0 +1,87 @@
+# 开发与测试
+
+## 环境
+
+- Python 3.12，依赖由 [uv](https://docs.astral.sh/uv/) 管理。
+- 安装依赖：`uv sync`。命令行入口是 `uv run kibitz`。
+
+## 项目布局
+
+| 路径 | 内容 |
+|---|---|
+| `src/kibitzbot/context.py` | 运行上下文 `RunContext`（live / replay） |
+| `src/kibitzbot/profile.py` | Project profile 数据模型 |
+| `src/kibitzbot/verdict.py` | 三种 Verdict 的数据类、JSON Schema 与解析 |
+| `src/kibitzbot/harness/` | Harness 接缝 `run_phase` / `PhaseResult`，`agy.py` 是 agy 的实现 |
+| `src/kibitzbot/runner.py` | Phase runner 接缝 `run` / `PhaseOutcome` |
+| `src/kibitzbot/prompts/` | 各阶段提示词模板 |
+| `src/kibitzbot/testing/` | 两种 fake |
+| `tests/fixtures/agy/` | Harness fake 回放的 agy 录制片段及其[来源说明](../tests/fixtures/agy/README.md) |
+
+## 检查
+
+```bash
+uv run ruff check
+uv run ruff format --check
+uv run pytest
+```
+
+`pytest` 默认只跑 fixture 测试，不启动真实的 agy，也不需要任何凭据。CI 在每个 pull request 上执行这三条命令。
+
+## 两种 fake
+
+两者测不同的层，不能互相替代。
+
+**Harness fake**（`kibitzbot.testing.fake_agy`）是一个代替 `agy` 的进程，回放一次录制好的 agy 运行：stdout、stderr 和日志片段。把它作为 `agy_command` 交给 `AgyHarness`，测的是 adapter 本身：参数怎么拼、输出怎么解析、Soft denial 和登录失效怎么判定、用量差值怎么算。
+
+```python
+from kibitzbot.harness.agy import AgyHarness
+from kibitzbot.testing.fake_agy import fake_agy_command
+
+harness = AgyHarness(
+    home=tmp_path / "home",
+    log_dir=tmp_path / "logs",
+    agy_command=fake_agy_command(Path("tests/fixtures/agy/soft-deny-default-mode")),
+)
+```
+
+新增录制时，在 `tests/fixtures/agy/` 下建一个目录，放 `stdout`、`stderr`、可选的 `agy.log` 和 `meta.json`（`exit_code`，可选 `delay_seconds`）。agy 的原始输出和日志含账号邮箱与本机路径，入库前必须去敏，并在来源说明里写明来源和条件。
+
+**工作流 fake runner**（`kibitzbot.testing.fake_runner.FakePhaseRunner`）实现 Phase runner 接口，按顺序回放预先写好的 `PhaseOutcome`，供 Phase runner 之上的代码（工作流、触发、写入）测试使用。每一项写明期望的阶段；被调用的阶段不符或脚本用完时，测试失败。`succeeded`、`audit_failed`、`failed` 分别构造成功、核查不通过（Verdict 降级为 `not_reproduced`）和阶段失败三类结果。示例见 `tests/test_fake_runner.py`。
+
+```python
+runner = FakePhaseRunner(
+    [
+        (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+        (Phase.REPRODUCTION, audit_failed(reproduction_verdict())),
+    ]
+)
+```
+
+判断阶段是否失败只看 `PhaseOutcome.error_kind`；核查不通过不算失败。
+
+## 真实 Harness 测试
+
+`tests/test_real_agy.py` 启动本机真实的 agy，默认跳过。三个用例：
+
+1. 在一个合成的小仓库上做 Classification，得到符合 schema 的 Verdict（消耗额度）；
+2. 让 agent 执行一条需要审批的命令，结果被识别为 `soft_denied`（消耗少量额度）；
+3. HOME 里没有凭据时返回 `auth_failed`（不消耗额度；agy 会先等待浏览器登录约 60 秒）。
+
+```bash
+KIBITZ_REAL_AGY=1 \
+KIBITZ_AGY_CREDENTIAL="$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
+KIBITZ_REAL_AGY_DIR="$HOME/kibitz-real-agy" \
+uv run pytest -s tests/test_real_agy.py
+```
+
+| 变量 | 作用 |
+|---|---|
+| `KIBITZ_REAL_AGY=1` | 开启真实测试 |
+| `KIBITZ_AGY_BIN` | agy 可执行文件，默认取 `PATH` 中的 `agy` |
+| `KIBITZ_AGY_CREDENTIAL` | 已登录的 agy 凭据文件；每个用例把它复制进一个全新的 HOME，原文件不会被修改 |
+| `KIBITZ_REAL_AGY_DIR` | 存放 HOME、工作区、agy 日志和原始输出的目录，默认是 pytest 的临时目录 |
+
+每个用例只启动一个 `agy -p` 进程；用 `-k` 可以只跑其中一个。agy 已登录时可以先用 `agy usage --json` 确认额度，这个命令不消耗额度。`KIBITZ_REAL_AGY_DIR` 里的 agy 日志含账号邮箱，凭据副本也在其中，不要放进仓库。
+
+真实测试使用 adapter 的默认 settings，只把 agy 固定在 default 模式，用于隔离诊断，不是处理不可信仓库的配置。
