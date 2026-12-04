@@ -76,6 +76,23 @@ def first_parent(source: Path, commit: str) -> str:
         raise ReplayCloneError(f"{commit} has no parent") from None
 
 
+def pull_request_commits(source: Path, merge: str) -> tuple[tuple[str, int], ...]:
+    """The commits only the pull request merged at ``merge`` brings (``rev-list
+    <merge>^1..<merge>``, ``merge`` included), each with the length of the shortest prefix
+    (at least 7) that names it unambiguously in ``source``."""
+    listed = _git(
+        source,
+        "rev-list",
+        "--no-commit-header",
+        "--abbrev=7",
+        "--format=%H %h",
+        f"{merge}^1..{merge}",
+    )
+    return tuple(
+        (commit, len(short)) for commit, short in (line.split() for line in listed.splitlines())
+    )
+
+
 def build_restricted_clone(source: Path, commit: str, dest: Path) -> dict[str, Any]:
     """Create ``dest`` as the restricted clone of ``source`` at ``commit`` and return what
     ``check_restricted_clone`` found. ``dest`` must not exist."""

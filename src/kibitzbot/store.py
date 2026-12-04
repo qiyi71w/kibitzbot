@@ -195,6 +195,7 @@ CREATE TABLE IF NOT EXISTS replay_samples (
     fix_pr INTEGER,
     merge_commit TEXT,
     pre_fix_commit TEXT,
+    pr_commits TEXT,
     excluded TEXT,
     selected_at TEXT NOT NULL,
     PRIMARY KEY (repo, number)
@@ -222,6 +223,9 @@ _JOB_COLUMNS = {
     "pinned_commit": "TEXT",
 }
 """Job columns added after the first release, added to older databases on open."""
+
+_REPLAY_SAMPLE_COLUMNS = {"pr_commits": "TEXT"}
+"""Replay sample columns added after the first release, added to older databases on open."""
 
 
 class Lane(StrEnum):
@@ -424,6 +428,10 @@ class ReplaySample:
     """The fix's merge commit: the post-fix version."""
     pre_fix_commit: str | None
     """First parent of ``merge_commit``: the pre-fix version."""
+    pr_commits: tuple[tuple[str, int], ...]
+    """The commits only the fix pull request brings (``rev-list <merge>^1..<merge>``, the
+    merge commit included), each with the length of its shortest unambiguous prefix in the
+    source clone; empty for a sample selected before they were recorded."""
     excluded: str | None
     """Why the sample is not run; ``None`` when it is runnable."""
     selected_at: datetime
@@ -449,7 +457,11 @@ class Store:
         self._local = threading.local()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn().executescript(_SCHEMA)
-        for table, added in (("jobs", _JOB_COLUMNS), ("issues", _ISSUE_COLUMNS)):
+        for table, added in (
+            ("jobs", _JOB_COLUMNS),
+            ("issues", _ISSUE_COLUMNS),
+            ("replay_samples", _REPLAY_SAMPLE_COLUMNS),
+        ):
             columns = {r["name"] for r in self._conn().execute(f"PRAGMA table_info({table})")}
             for name, kind in added.items():
                 if name not in columns:
@@ -1224,7 +1236,8 @@ class Store:
         self._exec(
             "INSERT OR REPLACE INTO replay_samples (repo, number, title, body, author,"
             " created_at, labels, filed_labels, fix_pr, merge_commit, pre_fix_commit,"
-            " excluded, selected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " pr_commits, excluded, selected_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 sample.repo,
                 sample.number,
@@ -1237,6 +1250,7 @@ class Store:
                 sample.fix_pr,
                 sample.merge_commit,
                 sample.pre_fix_commit,
+                json.dumps(sample.pr_commits),
                 sample.excluded,
                 _ts(sample.selected_at),
             ),
@@ -1426,6 +1440,9 @@ def _sample(r: sqlite3.Row) -> ReplaySample:
         fix_pr=r["fix_pr"],
         merge_commit=r["merge_commit"],
         pre_fix_commit=r["pre_fix_commit"],
+        pr_commits=tuple(
+            (commit, shortest) for commit, shortest in json.loads(r["pr_commits"] or "[]")
+        ),
         excluded=r["excluded"],
         selected_at=_dt(r["selected_at"]),
     )

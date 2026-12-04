@@ -84,8 +84,10 @@ class History:
     base: str
     pre_fix: str
     """main just before the merge: the merge commit's first parent."""
+    fix_first: str
+    """The fix branch's first commit (inside the pull request, not its tip)."""
     fix: str
-    """The fix branch's commit (second parent)."""
+    """The fix branch's last commit (second parent)."""
     merge: str
     later: str
     """After the fix, tagged and on another branch too."""
@@ -104,6 +106,10 @@ def history(env: Env) -> History:
     git("-C", str(repo), "commit", "-q", "-m", "base")
     base = git("-C", str(repo), "rev-parse", "HEAD")
     git("-C", str(repo), "checkout", "-q", "-b", "fix-mean")
+    (repo / "test_calc.py").write_text("assert mean([2, 4]) == 3\n")
+    git("-C", str(repo), "add", ".")
+    git("-C", str(repo), "commit", "-q", "-m", "test mean")
+    fix_first = git("-C", str(repo), "rev-parse", "HEAD")
     (repo / "calc.py").write_text("def mean(v):\n    return sum(v) / len(v)\n")
     git("-C", str(repo), "commit", "-q", "-am", "fix mean")
     fix = git("-C", str(repo), "rev-parse", "HEAD")
@@ -125,7 +131,7 @@ def history(env: Env) -> History:
     git("-C", str(repo), "commit", "-q", "-am", "hotfix")
     side = git("-C", str(repo), "rev-parse", "HEAD")
     git("-C", str(repo), "checkout", "-q", "main")
-    return History(repo, base, pre_fix, fix, merge, later, side)
+    return History(repo, base, pre_fix, fix_first, fix, merge, later, side)
 
 
 # Issue index ----------------------------------------------------------------------------
@@ -432,7 +438,7 @@ def test_restricted_clone_holds_the_commit_and_its_ancestors_only(
         history.base,
         history.pre_fix,
     }
-    for later in (history.fix, history.merge, history.later, history.side):
+    for later in (history.fix_first, history.fix, history.merge, history.later, history.side):
         assert (
             subprocess.run(
                 ["git", "-C", str(clone), "cat-file", "-e", later], capture_output=True
@@ -613,7 +619,7 @@ def test_both_versions_and_the_rerun_work_from_the_restricted_clone_and_write_no
     pool = env.tmp / "clones" / "example" / "widgets"
     # Every worktree came from the job's restricted clone, cut at the job's commit.
     ancestors_pre = {history.base, history.pre_fix}
-    ancestors_post = {history.base, history.pre_fix, history.fix, history.merge}
+    ancestors_post = {history.base, history.pre_fix, history.fix_first, history.fix, history.merge}
     assert [(str(s.ctx.source), s.ctx.commit, seen) for s, seen in backend.opened] == [
         (pre_clone, history.pre_fix, ancestors_pre),
         (pre_clone, history.pre_fix, ancestors_pre),
@@ -906,6 +912,11 @@ def test_agreement_is_judged_in_label_space(
 
 
 MERGE = "1234567890abcdef1234567890abcdef12345678"
+SECOND_PARENT = "abcdef0123456789abcdef0123456789abcdef01"
+INSIDE = "fedcba9876543210fedcba9876543210fedcba98"
+"""A commit inside the pull request whose 7- and 8-digit prefixes are ambiguous in the
+repository: 9 digits name it."""
+PR_COMMITS = ((MERGE, 7), (SECOND_PARENT, 7), (INSIDE, 9))
 
 
 @pytest.mark.parametrize(
@@ -925,13 +936,60 @@ MERGE = "1234567890abcdef1234567890abcdef12345678"
         ("other/repo#6", False),
         ("https://github.com/other/repo/pull/6", False),
         ("123456", False),  # too short for a commit, and not the PR
-        ("abcdef1", False),
+        ("abcdef2", False),
+        # Commits only the pull request brings: full id or an unambiguous prefix.
+        (SECOND_PARENT, True),
+        ("fixed in abcdef0", True),
+        ("https://github.com/example/widgets/commit/abcdef0123", True),
+        ("fedcba987", True),
+        ("fedcba98", False),  # ambiguous prefix
+        ("fedcba9", False),  # ambiguous prefix
+        ("https://github.com/other/repo/commit/abcdef0", False),
     ],
 )
-def test_fixed_in_must_name_the_fix_pull_request_or_its_merge_commit(
+def test_fixed_in_must_name_the_fix_pull_request_its_merge_commit_or_its_own_commits(
     fixed_in: str, expected: bool
 ) -> None:
-    assert names_fix(fixed_in, TARGET, FIX_PR, MERGE) is expected
+    assert names_fix(fixed_in, TARGET, FIX_PR, MERGE, PR_COMMITS) is expected
+
+
+def test_fixed_in_recognizes_commits_inside_the_pull_request_but_not_before_it(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    sample = select_sample(
+        IssueIndex(IndexStore(env.db)), _sources(env), TARGET, ISSUE, env.clock.now
+    )
+    env.store.save_replay_sample(sample)
+    sample = env.store.replay_sample(TARGET, ISSUE)
+    assert sample is not None
+    shortest = {
+        commit: len(git("-C", str(history.origin), "rev-parse", "--short=7", commit))
+        for commit in (history.merge, history.fix, history.fix_first)
+    }
+    assert dict(sample.pr_commits) == shortest
+
+    def recognized(fixed_in: str) -> bool:
+        return names_fix(
+            fixed_in,
+            TARGET,
+            FIX_PR,
+            sample.merge_commit or "",
+            sample.pr_commits,
+        )
+
+    # The second parent and an intermediate commit of the pull request.
+    for commit in (history.fix, history.fix_first):
+        assert recognized(commit)
+        assert recognized(f"fixed in {commit[: shortest[commit]]}")
+    # The pull request and its merge commit, as before.
+    assert recognized("#6")
+    assert recognized(history.merge[:7])
+    # The first parent and anything earlier or later is not the fix.
+    for commit in (history.pre_fix, history.base, history.later, history.side):
+        assert not recognized(commit)
+    # A commit that does not exist.
+    assert not recognized("0000000deadbeef")
 
 
 def test_report_scores_each_metric_and_lists_what_it_does_not_count(
@@ -952,8 +1010,8 @@ def test_report_scores_each_metric_and_lists_what_it_does_not_count(
             # #5 pre-fix: bug (agrees), reproduced and audited.
             (Phase.CLASSIFICATION, succeeded(classification_verdict())),
             (Phase.REPRODUCTION, succeeded(reproduced, audit=AuditStatus.PASSED)),
-            # #5 post-fix: bug, names the fix.
-            (Phase.CLASSIFICATION, succeeded(replace(NO_REPRO, fixed_in="#6"))),
+            # #5 post-fix: bug, names a commit inside the fix pull request.
+            (Phase.CLASSIFICATION, succeeded(replace(NO_REPRO, fixed_in=history.fix_first))),
             # #8 pre-fix: duplicate (a misjudgment; no mapped actual label: not counted).
             (
                 Phase.CLASSIFICATION,

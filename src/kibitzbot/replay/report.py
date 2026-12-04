@@ -10,8 +10,9 @@ Each sample is scored on its latest finished job of each version:
   not scored for agreement.
 - **Pre-fix duplicate misjudgments**: every sample has a fix, so any pre-fix ``duplicate``
   Classification is a misjudgment.
-- **Post-fix "fixed" recognition**: ``fixed_in`` names the sample's fix pull request or its
-  merge commit.
+- **Post-fix "fixed" recognition**: ``fixed_in`` names the sample's fix pull request, its
+  merge commit, or a commit only that pull request brings (``rev-list <merge>^1..<merge>``)
+  by full id or a prefix the source clone resolves unambiguously.
 - **Reproduction confirmed** (reference only): pre-fix Reproductions with outcome
   ``reproduced`` and a passed audit, of those that ran.
 
@@ -62,13 +63,27 @@ _PR_WORD = re.compile(r"\b(?:PR|pull request)\s*#?\s*(\d+)\b", re.IGNORECASE)
 _HEX = re.compile(r"\b[0-9a-f]{7,64}\b", re.IGNORECASE)
 
 
-def names_fix(fixed_in: str, repo: str, fix_pr: int, merge_commit: str) -> bool:
-    """Whether ``fixed_in`` points at pull request ``fix_pr`` of ``repo`` or at
-    ``merge_commit`` (a prefix of at least 7 hex digits)."""
+def names_fix(
+    fixed_in: str,
+    repo: str,
+    fix_pr: int,
+    merge_commit: str,
+    pr_commits: Sequence[tuple[str, int]],
+) -> bool:
+    """Whether ``fixed_in`` points at pull request ``fix_pr`` of ``repo``, at
+    ``merge_commit`` (a prefix of at least 7 hex digits), or at one of ``pr_commits``: the
+    commits the pull request alone brings, each with the shortest prefix that names it
+    unambiguously (a shorter prefix is ambiguous and does not count)."""
     text = fixed_in.strip()
     if not text:
         return False
     merge = merge_commit.casefold()
+
+    def names_commit(prefix: str) -> bool:
+        prefix = prefix.casefold()
+        return (len(prefix) >= 7 and merge.startswith(prefix)) or any(
+            len(prefix) >= shortest and commit.startswith(prefix) for commit, shortest in pr_commits
+        )
 
     def same_repo(name: str | None) -> bool:
         return name is None or name.casefold() == repo.casefold()
@@ -78,7 +93,7 @@ def names_fix(fixed_in: str, repo: str, fix_pr: int, merge_commit: str) -> bool:
             continue
         if match.group(2).casefold() == "pull" and match.group(3) == str(fix_pr):
             return True
-        if match.group(2).casefold() == "commit" and merge.startswith(match.group(3).casefold()):
+        if match.group(2).casefold() == "commit" and names_commit(match.group(3)):
             return True
     without_urls = _URL.sub(" ", text)
     for match in _REF.finditer(without_urls):
@@ -86,7 +101,7 @@ def names_fix(fixed_in: str, repo: str, fix_pr: int, merge_commit: str) -> bool:
             return True
     if any(int(m.group(1)) == fix_pr for m in _PR_WORD.finditer(without_urls)):
         return True
-    if any(merge.startswith(m.group().casefold()) for m in _HEX.finditer(without_urls)):
+    if any(names_commit(m.group()) for m in _HEX.finditer(without_urls)):
         return True
     return text.lstrip("#").isdigit() and int(text.lstrip("#")) == fix_pr
 
@@ -145,7 +160,13 @@ def score_job(store: Store, sample: ReplaySample, job: Job, profile: ProjectProf
         ),
         fixed_in=fixed_in,
         fixed_recognized=(
-            names_fix(fixed_in, sample.repo, sample.fix_pr or 0, sample.merge_commit or "")
+            names_fix(
+                fixed_in,
+                sample.repo,
+                sample.fix_pr or 0,
+                sample.merge_commit or "",
+                sample.pr_commits,
+            )
             if primary and not pre
             else None
         ),

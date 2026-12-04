@@ -10,7 +10,8 @@ with its default branch:
   else one linked in the Development sidebar. A cross-reference alone is not a fix. Two or
   more at the deciding level make the sample ambiguous;
 - post-fix = the pull request's merge commit, pre-fix = that commit's first parent; a merge
-  commit outside the default branch's history excludes the sample;
+  commit outside the default branch's history excludes the sample; the commits only the
+  pull request brings (``rev-list <merge>^1..<merge>``) are recorded for scoring ``fixed_in``;
 - the issue's title and body are rebuilt as filed (cut off at its creation time); when the
   index withholds the body, the sample is excluded and listed, never run.
 """
@@ -28,6 +29,7 @@ from kibitzbot.replay.clone import (
     SourceClones,
     first_parent,
     on_branch,
+    pull_request_commits,
     resolve,
 )
 from kibitzbot.store import ReplaySample
@@ -58,6 +60,7 @@ def select_sample(
         fix_pr=None,
         merge_commit=None,
         pre_fix_commit=None,
+        pr_commits=(),
         excluded=None,
         selected_at=now,
     )
@@ -88,7 +91,12 @@ def select_sample(
         pre_fix = first_parent(source, merge)
     except ReplayCloneError as exc:
         return exclude(f"fix pull request #{pr}: {exc}")
-    sample = replace(sample, merge_commit=merge, pre_fix_commit=pre_fix)
+    sample = replace(
+        sample,
+        merge_commit=merge,
+        pre_fix_commit=pre_fix,
+        pr_commits=pull_request_commits(source, merge),
+    )
     if filed.body is None:
         return exclude("the issue text as filed cannot be rebuilt (withheld by the issue index)")
     return sample
@@ -131,6 +139,7 @@ def _excluded(repo: str, number: int, now: datetime, reason: str) -> ReplaySampl
         fix_pr=None,
         merge_commit=None,
         pre_fix_commit=None,
+        pr_commits=(),
         excluded=reason,
         selected_at=now,
     )
