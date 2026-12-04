@@ -46,6 +46,7 @@ from kibitzbot.quota_guard import decision as quota_decision
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.replay import ReplaySetup
 from kibitzbot.replay.clone import clone_pool_sources
+from kibitzbot.replay.report import is_failure, latest_result
 from kibitzbot.replay.samples import select_sample
 from kibitzbot.replay.workflow import ReplayWorkflow
 from kibitzbot.retention import RetentionPolicy, RetentionSweeper
@@ -333,10 +334,12 @@ class Orchestrator:
         self, repo: str, number: int, *, again: bool = False
     ) -> tuple[ReplaySample, list[int]]:
         """Select the issue as a Replay sample and queue its pre-fix and post-fix jobs in
-        the Replay lane; a version already replayed without failure on the same commit is
-        skipped unless ``again``. Results and queued jobs of an earlier selection on other
-        commits (another fix) are not reused. An excluded sample is stored, so the report
-        lists it, but not queued."""
+        the Replay lane. A version whose result on its commit (the latest job that ran
+        there, as the report scores it) did not fail is skipped unless ``again``; one whose
+        latest result failed is queued again. Results and queued jobs of an earlier
+        selection on other commits (another fix) are not reused, nor are jobs superseded
+        before they ran. An excluded sample is stored, so the report lists it, but not
+        queued."""
         setup = self._replay_setup
         if setup is None:
             raise ValueError("Replay is not configured")
@@ -350,16 +353,10 @@ class Orchestrator:
             self.store.save_replay_sample(sample)
             if sample.excluded is not None:
                 return sample, queued
-            earlier = self.store.replay_jobs(profile.repo, number)
             for kind in (JobKind.REPLAY_PRE_FIX, JobKind.REPLAY_POST_FIX):
                 commit = sample.commit_for(kind)
-                replayed = any(
-                    job.kind is kind
-                    and job.status is JobStatus.DONE
-                    and not (job.result or "").startswith("failed")
-                    and self.store.replay_job(job.id).commit == commit
-                    for job in earlier
-                )
+                result = latest_result(self.store, sample, kind)
+                replayed = result is not None and not is_failure(result)
                 if commit is not None and (again or not replayed):
                     queued.append(
                         self.store.enqueue_replay(kind, profile.repo, number, commit, now)

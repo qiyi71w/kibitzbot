@@ -1,7 +1,8 @@
 """Replay scoring and ``replay report``.
 
-Each sample is scored on its latest finished job of each version on the sample's commits
-(a job run for an earlier selection with another fix is listed, not scored):
+Each sample is scored on its result for each version, ``latest_result``: the latest
+finished job on the sample's commit for that version. A job run for an earlier selection
+with another fix, or superseded before it ran, is listed, not scored:
 
 - **Classification agreement**, pre-fix runs only, in label space: the predicted
   Classification maps through the profile's ``label_map`` to a label, which agrees when it
@@ -162,9 +163,7 @@ def score_job(store: Store, sample: ReplaySample, job: Job, profile: ProjectProf
     fixed_in = classification.verdict.get("fixed_in", "") if _ok(classification) else ""
     pre = job.kind is JobKind.REPLAY_PRE_FIX
     outcome = ReproductionOutcome(reproduction.verdict["outcome"]) if _ok(reproduction) else None
-    error = None
-    if job.result and job.result.startswith("failed"):
-        error = job.result
+    error = job.result if is_failure(job) else None
     return JobScore(
         job=job,
         runs=runs,
@@ -199,6 +198,26 @@ def score_job(store: Store, sample: ReplaySample, job: Job, profile: ProjectProf
     )
 
 
+def latest_result(store: Store, sample: ReplaySample, kind: JobKind) -> Job | None:
+    """The sample's result for ``kind``: the latest finished job of that kind on the
+    sample's commit for it. A job superseded by another selection never ran there and is no
+    result; a job that failed is, until a later job replaces it."""
+    commit = sample.commit_for(kind)
+    jobs = [
+        j
+        for j in store.replay_jobs(sample.repo, sample.number)
+        if j.kind is kind
+        and j.status is JobStatus.DONE
+        and not (j.result or "").startswith("superseded")
+        and store.replay_job(j.id).commit == commit
+    ]
+    return jobs[-1] if jobs else None
+
+
+def is_failure(job: Job) -> bool:
+    return (job.result or "").startswith("failed")
+
+
 def score_project(store: Store, repo: str, profile: ProjectProfile) -> ProjectScore:
     project = ProjectScore(repo)
     for sample in store.replay_samples(repo):
@@ -206,16 +225,9 @@ def score_project(store: Store, repo: str, profile: ProjectProfile) -> ProjectSc
         if sample.excluded is not None:
             continue
         for kind in VARIANT:
-            commit = sample.commit_for(kind)
-            jobs = [
-                j
-                for j in store.replay_jobs(sample.repo, sample.number)
-                if j.kind is kind
-                and j.status is JobStatus.DONE
-                and store.replay_job(j.id).commit == commit
-            ]
-            if jobs:
-                project.jobs.append((sample, score_job(store, sample, jobs[-1], profile)))
+            job = latest_result(store, sample, kind)
+            if job is not None:
+                project.jobs.append((sample, score_job(store, sample, job, profile)))
     return project
 
 

@@ -819,6 +819,36 @@ def test_a_failed_phase_ends_the_job_without_writes(env: Env, history: History) 
     assert [env.store.job(j).kind for j in again] == [JobKind.REPLAY_PRE_FIX]
 
 
+def test_a_version_that_failed_after_succeeding_is_queued_again_without_again(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = _Recorder(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+            # Replayed again with --again: the pre-fix run fails this time.
+            (Phase.CLASSIFICATION, failed(ErrorKind.SOFT_DENIED)),
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+        ],
+    )
+    service = _start(env, runner)
+    service.queue_replay(TARGET, ISSUE)
+    env.step()
+    _, (pre, _) = service.queue_replay(TARGET, ISSUE, again=True)
+    env.step()
+    assert env.store.job(pre).result == "failed: classification: soft_denied"
+    project = score_project(env.store, TARGET, _profile())
+    # The report goes by the latest result: the failed one, so the sample is not evaluated.
+    assert project.evaluated() == []
+
+    # A plain retry, as for a version that never succeeded, queues the failed version.
+    again = service.queue_replay(TARGET, ISSUE)[1]
+    assert [env.store.job(j).kind for j in again] == [JobKind.REPLAY_PRE_FIX]
+
+
 OTHER_FIX = 10
 """A second fix pull request, squash-merged as ``History.later`` (its first parent is
 ``History.merge``)."""
@@ -835,6 +865,56 @@ def _refixed(env: Env, history: History) -> None:
         ),
         _pull_request(OTHER_FIX, history.later),
     )
+
+
+def _fixed_by_the_first_pull_request_again(env: Env, history: History) -> None:
+    """The issue index says pull request ``FIX_PR`` fixed the issue after all."""
+    _index(
+        env,
+        replace(
+            _issue(ISSUE, events=[_labeled("bug", timedelta(seconds=2)), _closed_by_pr()]),
+            fetched_at=FIXED + timedelta(days=3),
+        ),
+    )
+
+
+def test_reselecting_back_to_the_first_fix_replays_the_jobs_that_never_ran(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = _Recorder(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NO_REPRO)), (Phase.CLASSIFICATION, succeeded(NO_REPRO))],
+    )
+    service = _start(env, runner)
+    _, first = service.queue_replay(TARGET, ISSUE)  # neither runs before the next selection
+    _refixed(env, history)
+    _, second = service.queue_replay(TARGET, ISSUE)
+    _fixed_by_the_first_pull_request_again(env, history)
+
+    sample, jobs = service.queue_replay(TARGET, ISSUE)
+
+    assert sample.fix_pr == FIX_PR
+    assert [(env.store.job(j).kind, env.store.replay_job(j).commit) for j in jobs] == [
+        (JobKind.REPLAY_PRE_FIX, history.pre_fix),
+        (JobKind.REPLAY_POST_FIX, history.merge),
+    ]
+    assert set(jobs).isdisjoint(first + second)
+    # The superseded jobs never ran: nothing is scored or evaluated, they are only listed.
+    project = score_project(env.store, TARGET, _profile())
+    assert project.jobs == []
+    lines = render(project, _profile(), env.store)
+    assert lines[1].endswith("; 0 evaluated on both versions")
+    for job in first + second:
+        assert any(f"job {job}: done - superseded" in line for line in lines)
+
+    env.step()
+
+    assert len(runner.calls) == 2
+    assert [s.number for s in score_project(env.store, TARGET, _profile()).evaluated()] == [ISSUE]
+    # Selecting the same fix again (to record its commits, say) replays nothing.
+    assert service.queue_replay(TARGET, ISSUE)[1] == []
 
 
 def test_reselecting_another_fix_replays_both_versions_and_scores_none_of_the_old_runs(
