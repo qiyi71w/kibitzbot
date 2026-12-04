@@ -337,7 +337,7 @@ class Orchestrator:
         with self.store.transaction():
             record = self.store.get_issue(repo, number)
             counters = RateCounters(
-                self.store.count_triggers(repo, event.actor, now - AUTHOR_RATE_WINDOW)
+                self.store.count_triggers(event.actor, now - AUTHOR_RATE_WINDOW)
             )
             decision = decide(
                 TriggerInput(

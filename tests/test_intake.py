@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import httpx
 
-from conftest import OPERATOR, SECRET, SHADOW, TARGET, UNPROFILED, Env
+from conftest import DESKTOP, OPERATOR, SECRET, SHADOW, TARGET, UNPROFILED, Env
 from kibitzbot.phases import Phase
 from kibitzbot.service import make_server
 from kibitzbot.testing.fake_runner import classification_verdict, succeeded
@@ -212,6 +212,48 @@ def test_maintainers_are_exempt_from_the_author_limit(env: Env) -> None:
     env.step()
 
     assert [env.state(TARGET, n) for n in (1, 2, 3, 4)] == ["reported"] * 4
+
+
+def test_author_limit_is_counted_across_repositories(env: Env) -> None:
+    env.start(triage_script(4))
+    env.open_issue(1, author="prolific")
+    env.open_issue(1, repo=DESKTOP, author="prolific")
+    env.open_issue(2, author="prolific")
+    env.open_issue(2, repo=DESKTOP, author="prolific")
+    env.step()
+
+    assert [env.state(TARGET, 1), env.state(DESKTOP, 1), env.state(TARGET, 2)] == ["reported"] * 3
+    assert env.state(DESKTOP, 2) is None
+    assert len(env.drafts()) == 3
+
+
+def test_maintainer_exemption_follows_the_event_repository(env: Env) -> None:
+    env.start(triage_script(4))
+    for number in (1, 2, 3):
+        env.open_issue(number, author="dual")
+    # Maintainer of DESKTOP: their issue there is skipped, and their mention triages it
+    # even though their global count from TARGET is at the limit.
+    env.open_issue(9, repo=DESKTOP, author="dual", association="COLLABORATOR")
+    env.step()
+    assert env.state(DESKTOP, 9) == "skipped"
+
+    env.deliver(
+        "issue_comment",
+        issue_comment(
+            DESKTOP,
+            9,
+            "dual",
+            "@kibitzbot please triage",
+            association="COLLABORATOR",
+            issue_author="dual",
+            issue_association="COLLABORATOR",
+        ),
+    )
+    env.open_issue(4, author="dual")
+    env.step()
+
+    assert env.state(DESKTOP, 9) == "reported"
+    assert env.state(TARGET, 4) is None
 
 
 def test_http_endpoint_only_takes_signed_posts_on_the_webhook_path(env: Env) -> None:

@@ -608,11 +608,11 @@ class Store:
 
     # Rate counters ------------------------------------------------------------------
 
-    def count_triggers(self, repo: str, actor: str, since: datetime) -> int:
+    def count_triggers(self, actor: str, since: datetime) -> int:
+        """Accepted triggers by ``actor`` after ``since``, across every repository."""
         rows = self._rows(
-            "SELECT COUNT(*) AS n FROM trigger_log WHERE repo = ? AND actor = ? AND at > ?"
-            " AND accepted = 1",
-            (repo, actor, _ts(since)),
+            "SELECT COUNT(*) AS n FROM trigger_log WHERE actor = ? AND at > ? AND accepted = 1",
+            (actor, _ts(since)),
         )
         return int(rows[0]["n"])
 

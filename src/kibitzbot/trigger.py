@@ -57,7 +57,9 @@ class TriggerEvent:
 @dataclass(frozen=True, slots=True)
 class RateCounters:
     actor_triggers_last_hour: int
-    """Accepted triggers by the event's actor in this repository within ``AUTHOR_RATE_WINDOW``."""
+    """Accepted triggers by the event's actor within ``AUTHOR_RATE_WINDOW``, counted by login
+    across every repository. Only triggers from repositories where the actor is not a
+    Maintainer are counted; the exemption itself follows the event's own repository."""
 
 
 @dataclass(frozen=True, slots=True)
