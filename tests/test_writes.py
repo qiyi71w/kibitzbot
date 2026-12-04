@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import re
 
+import httpx
 import pytest
 
 from conftest import TARGET, Env, write_config
 from kibitzbot.cli import main
 from kibitzbot.phases import Phase
+from kibitzbot.profile import WriteStage
 from kibitzbot.testing.fake_github import RecordedWrite
 from kibitzbot.testing.fake_runner import (
     classification_verdict,
@@ -257,3 +259,95 @@ def test_reopen_of_an_issue_kibitzbot_did_not_close_is_ignored(env: Env) -> None
     record = env.store.get_issue(TARGET, 1)
     assert record is not None
     assert not record.no_close
+
+
+def lower_stage_after_the_labels(env: Env, stage: str) -> None:
+    """Set the runtime override to ``stage`` once the labels reach the target issue: the
+    operator's ``kibitz project stage`` between two writes of one publish."""
+    handle = env.github.handle
+
+    def handle_then_lower(request: httpx.Request) -> httpx.Response:
+        response = handle(request)
+        if request.method == "POST" and request.url.path.endswith("/labels"):
+            env.store.set_stage_override(TARGET, WriteStage(stage), env.clock())
+        return response
+
+    env.github.handle = handle_then_lower  # type: ignore[method-assign]
+
+
+def test_stage_lowered_during_a_publish_drafts_the_remaining_writes(env: Env) -> None:
+    env.set_profile(stage="close-duplicates")
+    lower_stage_after_the_labels(env, "labels")
+    run(env, DUPLICATE)
+
+    assert executed(env) == ["reaction", "labels"]
+    assert drafted(env) == ["comment", "close"]
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    [draft] = env.drafts().values()
+    assert "Effective write stage: `labels`" in draft["body"]
+    assert "### Executed writes" in draft["body"]
+
+
+def test_text_a_lowered_stage_would_draft_is_scanned_before_any_write(env: Env) -> None:
+    secret = "ghs_" + "FAKE" * 9
+    env.set_profile(stage="close-duplicates")
+    lower_stage_after_the_labels(env, "shadow")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))])
+    env.open_issue(1, title=f"Crash with token {secret}")
+    env.step()
+
+    assert executed(env) == ["reaction"]  # 👀 on receipt, before the run
+    assert env.drafts() == {}
+    assert env.state(TARGET, 1) == "failed"
+    [alert] = env.alerter.alerts
+    assert "github-token in Draft" in alert.reason
+    assert secret not in alert.reason
+
+
+def test_reopen_not_yet_routed_stops_a_queued_rerun_from_closing_again(env: Env) -> None:
+    env.set_profile(stage="close-duplicates")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
+    env.open_issue(1)
+    env.step()
+    assert executed(env).count("close") == 1
+
+    # An operator rerun is queued; the Maintainer's reopen is stored while the queue
+    # runs, after this step's routing pass.
+    assert env.orchestrator is not None
+    env.orchestrator.retry(TARGET, 1)
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.orchestrator.run_queue()
+
+    assert executed(env).count("close") == 1
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    # Triaged again from scratch, in a new session, and marked never-close.
+    assert env.runner.calls[-1].session_ref.conversation_id is None
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert record.no_close
+    assert env.state(TARGET, 1) == "reported"
+
+
+def test_issue_reopened_before_its_webhook_arrives_is_not_closed_again(env: Env) -> None:
+    env.set_profile(stage="close-duplicates")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 3)
+    env.open_issue(1)
+    env.step()
+
+    # Reopened on GitHub; its webhook is not stored yet when the queued rerun runs.
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    assert env.orchestrator is not None
+    env.orchestrator.retry(TARGET, 1)
+    env.step()
+    assert executed(env).count("close") == 1
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    assert env.state(TARGET, 1) == "reported"
+
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+    assert executed(env).count("close") == 1
+    assert env.runner.calls[-1].session_ref.conversation_id is None
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert record.no_close

@@ -7,17 +7,25 @@
    added according to its write record (see ``_own_labels``), so a label someone else
    added is never removed;
 2. sorts each operation: already executed for this run (skipped), refused (closing an
-   issue marked never-close), executed (needs a stage at or below the project's effective
-   write stage) or drafted (needs a higher stage);
+   issue kibitzbot must not close, see ``refuses_close``), executed (needs a stage at or
+   below the project's effective write stage) or drafted (needs a higher stage);
 3. renders the Draft for drafted operations and scans every outgoing text for secrets:
    comments, the Draft, and the run's Verdicts (the Draft contains them; without a Draft
-   they are scanned on their own, so the result does not depend on the stage). A finding
-   blocks all of the run's writes, Draft included: the caller marks the run ``failed`` and
-   an alert naming only the pattern and place is raised;
+   they are scanned on their own, so the result does not depend on the stage). When some
+   operations are to be executed, the Draft they would move into if the stage were lowered
+   during the publish is scanned too. A finding blocks all of the run's writes, Draft
+   included: the caller marks the run ``failed`` and an alert naming only the pattern and
+   place is raised;
 4. executes the operations, recording each as it completes, then posts the Draft.
 
-The effective stage is ``min(profile stage, runtime override)`` read from the store on each
-publish, so a changed override applies from the next write without a restart.
+The effective stage is ``min(profile stage, runtime override)`` read from the store before
+every write, so a changed override applies from the next write without a restart: writes
+already executed stay, and each later one above the lowered stage joins the Draft.
+
+The Draft issue is opened at most once per target issue. Before opening it the store notes
+the attempt; if that note is still there on a later publish (the process died, or the
+response was lost, after GitHub may have opened it), the shadow repository is searched for
+the Draft by its title first and a found one is recorded and used.
 
 ``acknowledge`` adds the 👀 reaction when an event starts a run, through the same stage
 gate. Below the ``labels`` stage it does nothing and the run's Draft shows the reaction.
@@ -113,13 +121,13 @@ class WritePublisher:
         writes: Sequence[WriteOp],
     ) -> PublishResult:
         stage = self.stage_for(profile)
-        record = self._store.get_issue(job.repo, job.number)
-        no_close = record is not None and record.no_close
+        refuse_close = self.refuses_close(job.repo, job.number)
         done = self._store.executed_ops(job.repo, job.number, job.id)
-        execute: list[WriteOp] = []
-        drafted: list[WriteOp] = []
+        # (position in ``writes``, op): drafted and executed ops keep the planned order.
+        execute: list[tuple[int, WriteOp]] = []
+        drafted: list[tuple[int, WriteOp]] = []
         refused: list[tuple[WriteOp, str]] = []
-        for op in writes:
+        for position, op in enumerate(writes):
             if op.kind is WriteKind.LABELS:
                 op = self._existing_labels(profile.repo, op)
                 if not op.payload["labels"]:
@@ -130,30 +138,38 @@ class WritePublisher:
                     continue
             if op.kind.value in done:
                 continue
-            if op.kind is WriteKind.CLOSE and no_close:
+            if op.kind is WriteKind.CLOSE and refuse_close:
                 refused.append((op, NO_CLOSE_REASON))
             elif op.kind.required_stage.rank <= stage.rank:
-                execute.append(op)
+                execute.append((position, op))
             else:
-                drafted.append(op)
+                drafted.append((position, op))
 
-        draft = None
-        if drafted:
-            draft = render_draft(
+        def render(
+            pending: list[tuple[int, WriteOp]], at: WriteStage, carried_out: list[WriteOp]
+        ) -> str:
+            return render_draft(
                 job.repo,
                 job.number,
                 issue_title,
                 run_label,
                 outcome,
                 records,
-                drafted,
-                stage=stage,
-                executed=execute,
+                [op for _, op in sorted(pending, key=lambda item: item[0])],
+                stage=at,
+                executed=carried_out,
                 refused=refused,
             )
-        texts = [("comment", op.payload["body"]) for op in execute if op.kind is WriteKind.COMMENT]
+
+        def as_text(draft: str) -> tuple[str, str]:
+            return ("Draft", f"{draft_title(job.repo, job.number)}\n{draft}")
+
+        draft = render(drafted, stage, [op for _, op in execute]) if drafted else None
+        texts = [
+            ("comment", op.payload["body"]) for _, op in execute if op.kind is WriteKind.COMMENT
+        ]
         if draft is not None:
-            texts += [("Draft", f"{draft_title(job.repo, job.number)}\n{draft}")]
+            texts.append(as_text(draft))
         else:
             # The Verdicts every outgoing text derives from, scanned even when no Draft
             # shows them, so the outcome does not depend on the write stage. Sanitizing
@@ -163,6 +179,10 @@ class WritePublisher:
                 for r in records
             ]
         findings = scan_texts(texts)
+        if not findings and execute:
+            # A stage lowered during the publish moves later writes into a Draft: every
+            # text that Draft could hold is in this one, scanned before any write.
+            findings = scan_texts([as_text(render(execute + drafted, WriteStage.SHADOW, []))])
         if findings:
             reason = f"secret scan blocked every write: {describe(findings)}"
             self._alerter.alert(
@@ -170,7 +190,13 @@ class WritePublisher:
             )
             return PublishResult(blocked=reason)
 
-        for op in execute:
+        executed: list[WriteOp] = []
+        for position, op in execute:
+            current = self.stage_for(profile)
+            if op.kind.required_stage.rank > current.rank:
+                stage = current if current.rank < stage.rank else stage
+                drafted.append((position, op))
+                continue
             self._execute(job.repo, job.number, op)
             self._store.record_write(
                 job.id,
@@ -181,11 +207,13 @@ class WritePublisher:
                 WriteDisposition.EXECUTED,
                 self._clock(),
             )
-        shown = [(op.kind.value, op.payload, WriteDisposition.DRAFTED) for op in drafted]
+            executed.append(op)
+        if len(executed) < len(execute):
+            draft = render(drafted, stage, executed)
+        shown = [(op.kind.value, op.payload, WriteDisposition.DRAFTED) for _, op in drafted]
         shown += [(op.kind.value, op.payload, WriteDisposition.REFUSED) for op, _ in refused]
         if draft is not None:
-            existing = self._store.draft_for(job.repo, job.number)
-            shadow, comment_id = self._drafts.post(existing, job.repo, job.number, draft)
+            shadow, comment_id = self._post_draft(job, draft)
             self._store.record_draft_post(job, shadow, comment_id, shown, self._clock())
         else:
             for op_name, payload, disposition in shown:
@@ -193,6 +221,26 @@ class WritePublisher:
                     job.id, job.repo, job.number, op_name, payload, disposition, self._clock()
                 )
         return PublishResult()
+
+    def refuses_close(self, repo: str, number: int) -> bool:
+        """Whether closing the issue is refused: it is marked never-close, or kibitzbot
+        closed it before. An open issue kibitzbot once closed has been reopened, whether or
+        not the reopen event has been routed yet."""
+        record = self._store.get_issue(repo, number)
+        return (record is not None and record.no_close) or self._store.bot_closed(repo, number)
+
+    def _post_draft(self, job: Job, draft: str) -> tuple[tuple[str, int], int | None]:
+        """Post ``draft`` to the issue's Draft issue, opening it if it has none."""
+        existing = self._store.draft_for(job.repo, job.number)
+        if existing is None and self._store.draft_opening_started(job.repo, job.number):
+            found = self._drafts.find(job.repo, job.number)
+            if found is not None:
+                existing, body = found
+                if body == draft:
+                    return existing, None  # opened with this very post
+        if existing is None:
+            self._store.start_draft_opening(job.repo, job.number, self._clock())
+        return self._drafts.post(existing, job.repo, job.number, draft)
 
     def _existing_labels(self, repo: str, op: WriteOp) -> WriteOp:
         """The labels of ``op`` that the repository has, under the repository's spelling."""

@@ -17,14 +17,16 @@ from dataclasses import dataclass
 
 PATTERNS: Sequence[tuple[str, re.Pattern[str]]] = (
     ("google-oauth-access-token", re.compile(r"ya29\.[0-9A-Za-z_-]{10,}")),
-    ("google-oauth-refresh-token", re.compile(r"(?<![\w/:])1//[0-9A-Za-z_-]{10,}")),
+    ("google-oauth-refresh-token", re.compile(r"(?<![\w/])1//[0-9A-Za-z_-]{10,}")),
     ("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
     ("private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
     ("kuma-push-url", re.compile(r"/api/push/[A-Za-z0-9][A-Za-z0-9_-]*")),
 )
 """Pattern name and expression: Google OAuth access (``ya29.``) and refresh (``1//``)
 tokens, GitHub tokens (``ghs_``, ``ghp_``, ``github_pat_`` and the other ``gh?_``
-prefixes), PEM private key headers and Uptime Kuma push URLs (``/api/push/`` in the path)."""
+prefixes), PEM private key headers and Uptime Kuma push URLs (``/api/push/`` in the path).
+A refresh token may follow any separator (``key:1//…``, ``"1//…"``); one inside a word or
+right after a ``/`` is part of a path, such as ``…/v1//…`` in a URL."""
 
 
 @dataclass(frozen=True, slots=True)

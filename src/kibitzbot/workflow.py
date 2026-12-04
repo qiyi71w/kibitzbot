@@ -17,11 +17,14 @@ New issue lifecycle::
     any other error when the quota re-read right after it shows a pool at 0
     clone pool fetch failure (before any phase) -> failed
 
-An issue marked never-close (reopened after kibitzbot closed it) is never closed again: a
-duplicate Verdict on it ends ``reported`` and its close is refused.
+An issue kibitzbot must not close (marked never-close, or closed by kibitzbot before and so
+reopened since, see ``WritePublisher.refuses_close``) is never closed again: a duplicate
+Verdict on it ends ``reported`` and its close is refused.
 
-Every run (triage or Follow-up) starts by fetching the default branch into the
-repository's clone in the clone pool; the run is pinned to the fetched commit.
+A job's first run (triage or Follow-up) fetches the default branch into the repository's
+clone in the clone pool and pins the job to the fetched commit. A job resumed after a
+re-queue or a restart keeps that commit without fetching, so all of its phases look at the
+same code; if the commit is no longer in the clone the job fails like a failed fetch.
 
 Follow-up (a job of kind ``follow_up``, released from a merge window on a ``reported`` or
 ``needs-info`` issue) continues the issue's conversation with the batch's changes and
@@ -53,6 +56,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, cast
 
 from kibitzbot.clone_pool import CloneError, ClonePool
@@ -73,6 +77,7 @@ from kibitzbot.profile import NEEDS_INFO, ProjectProfile
 from kibitzbot.quota import exhausted
 from kibitzbot.render import CommentStyle, render_comment, reply_language
 from kibitzbot.runner import PhaseRunner, SessionRef
+from kibitzbot.runtime.worktree import WorktreeError, run_git
 from kibitzbot.store import Job, JobKind, Lane, RunRow, Store
 from kibitzbot.trigger import TRIAGED_STATES
 from kibitzbot.verdict import (
@@ -186,10 +191,9 @@ class TriageWorkflow:
             return JobOutcome(False, "issue closed before triage")
         issue = snapshot.issue
         try:
-            source, commit = self._clones.sync(job.repo, self._github.default_branch(job.repo))
+            ctx = self._context(job)
         except CloneError as exc:
             return self._fail(job, f"clone pool: {exc}")
-        ctx = RunContext.live(job.repo, commit, source)
         done = self._store.completed_runs(job.id)
         records: list[PhaseRecord] = []
         writes = [WriteOp(WriteKind.REACTION, {"content": EYES})]
@@ -235,8 +239,9 @@ class TriageWorkflow:
             final = IssueState.REPORTED
             comment = {**report, "kind": "classification"}
 
-        record = self._store.get_issue(job.repo, job.number)
-        if final is IssueState.CLOSED_DUPLICATE and record is not None and record.no_close:
+        if final is IssueState.CLOSED_DUPLICATE and self._writes.refuses_close(
+            job.repo, job.number
+        ):
             final = IssueState.REPORTED
         style = CommentStyle(
             language=reply_language(profile.reply_language, classification.reply_language),
@@ -280,10 +285,9 @@ class TriageWorkflow:
         changes = batch_changes(self._store.follow_up_batch(job.id))
         issue = dataclasses.replace(snapshot.issue, changes=changes)
         try:
-            source, commit = self._clones.sync(job.repo, self._github.default_branch(job.repo))
+            ctx = self._context(job)
         except CloneError as exc:
             return self._fail(job, f"clone pool: {exc}", prior)
-        ctx = RunContext.live(job.repo, commit, source)
         done = self._store.completed_runs(job.id)
         step = self._phase(job, ctx, issue, Phase.FOLLOW_UP, profile, done, keep_state=prior)
         if isinstance(step, _Stopped):
@@ -378,6 +382,22 @@ class TriageWorkflow:
     def _finish(self, job: Job, result: str) -> JobOutcome:
         self._store.finish_job(job.id, result, self._clock())
         return JobOutcome(False, result)
+
+    def _context(self, job: Job) -> RunContext:
+        """The job's run context: the commit and clone its first run was pinned to, or, for
+        a job without one yet, the default branch fetched now (and pinned)."""
+        if job.pinned_commit is None or job.pinned_source is None:
+            source, commit = self._clones.sync(job.repo, self._github.default_branch(job.repo))
+            self._store.pin_job(job.id, source, commit)
+            return RunContext.live(job.repo, commit, source)
+        source, commit = Path(job.pinned_source), job.pinned_commit
+        try:
+            run_git(source, ("cat-file", "-e", f"{commit}^{{commit}}"))
+        except WorktreeError:
+            raise CloneError(
+                f"{job.repo}: pinned commit {commit} is no longer in the clone pool"
+            ) from None
+        return RunContext.live(job.repo, commit, source)
 
     def _phase(
         self,

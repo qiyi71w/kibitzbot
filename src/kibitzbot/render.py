@@ -15,7 +15,9 @@ Report keys (all optional except where a kind needs them):
 - ``duplicate_of`` (issue number, ``0`` = none), ``fixed_in``: what the issue duplicates
   or what already fixed it.
 - ``reproduction``: ``outcome``, ``audit``, ``summary``, ``commands``
-  (``command``/``exit_code``/``output_excerpt``).
+  (``command``/``exit_code``/``output_excerpt``). With ``audit`` ``failed`` the comment
+  says the run was not confirmed and shows none of the summary, commands or
+  ``reproduction_explanation``: nothing of the agent's unconfirmed account.
 - ``platform_unavailable``: ``required_platforms``, ``static_findings``, ``code_refs``.
 - ``needs_info``: ``missing_info``.
 - ``stopped``: ``stop`` (``intended_design`` or ``not_an_issue``) and ``stop_quote``, the
@@ -163,6 +165,12 @@ def _headings(language: str) -> _Headings:
 # Sanitizing ---------------------------------------------------------------------------
 
 _MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_IMAGE_REFERENCE = re.compile(r"!\[([^\]]*)\]\[([^\]]*)\]")
+"""``![alt][label]`` and ``![label][]``."""
+_MD_IMAGE_SHORTCUT = re.compile(r"!\[([^\]]+)\](?![\[(])")
+"""``![label]``."""
+_DEFINITION_LINE = re.compile(r"^[ \t]*\[([^\]]+)\]:[^\n]*\n?", re.MULTILINE)
+_BRACKETED = re.compile(r"\[([^\]]+)\]")
 _HTML_IMAGE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _HTML_LINK = re.compile(r"<a\b[^>]*?href\s*=\s*[\"']?([^\"'\s>]*)[^>]*>(.*?)</a\s*>", re.I | re.S)
 _MD_LINK = re.compile(r"\[([^\]]*)\]\(\s*<?([^)\s>]*)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
@@ -177,7 +185,8 @@ _URL_HOST = re.compile(r"^(?:https?://)?(?:www\.)?", re.IGNORECASE)
 def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
     """Agent-written ``text`` made safe to post on ``repo``.
 
-    Drops images; keeps the text of links pointing outside ``repo`` and drops the link;
+    Drops images (inline, reference-style with the definitions only they used, and HTML);
+    keeps the text of links pointing outside ``repo`` and drops the link;
     removes ``@`` from every mention except the Reporter's; turns references to other
     repositories (``owner/name#12``) into code; then cuts to ``limit`` characters.
     """
@@ -186,6 +195,7 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
         return _in_repo(url, repo)
 
     text = _MD_IMAGE.sub("", text)
+    text = _drop_image_references(text)
     text = _HTML_IMAGE.sub("", text)
     text = _HTML_LINK.sub(lambda m: m.group(0) if keep(m.group(1)) else m.group(2), text)
     text = _MD_LINK.sub(lambda m: m.group(0) if keep(m.group(2)) else m.group(1), text)
@@ -201,6 +211,29 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
         text,
     )
     return _truncate(text.strip(), limit)
+
+
+def _drop_image_references(text: str) -> str:
+    """``text`` without reference-style images, nor the definitions no remaining link
+    refers to."""
+    labels: set[str] = set()
+
+    def drop(label: str) -> str:
+        labels.add(_label(label))
+        return ""
+
+    text = _MD_IMAGE_REFERENCE.sub(lambda m: drop(m.group(2) or m.group(1)), text)
+    text = _MD_IMAGE_SHORTCUT.sub(lambda m: drop(m.group(1)), text)
+    if not labels:
+        return text
+    body = _DEFINITION_LINE.sub("", text)
+    unused = labels - {_label(label) for label in _BRACKETED.findall(body)}
+    return _DEFINITION_LINE.sub(lambda m: "" if _label(m.group(1)) in unused else m.group(0), text)
+
+
+def _label(label: str) -> str:
+    """A link label as Markdown matches it: case and runs of whitespace do not matter."""
+    return " ".join(label.split()).casefold()
 
 
 def _in_repo(url: str, repo: str) -> bool:
@@ -254,7 +287,9 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
     missing = [line(item) for item in report.get("missing_info") or ()]
     if missing := [item for item in missing if item]:
         lines += [f"**{h.missing_info}:**", "", *(f"- {item}" for item in missing), ""]
-    paragraphs = [report.get("explanation") or "", report.get("reproduction_explanation") or ""]
+    paragraphs = [report.get("explanation") or ""]
+    if not _unconfirmed(report):
+        paragraphs.append(report.get("reproduction_explanation") or "")
     explanation = clean("\n\n".join(p.strip() for p in paragraphs if p.strip()))
     if explanation:
         lines += [f"**{h.details}:**", "", explanation, ""]
@@ -277,10 +312,11 @@ def _reproduction(
 ) -> list[str]:
     reproduced = report.get("outcome") == "reproduced"
     lines = [f"**{h.reproduction}:** {h.reproduced if reproduced else h.not_reproduced}", ""]
+    if _unconfirmed(report):
+        # The audit did not confirm the run: none of the agent's account of it is shown.
+        return [*lines, h.unconfirmed, ""]
     if report.get("summary") and (summary := clean(report["summary"])):
         lines += [summary, ""]
-    if report.get("audit") == "failed":
-        return [*lines, h.unconfirmed, ""]
     commands = report.get("commands") or []
     if commands:
         lines += [f"**{h.commands}:**", ""]
@@ -292,6 +328,10 @@ def _reproduction(
             "",
         ]
     return lines
+
+
+def _unconfirmed(report: Mapping[str, Any]) -> bool:
+    return report.get("audit") == "failed"
 
 
 def _platform_unavailable(
