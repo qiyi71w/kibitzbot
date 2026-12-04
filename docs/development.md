@@ -200,7 +200,7 @@ kibitz replay report [<owner/name>]                      # 指标与每次运行
 
 打分按项目给出：
 
-- **Classification 一致率**：在标签空间里比较。预测的 Classification 经 profile 的 `label_map` 得到标签，这个标签在 issue 现有的、能由某个 Classification 映射得到的标签里，就算一致；issue 没有这样的标签时不计入，在报告里列出。修复前和修复后两次 Classification 都计入，也分别列出。
+- **Classification 一致率**：只统计修复前的运行，在标签空间里比较。预测的 Classification 经 profile 的 `label_map` 得到标签，这个标签在 issue 现有的、能由某个 Classification 映射得到的标签里，就算一致；issue 没有这样的标签时不计入，在报告里列出。修复后的版本已经含有修复，正确的输出是 `duplicate` 加上指向修复的 `fixed_in`，所以修复后的 Classification 不计入一致率，只用下面的“已修复”识别率计分；报告照样列出它的 `primary` 和 `fixed_in`。
 - **修复前的重复误判数**：样本都有修复，修复前预测为 `duplicate` 的都算误判。
 - **修复后的“已修复”识别率**：`fixed_in` 指向该样本的修复 PR（`#N`、`owner/name#N`、PR 链接等）或它的合并提交（至少 7 位前缀）才算识别成功。
 - **复现被确认的比例**（只作参考）：修复前跑了 Reproduction 的样本中，结论为 `reproduced` 且核查通过的比例。

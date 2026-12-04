@@ -922,9 +922,11 @@ def test_report_scores_each_metric_and_lists_what_it_does_not_count(
     out = capsys.readouterr().out
 
     assert "samples: 3 selected, 3 runnable, 0 excluded" in out
-    assert (
-        "Classification agreement: 3/4 (75.0%) [pre-fix 1/2 (50.0%), post-fix 2/2 (100.0%)]" in out
-    )
+    # Pre-fix only: #5 agrees, #9 (bug against enhancement) disagrees, #8 is not counted.
+    assert "Classification agreement (pre-fix only): 1/2 (50.0%)" in out
+    assert "post-fix runs see the fix" in out
+    assert out.count("not scored for agreement (post-fix)") == 3
+    assert "Classification proposal -> label enhancement: not scored for agreement" in out
     assert f"not counted (no label a Classification maps to): #{UNLABELLED}" in out
     assert "issue template" in out
     assert "pre-fix duplicate misjudgments: 1 of 3" in out

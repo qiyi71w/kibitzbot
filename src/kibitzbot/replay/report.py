@@ -2,10 +2,12 @@
 
 Each sample is scored on its latest finished job of each version:
 
-- **Classification agreement**, in label space: the predicted Classification maps through
-  the profile's ``label_map`` to a label, which agrees when it is among the issue's actual
-  labels that some Classification maps to. An issue with no such label is not counted and
-  is listed instead. Pre-fix and post-fix Classifications both count.
+- **Classification agreement**, pre-fix runs only, in label space: the predicted
+  Classification maps through the profile's ``label_map`` to a label, which agrees when it
+  is among the issue's actual labels that some Classification maps to. An issue with no
+  such label is not counted and is listed instead. A post-fix run sees the fix, and the
+  right answer there is ``duplicate`` with ``fixed_in``, so its Classification is listed but
+  not scored for agreement.
 - **Pre-fix duplicate misjudgments**: every sample has a fix, so any pre-fix ``duplicate``
   Classification is a misjudgment.
 - **Post-fix "fixed" recognition**: ``fixed_in`` names the sample's fix pull request or its
@@ -138,7 +140,9 @@ def score_job(store: Store, sample: ReplaySample, job: Job, profile: ProjectProf
         runs=runs,
         primary=primary,
         predicted_label=profile.label_for(primary.value) if primary else None,
-        agreement=agrees(primary, actual_labels(sample, profile), profile) if primary else None,
+        agreement=(
+            agrees(primary, actual_labels(sample, profile), profile) if primary and pre else None
+        ),
         fixed_in=fixed_in,
         fixed_recognized=(
             names_fix(fixed_in, sample.repo, sample.fix_pr or 0, sample.merge_commit or "")
@@ -207,17 +211,14 @@ def render(project: ProjectScore, profile: ProjectProfile, store: Store) -> list
     ]
     pre = project.finished(JobKind.REPLAY_PRE_FIX)
     post = project.finished(JobKind.REPLAY_POST_FIX)
-    agree_all = _count(project.finished(), "agreement")
-    agree_pre, agree_post = _count(pre, "agreement"), _count(post, "agreement")
-    lines.append(
-        f"  Classification agreement: {_rate(*agree_all)}"
-        f" [pre-fix {_rate(*agree_pre)}, post-fix {_rate(*agree_post)}]"
-    )
+    lines.append(f"  Classification agreement (pre-fix only): {_rate(*_count(pre, 'agreement'))}")
     uncounted = sorted(
         {
             sample.number
             for sample, score in project.jobs
-            if score.primary is not None and score.agreement is None
+            if score.job.kind is JobKind.REPLAY_PRE_FIX
+            and score.primary is not None
+            and score.agreement is None
         }
     )
     if uncounted:
@@ -225,6 +226,10 @@ def render(project: ProjectScore, profile: ProjectProfile, store: Store) -> list
             "    not counted (no label a Classification maps to): "
             + ", ".join(f"#{n}" for n in uncounted)
         )
+    lines.append(
+        "    note: post-fix runs see the fix; their Classification is listed below but not"
+        " scored for agreement, only for fixed recognition."
+    )
     lines.append(f"    note: {TEMPLATE_NOTE}")
     dup, dup_total = _count(pre, "duplicate_misjudged")
     lines.append(f"  pre-fix duplicate misjudgments: {dup} of {dup_total}")
@@ -275,7 +280,10 @@ def _job_lines(score: JobScore) -> list[str]:
     head = f"    {VARIANT[job.kind]:<8} job {job.id}: {job.result}"
     lines = [head]
     if score.primary is not None:
-        agreement = {True: "agrees", False: "disagrees", None: "not counted"}[score.agreement]
+        if score.job.kind is JobKind.REPLAY_POST_FIX:
+            agreement = "not scored for agreement (post-fix)"
+        else:
+            agreement = {True: "agrees", False: "disagrees", None: "not counted"}[score.agreement]
         text = (
             f"      Classification {score.primary.value} -> label {score.predicted_label or '-'}:"
             f" {agreement}"
