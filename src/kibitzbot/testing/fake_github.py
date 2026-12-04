@@ -13,7 +13,7 @@ import hashlib
 import json
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -63,11 +63,16 @@ class FakeRepo:
     labels: list[str]
     head_sha: str
     public: bool = False
-    """Public repositories also answer GET requests without credentials."""
+    """Public repository: any installation's token may read it (GET and GraphQL), as GitHub
+    lets an installation token read public data."""
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
     comments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     reactions: dict[int, list[str]] = field(default_factory=dict)
     """Reaction contents per issue, as added by the App."""
+    timelines: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    """``/issues/<n>/timeline`` per item (set with ``put_item``)."""
+    threads: dict[int, dict[str, Any]] = field(default_factory=dict)
+    """GraphQL ``issueOrPullRequest`` object per item (set with ``put_item``)."""
     files: dict[str, str] = field(default_factory=dict)
     """Files of the default branch (``main``) at ``head_sha``, by path."""
     languages: dict[str, int] = field(default_factory=dict)
@@ -90,6 +95,11 @@ class FakeGitHub:
         self.writes: list[RecordedWrite] = []
         self.requests: list[tuple[str, str]] = []
         self._tokens: dict[str, int] = {}
+        self.revoked: list[int] = []
+        """Installations whose tokens were revoked (``DELETE /installation/token``)."""
+        self.rate_remaining: dict[str, int] | None = None
+        """When set: remaining requests per rate-limit resource (``core``, ``graphql``),
+        sent in ``X-RateLimit-*`` headers and counted down per request."""
         self._ids = iter(range(1000, 10**9))
         self._lock = threading.Lock()
 
@@ -146,6 +156,35 @@ class FakeGitHub:
         self.repos[repo.casefold()].comments[number].append(comment)
         return comment
 
+    def put_item(
+        self,
+        repo: str,
+        issue: dict[str, Any],
+        timeline: Sequence[dict[str, Any]] = (),
+        thread: dict[str, Any] | None = None,
+    ) -> None:
+        """Set an issue or pull request (``issue`` as the REST API returns it, with
+        ``pull_request`` for a pull request), its timeline and its GraphQL object for the
+        issue-index reads. ``thread=None`` answers GraphQL with no data for the item."""
+        fake = self.repos[repo.casefold()]
+        number = issue["number"]
+        fake.issues[number] = issue
+        fake.comments[number] = [
+            {k: e[k] for k in ("id", "user", "author_association", "body", "created_at")}
+            for e in timeline
+            if e.get("event") == "commented"
+        ]
+        fake.timelines[number] = list(timeline)
+        if thread is None:
+            fake.threads.pop(number, None)
+        else:
+            fake.threads[number] = thread
+
+    def delete_item(self, repo: str, number: int) -> None:
+        fake = self.repos[repo.casefold()]
+        for table in (fake.issues, fake.comments, fake.timelines, fake.threads):
+            table.pop(number, None)
+
     # Inspection -----------------------------------------------------------------------
 
     def writes_to(self, repo: str) -> list[RecordedWrite]:
@@ -174,6 +213,20 @@ class FakeGitHub:
             return self._handle(request)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
+        response = self._route(request)
+        if self.rate_remaining is not None and request.url.path.startswith(("/repos/", "/graphql")):
+            resource = "graphql" if request.url.path == "/graphql" else "core"
+            self.rate_remaining[resource] -= 1
+            response.headers.update(
+                {
+                    "x-ratelimit-resource": resource,
+                    "x-ratelimit-remaining": str(self.rate_remaining[resource]),
+                    "x-ratelimit-reset": str(int(datetime.now(UTC).timestamp()) + 60),
+                }
+            )
+        return response
+
+    def _route(self, request: httpx.Request) -> httpx.Response:
         method, path = request.method, request.url.path
         self.requests.append((method, path))
         body = json.loads(request.content) if request.content else None
@@ -190,6 +243,14 @@ class FakeGitHub:
             return httpx.Response(
                 201, json={"token": token, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
             )
+        if path == "/installation/token" and method == "DELETE":
+            installation = self._tokens.pop(auth.removeprefix("token "), None)
+            if installation is None:
+                return _status(401)
+            self.revoked.append(installation)
+            return httpx.Response(204)
+        if path == "/graphql" and method == "POST" and body is not None:
+            return self._graphql(auth, body)
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)?", path)
         if not m or m.group(1).casefold() not in self.repos:
             return _status(404)
@@ -201,13 +262,26 @@ class FakeGitHub:
             if repo.installation_id is None:
                 return _status(404)
             return httpx.Response(200, json={"id": repo.installation_id})
-        if not auth:
-            # Like GitHub, a private repository does not exist for anonymous callers.
-            if method != "GET" or not repo.public:
-                return _status(404)
-        elif self._tokens.get(auth.removeprefix("token "), -1) != repo.installation_id:
+        if not self._may_access(repo, auth, method):
             return _status(401)
         return self._repo_call(repo, method, rest, body, request)
+
+    def _may_access(self, repo: FakeRepo, auth: str, method: str) -> bool:
+        """The token's installation covers the repository, or the repository is public and
+        the request only reads."""
+        installation = self._tokens.get(auth.removeprefix("token "))
+        if installation is None:
+            return False
+        return installation == repo.installation_id or (repo.public and method == "GET")
+
+    def _graphql(self, auth: str, body: dict[str, Any]) -> httpx.Response:
+        variables = body.get("variables") or {}
+        key = f"{variables.get('owner')}/{variables.get('name')}".casefold()
+        repo = self.repos.get(key)
+        if repo is None or not self._may_access(repo, auth, "GET"):
+            return _status(401)
+        thread = repo.threads.get(variables.get("number"))
+        return httpx.Response(200, json={"data": {"repository": {"issueOrPullRequest": thread}}})
 
     def _repo_call(
         self,
@@ -239,6 +313,24 @@ class FakeGitHub:
                     for name in repo.labels
                 ],
             )
+        if method == "GET" and rest == "/issues":
+            # Like GitHub for an App without the Pull requests permission: issues only.
+            since = request.url.params.get("since")
+            listed = sorted(
+                (
+                    i
+                    for i in repo.issues.values()
+                    if "pull_request" not in i
+                    and (since is None or i.get("updated_at", i["created_at"]) >= since)
+                ),
+                key=lambda i: (i.get("updated_at", i["created_at"]), i["number"]),
+            )
+            return _page(request, listed)
+        if m := re.fullmatch(r"/issues/(\d+)/timeline", rest):
+            number = int(m.group(1))
+            if method != "GET" or number not in repo.issues:
+                return _status(404)
+            return _page(request, repo.timelines.get(number, []))
         if method == "GET" and rest == "/languages":
             return httpx.Response(200, json=repo.languages)
         if method == "GET" and rest == "/branches/main":

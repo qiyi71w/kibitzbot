@@ -2,9 +2,11 @@
 
 Flow: ``WebhookReceiver`` verifies and stores each delivery, then acknowledges it.
 ``Orchestrator.step`` routes stored events (installations, Draft reviews, trigger policy),
-releases the Follow-up merge windows that have ended, runs queued jobs one at a time and
-applies the retention periods. Only the process holding the run lock executes jobs, so
-runs stay globally serial even when ``retry`` and ``serve`` run side by side.
+refreshes the issue-index items the events touched, releases the Follow-up merge windows
+that have ended, runs queued jobs one at a time and applies the retention periods. Only
+the process holding the run lock executes jobs, so runs stay globally serial even when
+``retry`` and ``serve`` run side by side. ``serve`` also reconciles the issue index
+periodically in a thread of its own.
 """
 
 from __future__ import annotations
@@ -28,9 +30,11 @@ import httpx
 from kibitzbot.alerts import Alerter, RecordingAlerter
 from kibitzbot.config import Config
 from kibitzbot.drafts import DraftPublisher, parse_review
-from kibitzbot.github import GitHubApp, GitHubError
+from kibitzbot.github import GitHubApp, GitHubError, NotInstalled
 from kibitzbot.harness.agy import AgyHarness
 from kibitzbot.heartbeat import Health, KumaAlerter, KumaPush, load_push_url, queue_health
+from kibitzbot.index.store import IndexStore
+from kibitzbot.index.sync import IndexSync
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.profiles import load_profiles, missing_labels
 from kibitzbot.quota import QuotaReader, RunType
@@ -172,8 +176,9 @@ class ProjectRegistry:
     """Profiles by repository, each checked against the repository's labels before use.
 
     A profile whose mapped labels are missing pauses its project (fail closed) and the check
-    is repeated on the next use until it passes. Failing to read the labels raises, so the
-    caller keeps the event or job for later instead of dropping it.
+    is repeated on the next use until it passes. So does a repository the App cannot read at
+    all (not installed, no ``[github] public_read_installation``). Failing to read the labels
+    otherwise raises, so the caller keeps the event or job for later instead of dropping it.
     """
 
     def __init__(self, profiles_dir: Path, github: GitHubApp) -> None:
@@ -196,11 +201,19 @@ class ProjectRegistry:
             return None, "no profile"
         if key in self._checked:
             return profile, None
-        missing = missing_labels(profile, self._github.labels(profile.repo))
+        try:
+            labels = self._github.labels(profile.repo)
+        except NotInstalled as exc:
+            return None, f"project paused: {exc}"
+        missing = missing_labels(profile, labels)
         if missing:
             return None, "project paused: labels missing from repository: " + ", ".join(missing)
         self._checked.add(key)
         return profile, None
+
+    def repos(self) -> list[str]:
+        """Repositories with a profile, paused or not."""
+        return [profile.repo for profile in self._profiles.values()]
 
 
 # Orchestrator -------------------------------------------------------------------------
@@ -224,6 +237,7 @@ class Orchestrator:
         quota: QuotaReader | None = None,
         quota_interval: timedelta = READ_INTERVAL,
         retention: RetentionSweeper | None = None,
+        index: IndexSync | None = None,
     ) -> None:
         self.store = store
         self._github = github
@@ -243,13 +257,20 @@ class Orchestrator:
         )
         self._retention = retention
         self._swept_at: datetime | None = None
+        self.index = index
+
+    @property
+    def registry(self) -> ProjectRegistry:
+        return self._registry
 
     # Entry points ---------------------------------------------------------------------
 
     def step(self) -> None:
-        """Route every stored event, release ended merge windows, then run queued jobs until
-        the queue is idle; at most once per ``SWEEP_INTERVAL``, apply the retention periods."""
+        """Route every stored event, refresh the index items they touched, release ended
+        merge windows, then run queued jobs until the queue is idle; at most once per
+        ``SWEEP_INTERVAL``, apply the retention periods."""
         self.process_events()
+        self.refresh_index()
         self.release_windows()
         self.run_queue()
         self.sweep()
@@ -262,6 +283,15 @@ class Orchestrator:
             return
         self._swept_at = now
         self._retention.sweep(self.store, now)
+
+    def refresh_index(self) -> None:
+        """Fetch the items webhooks marked; on failure they stay marked for the next step."""
+        if self.index is None:
+            return
+        try:
+            self.index.refresh_marked()
+        except (GitHubError, httpx.HTTPError) as exc:
+            log.warning("issue index refresh postponed: %s", exc)
 
     def recover(self) -> int:
         """Call once when taking the run lock: runs cut off by a crash go back to the queue."""
@@ -302,6 +332,9 @@ class Orchestrator:
             return self._finish(delivery, f"ignored: {name} event")
         if not self._registry.has_profile(repo):
             return self._finish(delivery, "ignored: no profile")
+        if self.index is not None:
+            # Every change to an issue or its comments, triaged or not, reaches the index.
+            self.index.mark(repo, payload["issue"]["number"])
         profile, problem = self._registry.active(repo)
         if profile is None:
             return self._finish(delivery, f"ignored: {problem}")
@@ -703,19 +736,15 @@ def build_orchestrator(
     if factory is None:
         raise ValueError(f"unknown runner kind {config.runner.kind!r}")
     store = Store(config.database)
-    github = GitHubApp(
-        config.github.app_id,
-        config.github.private_key_file.read_text(encoding="utf-8"),
-        api_url=config.github.api_url,
-        transport=transport,
-        clock=clock,
-        installation_lookup=store.installation_for,
+    github = github_app(
+        config, transport=transport, clock=clock, installation_lookup=store.installation_for
     )
     push = kuma_push(config)
+    registry = ProjectRegistry(config.profiles_dir, github)
     return Orchestrator(
         store,
         github,
-        ProjectRegistry(config.profiles_dir, github),
+        registry,
         factory(config.runner.options),
         shadow_repo=config.shadow.repo,
         operator=config.shadow.operator,
@@ -727,7 +756,78 @@ def build_orchestrator(
         quota=quota_reader(config),
         quota_interval=config.quota.read_interval if config.quota else READ_INTERVAL,
         retention=retention_sweeper(config),
+        index=index_sync(config, store, transport=transport, clock=clock),
     )
+
+
+def index_sync(
+    config: Config,
+    store: Store,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    clock: Clock = utc_now,
+) -> IndexSync:
+    """The index's writer, reading through ``index_reader``."""
+    reader = index_reader(config, store, transport=transport, clock=clock)
+    return IndexSync(IndexStore(config.database), reader, clock)
+
+
+def index_reader(
+    config: Config,
+    store: Store,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    clock: Clock = utc_now,
+) -> GitHubApp:
+    """The index's GitHub reads: ``github_app`` with the ``[index] rate_floor`` pause."""
+    return github_app(
+        config,
+        transport=transport,
+        clock=clock,
+        installation_lookup=store.installation_for,
+        rate_floor=config.index.rate_floor,
+    )
+
+
+def github_app(
+    config: Config,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    clock: Clock = utc_now,
+    installation_lookup: Callable[[str], int | None] = lambda repo: None,
+    rate_floor: int | None = None,
+) -> GitHubApp:
+    """The one way kibitzbot reaches GitHub: the App, reading repositories without it
+    through ``[github] public_read_installation`` (public data only) or failing closed."""
+    return GitHubApp(
+        config.github.app_id,
+        config.github.private_key_file.read_text(encoding="utf-8"),
+        api_url=config.github.api_url,
+        transport=transport,
+        clock=clock,
+        installation_lookup=installation_lookup,
+        public_read_installation=config.github.public_read_installation,
+        rate_floor=rate_floor,
+    )
+
+
+def reconcile_index(sync: IndexSync, repos: list[str]) -> None:
+    """One reconciliation of every repository; a failing repository does not stop the rest."""
+    for repo in repos:
+        try:
+            report = sync.reconcile(repo)
+        except NotInstalled as exc:
+            log.error("issue index: %s", exc)
+        except (GitHubError, httpx.HTTPError) as exc:
+            log.warning("issue index: reconciling %s failed: %s", repo, exc)
+        else:
+            log.info(
+                "issue index: %s %s, %d fetched, %d removed",
+                repo,
+                "backfilled" if report.complete else "reconciled",
+                report.fetched,
+                report.removed,
+            )
 
 
 class RunLockBusy(RuntimeError):
@@ -769,6 +869,17 @@ def serve(config: Config) -> None:
             daemon=True,
         )
         beat_thread.start()
+        if orchestrator.index is not None:
+            threading.Thread(
+                target=_index_reconciliation,
+                args=(
+                    orchestrator.index,
+                    orchestrator.registry.repos(),
+                    config.index.reconcile_interval.total_seconds(),
+                    stop,
+                ),
+                daemon=True,
+            ).start()
         log.info("listening on 127.0.0.1:%d%s", config.port, WEBHOOK_PATH)
         try:
             while True:
@@ -794,4 +905,13 @@ def _heartbeats(
         orchestrator.beat(push)
         if paused and orchestrator.store.pause() is None:
             wake.set()
+        stop.wait(interval)
+
+
+def _index_reconciliation(
+    sync: IndexSync, repos: list[str], interval: float, stop: threading.Event
+) -> None:
+    """Index thread: reconcile at start (the first pass backfills), then every interval."""
+    while not stop.is_set():
+        reconcile_index(sync, repos)
         stop.wait(interval)

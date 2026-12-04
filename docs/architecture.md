@@ -30,7 +30,7 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
 ```
 
 - **接收**：服务只监听 `127.0.0.1`，入口只有 `POST /webhook/github`。`X-Hub-Signature-256` 不对返回 401；同一个 `X-GitHub-Delivery` 第二次到达返回 200，不再处理。事件先写进 SQLite 再返回 202，所以进程在确认之后、处理之前退出，事件也不会丢，重启后照常处理。
-- **路由**：读取 GitHub 失败（例如核对标签时网络不通）时，事件留在库里，下一轮再处理。
+- **路由**：读取 GitHub 失败（例如核对标签时网络不通）时，事件留在库里，下一轮再处理。有 profile 的仓库，它的每个 `issues` 和 `issue_comment` 事件（不管是否触发分诊）都把对应 issue 标记给 [issue 索引](#issue-索引)，处理完这一轮事件后重新抓取。
 - **触发策略**是一个纯函数（`kibitzbot.trigger.decide`），输入是事件、issue 当前状态、作者关系、限流计数和 profile，输出是忽略、记为 skipped、开始分诊或限流之一。目前的规则：
   - Maintainer（作者关系为 OWNER、MEMBER 或 COLLABORATOR）开的 issue 默认不分诊，记为 `skipped`；profile 的 `triage_maintainer_issues: true` 可以改变这一点。Maintainer 在 `skipped` 的 issue 下评论并 @kibitzbot 时开始分诊。
   - 已关闭的 issue、pull request 和 bot 自己产生的事件一律忽略。
@@ -108,8 +108,9 @@ Harness 网络（internal）                        Exec 网络（internal）
 - **MCP 服务**在 Orchestrator 进程里运行，监听本次运行目录下的 Unix socket；Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
-- **返回给 agent 的输出有上限，执行记录完整保存**：MCP 服务对每个工具（包括以后的 issue 索引查询工具）返回给 agent 的结果统一设上限，按 UTF-8 计 4000 字节；超出时只返回开头和结尾，中间注明省略的字节数，`structuredContent` 放不下时不返回。返回的内容从工具自己保存的文本（对 `exec_command` 就是执行记录里的那份）截取，agent 看到的每一行都在执行记录里，复现核查因此不受影响。原因：agy 1.5.23 会把过长的工具结果换成预览，再让 agent 去读 agy HOME 里的完整输出文件，而 settings 禁止读那个目录，这次读取会让整个阶段按 Soft denial 作废。实测约 6.6 KB 的结果原样到达、约 16 KB 的被换成预览；agy 按字符、字节还是 token 计数未确认，4000 字节在多字节文字下也留有余量。
-- **执行记录**：每条命令写一条 `{command, cwd, exit_code, timed_out, stdout, stderr, duration, started_at}`，超时的命令 `exit_code` 为空。记录由 Orchestrator 写，不在 Exec container 里，命令改不了它；它是复现核查的权威依据。同一个 MCP 服务以后还会提供只读的 issue 索引查询工具，数据在 Orchestrator 一侧。
+- **返回给 agent 的输出有上限，执行记录完整保存**：MCP 服务对每个工具返回给 agent 的结果统一设上限，按 UTF-8 计 4000 字节；超出时只返回开头和结尾，中间注明省略的字节数，`structuredContent` 放不下时不返回。返回的内容从工具自己保存的文本（对 `exec_command` 就是执行记录里的那份）截取，agent 看到的每一行都在执行记录里，复现核查因此不受影响。原因：agy 1.5.23 会把过长的工具结果换成预览，再让 agent 去读 agy HOME 里的完整输出文件，而 settings 禁止读那个目录，这次读取会让整个阶段按 Soft denial 作废。实测约 6.6 KB 的结果原样到达、约 16 KB 的被换成预览；agy 按字符、字节还是 token 计数未确认，4000 字节在多字节文字下也留有余量。
+- **执行记录**：每条命令写一条 `{command, cwd, exit_code, timed_out, stdout, stderr, duration, started_at}`，超时的命令 `exit_code` 为空。记录由 Orchestrator 写，不在 Exec container 里，命令改不了它；它是复现核查的权威依据。
+- **issue 索引查询工具**：同一个 MCP 服务还提供只读的 `search_issues` 和 `fetch_issue_thread`（`DockerBackend(run_tools=...)` 按运行注入），数据只来自本地索引，工具不持有 GitHub 凭据。它们自己分页，每次返回连同 `structuredContent` 都在上述 4000 字节以内，不靠服务的截断，见 [issue 索引](#issue-索引)。
 
 ### 阶段失败与证据核查
 
@@ -132,6 +133,50 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
 - 镜像按周期清理（默认每天一次）：kibitzbot 标记的镜像里，标签不是当前定义的（旧版本）和悬空的层被删除。
 
+## issue 索引
+
+每个接入的仓库在状态库里有一份 issue 和 pull request 的本地索引（`kibitzbot.index`）。它给 Classification 提示词提供查重候选，也是 MCP 查询工具的数据来源。索引能还原任何一个条目在某个截断时间点的样子，Replay 用它对 agent 隐去截断之后才发生的事。
+
+### 存什么、从哪里来
+
+每个条目存一份抓取时的当前值，加上倒推所需的历史。读取只用 App 已有的 Issues（读）和 Metadata 权限：
+
+| 内容 | 来源 |
+|---|---|
+| 标题、正文、状态、关闭原因、作者、创建和更新时间、当前标签 | REST `GET /repos/{repo}/issues/{n}`（或 issues 列表里的同一条） |
+| 是否 pull request、合并时间 | 同上的 `pull_request` 字段及其 `merged_at` |
+| 评论 | REST timeline 的 `commented` 事件 |
+| 标签变化、改名（旧标题和新标题）、关闭和重开 | REST timeline 的 `labeled` / `unlabeled`、`renamed`、`closed` / `reopened` |
+| 提到该条目的 pull request（及其合并、关闭时间） | REST timeline 的 `cross-referenced` |
+| 引用该条目的提交、关闭它的提交 | REST timeline 的 `referenced`、`closed` 的 `commit_id` |
+| pull request 的合并提交 | 该 pull request 自己的 timeline 里 `merged` 事件的 `commit_id` |
+| 关闭原因（每一次关闭）、关闭者（pull request 或提交） | GraphQL `ClosedEvent.stateReason`、`closer` |
+| 侧栏关联的 pull request | GraphQL `ConnectedEvent` / `DisconnectedEvent` |
+| 正文和评论的编辑历史 | GraphQL `lastEditedAt` 和 `userContentEdits`（每个版本的全文，最早一条就是原文） |
+
+没有 Pull requests 权限时，issues 列表里不出现 pull request，所以对账时按编号逐个抓列表跳过的编号。
+
+### 保持最新
+
+- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。抓取失败时标记保留，下一轮再试。
+- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。
+- 每个条目整体替换，查询不会看到更新到一半的条目。
+
+### 截断时间点
+
+查询都经过一个绑定了仓库和截断时间点的视图，取值是运行上下文的 `RunContext.as_of`：Replay 是目标 issue 的创建时间，live 运行没有截断（索引最近一次同步的样子）。同一个运行里的两个 MCP 工具和提示词候选用的是同一个截断，工具的参数里没有能改动它的字段，多给参数会报错。在截断时间点：
+
+- 之后才创建的条目不存在；`fetch_issue_thread` 对它和对不存在的编号给出相同的回答；
+- 标题、标签、状态和关闭原因从当前值出发，按截断之后的改名、标签变化、关闭和重开事件倒推回去；
+- 只保留截断之前的评论，以及截断之前就已存在的关联 pull request、关闭关联和引用提交，pull request 的状态取截断时的状态；
+- 正文或评论在截断之后被编辑过的，用编辑历史还原截断时的文字；没有编辑历史（GraphQL 没给）或截断时那个版本已被删除的，不返回这段文字，标为“已扣留”。拿不到编辑历史时，最后编辑时间只能按 `updated_at` 估计，所以 `updated_at` 晚于截断的文字一律扣留。任何情况下都不返回当前文字。
+
+搜索在还原后的条目上做（BM25；中文按相邻两个字切分），截断之后才出现的文字既不会命中，也不影响排序。提示词里的候选取与目标 issue 的标题和正文最相近、且早于它创建的 5 个条目，live 运行也只看早于它的条目。
+
+### 输出大小
+
+两个查询工具的每次返回都在 MCP 服务的上限（UTF-8 4000 字节）以内，不靠服务截断：返回只有 JSON 文本、不带 `structuredContent`。`search_issues` 最多返回 10 条，放不下的不返回；`fetch_issue_thread` 分页：第 1 页是标题、状态、标签和关联（列表太长时少列几项，并写明没列出的条数），后面依次是正文和评论，过长的文字分成几段，每页写明总页数、之后还有多少条评论和下一页怎么取。提示词里的重复候选也不超过 4000 字节，每个候选分得同样的篇幅，正文摘录按篇幅缩短。
+
 ## 写操作与 Draft
 
 工作流在运行中计划写操作（👀、映射后的标签、评论、以 duplicate 关闭），运行成功结束后一并交给写入链路（`kibitzbot.writes.WritePublisher`），这是对 GitHub 写入的唯一入口：
@@ -143,7 +188,7 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 
 评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（只留对 Reporter 的 @、去掉图片和仓库外链接、截断到配置的长度）。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
 
-所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。
+所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。App 没有安装的公开仓库（例如只做 Replay 的项目），用 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据，写操作在发请求前就被拒绝；没有配置时这类仓库读不了（fail closed）。服务、issue 索引和接入命令都经 `kibitzbot.github.GitHubApp` 这一个入口做这个选择，见[运维](operations.md#没有安装-app-的公开仓库)。
 
 ## 状态存储
 
