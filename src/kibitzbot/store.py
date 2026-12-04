@@ -1045,14 +1045,29 @@ class Store:
             ),
         )
 
-    def note_label_additions(self, job_id: int, labels: list[str]) -> None:
+    def note_label_additions(self, job_id: int, labels: list[str]) -> list[str]:
         """Note, before the request, the labels ``job_id`` is about to add to its issue
         because the issue lacks them: if GitHub applies the request but its answer is lost,
-        the retried write still knows they are kibitzbot's."""
+        the retried write still knows they are kibitzbot's. Returns the labels not noted
+        before."""
+        with self.transaction():
+            return [
+                label
+                for label in labels
+                if self._conn()
+                .execute(
+                    "INSERT OR IGNORE INTO label_additions (job_id, label) VALUES (?, ?)",
+                    (job_id, label),
+                )
+                .rowcount
+            ]
+
+    def forget_label_additions(self, job_id: int, labels: list[str]) -> None:
+        """Drop noted labels whose addition GitHub refused: the request did not apply."""
         with self.transaction():
             for label in labels:
                 self._conn().execute(
-                    "INSERT OR IGNORE INTO label_additions (job_id, label) VALUES (?, ?)",
+                    "DELETE FROM label_additions WHERE job_id = ? AND label = ?",
                     (job_id, label),
                 )
 

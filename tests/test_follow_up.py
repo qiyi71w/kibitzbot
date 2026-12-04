@@ -577,6 +577,29 @@ def test_label_add_whose_response_was_lost_keeps_its_owner(
     assert env.github.labels_of(TARGET, 1) == [*kept, "enhancement"]
 
 
+@pytest.mark.parametrize(("status", "kept"), [(422, ["bug"]), (502, [])])
+def test_label_a_maintainer_adds_after_github_refused_kibitzbots_add_stays_theirs(
+    env: Env, status: int, kept: list[str]
+) -> None:
+    env.set_profile(stage="comments")
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.open_issue(1)
+    fail_once(env, "POST", f"/repos/{TARGET}/issues/1/labels", status=status)
+    env.step()  # GitHub answers the label add with an error without applying it
+    assert env.github.labels_of(TARGET, 1) == []
+    env.github.issues_of(TARGET)[1]["labels"].append({"name": "bug"})  # a Maintainer
+    env.step()  # the job resumes and retries the label write
+    assert env.state(TARGET, 1) == "reported"
+    comment(env, REPORTER, "It is more of a feature request.")
+    change = ClassificationChange(Primary.ENHANCEMENT, Priority.NONE, 0, "")
+    env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict(classification_change=change)))])
+    release(env)
+
+    # A refusal (4xx) left nothing of kibitzbot's; after a 5xx the outcome is unknown and
+    # the label stays counted as kibitzbot's, as after a lost answer.
+    assert env.github.labels_of(TARGET, 1) == [*kept, "enhancement"]
+
+
 def test_needs_info_then_reporter_reply_reruns_the_reproduction(env: Env) -> None:
     needs_info = reproduction_verdict(
         outcome=ReproductionOutcome.NEEDS_INFO, missing_info=("version",)

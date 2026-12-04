@@ -210,15 +210,20 @@ class WritePublisher:
                 stage = current if current.rank < stage.rank else stage
                 drafted.append((position, op))
                 continue
+            noted: list[str] = []
             if op.kind is WriteKind.LABELS:
-                self._store.note_label_additions(job.id, done.payload["labels"])
+                noted = self._store.note_label_additions(job.id, done.payload["labels"])
             if op.kind is WriteKind.CLOSE:
                 self._store.start_close(job.repo, job.number, self._clock())
             try:
                 self._execute(job.repo, job.number, op)
             except GitHubError as exc:
-                if op.kind is WriteKind.CLOSE and exc.status is not None and exc.status < 500:
-                    self._store.settle_close(job.repo, job.number)
+                if exc.status is not None and exc.status < 500:
+                    # Refused: nothing was applied, so the note made for it goes too.
+                    if op.kind is WriteKind.CLOSE:
+                        self._store.settle_close(job.repo, job.number)
+                    if noted:
+                        self._store.forget_label_additions(job.id, noted)
                 raise
             with self._store.transaction():
                 self._store.record_write(
