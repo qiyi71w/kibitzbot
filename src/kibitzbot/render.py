@@ -172,7 +172,12 @@ _MD_IMAGE_REFERENCE = re.compile(_UNESCAPED + r"!\[([^\]]*)\]\[([^\]]*)\]")
 """``![alt][label]`` and ``![label][]``."""
 _MD_IMAGE_SHORTCUT = re.compile(_UNESCAPED + r"!\[([^\]]+)\](?![\[(])")
 """``![label]``."""
-_DEFINITION_LINE = re.compile(r"^[ \t]*\[([^\]]+)\]:[^\n]*\n?", re.MULTILINE)
+_DEFINITION_LINE = re.compile(
+    r"^(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])[ \t]))*[ \t]*\[([^\]]+)\]:[^\n]*\n?", re.MULTILINE
+)
+"""A link reference definition line, with the markers of the block quotes and list items
+holding it (``> - [label]: url``): a definition in a container block defines its label for
+the whole document (GFM 0.29-gfm, 4.7, example 187)."""
 _BRACKETED = re.compile(r"\[([^\]]+)\]")
 _HTML_IMAGE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _HTML_LINK = re.compile(r"<a\b[^>]*?href\s*=\s*[\"']?([^\"'\s>]*)[^>]*>(.*?)</a\s*>", re.I | re.S)

@@ -218,6 +218,17 @@ def test_heading_language(
         (f"Before ![Shot] after\n\n[shot]: {SHOT} 'title'", "Before  after"),
         # A definition a remaining link uses stays.
         (f"![shot] and [shot]\n\n[shot]: {SHOT}", f"and [shot]\n\n[shot]: {SHOT}"),
+        # A definition inside a container block (block quote, list item, nested or
+        # indented) defines its label for the whole document (GFM 0.29-gfm, 4.7 and its
+        # example 187; list items hold blocks like block quotes, 5.2); it goes with the
+        # line's container markers.
+        (f"Before ![shot][shot] after\n>\n> [shot]: {SHOT}", "Before  after\n>"),
+        (f"Before ![shot][shot] after\n\n- [shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot][shot] after\n\n> > [shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot] after\n\n1. [shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot][] after\n\n> - [shot]: {SHOT}", "Before  after"),
+        (f"- Before ![shot][shot] after\n\n  [shot]: {SHOT}", "- Before  after"),
+        (f"![shot] and [shot]\n\n> [shot]: {SHOT}", f"and [shot]\n\n> [shot]: {SHOT}"),
         # An escaped "!" before a link, and brackets with no definition, are no images.
         (
             f"See \\![指南][guide].\n\n[guide]: {GUIDE}",
