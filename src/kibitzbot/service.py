@@ -333,8 +333,10 @@ class Orchestrator:
         self, repo: str, number: int, *, again: bool = False
     ) -> tuple[ReplaySample, list[int]]:
         """Select the issue as a Replay sample and queue its pre-fix and post-fix jobs in
-        the Replay lane; a version already replayed without failure is skipped unless
-        ``again``. An excluded sample is stored, so the report lists it, but not queued."""
+        the Replay lane; a version already replayed without failure on the same commit is
+        skipped unless ``again``. Results and queued jobs of an earlier selection on other
+        commits (another fix) are not reused. An excluded sample is stored, so the report
+        lists it, but not queued."""
         setup = self._replay_setup
         if setup is None:
             raise ValueError("Replay is not configured")
@@ -349,14 +351,13 @@ class Orchestrator:
             if sample.excluded is not None:
                 return sample, queued
             earlier = self.store.replay_jobs(profile.repo, number)
-            for kind, commit in (
-                (JobKind.REPLAY_PRE_FIX, sample.pre_fix_commit),
-                (JobKind.REPLAY_POST_FIX, sample.merge_commit),
-            ):
+            for kind in (JobKind.REPLAY_PRE_FIX, JobKind.REPLAY_POST_FIX):
+                commit = sample.commit_for(kind)
                 replayed = any(
                     job.kind is kind
                     and job.status is JobStatus.DONE
                     and not (job.result or "").startswith("failed")
+                    and self.store.replay_job(job.id).commit == commit
                     for job in earlier
                 )
                 if commit is not None and (again or not replayed):

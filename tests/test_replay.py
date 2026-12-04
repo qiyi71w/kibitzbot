@@ -41,7 +41,7 @@ from kibitzbot.replay.clone import (
     check_restricted_clone,
     clone_pool_sources,
 )
-from kibitzbot.replay.report import agrees, names_fix
+from kibitzbot.replay.report import agrees, names_fix, render, score_project
 from kibitzbot.replay.samples import select_sample
 from kibitzbot.runner import PhaseOutcome, PhaseRunner, SessionRef
 from kibitzbot.runtime.docker import Docker
@@ -819,6 +819,119 @@ def test_a_failed_phase_ends_the_job_without_writes(env: Env, history: History) 
     assert [env.store.job(j).kind for j in again] == [JobKind.REPLAY_PRE_FIX]
 
 
+OTHER_FIX = 10
+"""A second fix pull request, squash-merged as ``History.later`` (its first parent is
+``History.merge``)."""
+
+
+def _refixed(env: Env, history: History) -> None:
+    """The issue index now says pull request ``OTHER_FIX`` fixed the issue (it was reopened,
+    say, and closed again by another fix)."""
+    _index(
+        env,
+        replace(
+            _issue(ISSUE, events=[_labeled("bug", timedelta(seconds=2)), _closed_by_pr(OTHER_FIX)]),
+            fetched_at=FIXED + timedelta(days=2),
+        ),
+        _pull_request(OTHER_FIX, history.later),
+    )
+
+
+def test_reselecting_another_fix_replays_both_versions_and_scores_none_of_the_old_runs(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    fixed = replace(NO_REPRO, fixed_in=f"#{FIX_PR}")
+    runner = _Recorder(
+        env, [(Phase.CLASSIFICATION, succeeded(fixed)), (Phase.CLASSIFICATION, succeeded(fixed))]
+    )
+    service = _start(env, runner)
+    service.queue_replay(TARGET, ISSUE)
+    env.step()
+    # The same fix again (say, to record its pull request's commits) replays nothing.
+    assert service.queue_replay(TARGET, ISSUE)[1] == []
+
+    _refixed(env, history)
+    sample, jobs = service.queue_replay(TARGET, ISSUE)
+
+    assert (sample.fix_pr, sample.pre_fix_commit, sample.merge_commit) == (
+        OTHER_FIX,
+        history.merge,
+        history.later,
+    )
+    assert [(env.store.job(j).kind, env.store.replay_job(j).commit) for j in jobs] == [
+        (JobKind.REPLAY_PRE_FIX, history.merge),
+        (JobKind.REPLAY_POST_FIX, history.later),
+    ]
+    # Until they run, the runs for the earlier fix score nothing for this one.
+    assert score_project(env.store, TARGET, _profile()).jobs == []
+
+
+def test_jobs_queued_for_an_earlier_fix_never_run_after_reselection(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = _Recorder(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NO_REPRO)), (Phase.CLASSIFICATION, succeeded(NO_REPRO))],
+    )
+    service = _start(env, runner)
+    _, (old_pre, old_post) = service.queue_replay(TARGET, ISSUE)
+    # The service has the old pre-fix job running when the issue is selected again.
+    claimed = env.store.claim()
+    assert claimed is not None
+    assert claimed.id == old_pre
+
+    _refixed(env, history)
+    _, jobs = service.queue_replay(TARGET, ISSUE)
+    # The old pre-fix job then goes back to the queue (a login problem, say).
+    env.store.requeue_job(old_pre, "classification: auth_failed")
+    env.step()
+
+    assert old_pre not in jobs
+    assert old_post not in jobs
+    assert [env.store.replay_job(j).commit for j in jobs] == [history.merge, history.later]
+    assert all(env.store.job(j).result == "classified: bug" for j in jobs)
+    for old in (old_pre, old_post):
+        assert env.store.runs_of(old) == []
+        assert (env.store.job(old).result or "").startswith("superseded")
+    assert len(runner.calls) == 2
+
+
+def test_report_counts_the_samples_evaluated_on_both_versions(env: Env, history: History) -> None:
+    _index(
+        env,
+        _issue(ISSUE, events=[_closed_by_pr()]),
+        _issue(UNLABELLED, labels=("ready",), events=[_closed_by_pr()]),
+        _issue(ENHANCEMENT, labels=("enhancement",), events=[_closed_by_pr()]),
+        _pull_request(FIX_PR, history.merge),
+    )
+    _quota(env)
+    runner = _Recorder(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),  # #5 pre-fix
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),  # #5 post-fix
+            (Phase.CLASSIFICATION, failed(ErrorKind.SOFT_DENIED)),  # #8 pre-fix
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),  # #8 post-fix
+        ],
+    )
+    service = _start(env, runner)
+    for number in (ISSUE, UNLABELLED):
+        service.queue_replay(TARGET, number)
+    env.step()
+    service.queue_replay(TARGET, ENHANCEMENT)  # queued, not run yet
+
+    lines = render(score_project(env.store, TARGET, _profile()), _profile(), env.store)
+
+    # Only #5 has a result on both versions; #8 failed one, #9 has run neither.
+    assert lines[1] == (
+        "  samples: 3 selected, 3 runnable, 0 excluded; 1 evaluated on both versions"
+    )
+
+
 def test_platform_unavailable_comes_from_classification_without_reproduction(
     env: Env, history: History
 ) -> None:
@@ -951,6 +1064,31 @@ def test_fixed_in_must_name_the_fix_pull_request_its_merge_commit_or_its_own_com
     fixed_in: str, expected: bool
 ) -> None:
     assert names_fix(fixed_in, TARGET, FIX_PR, MERGE, PR_COMMITS) is expected
+
+
+AMBIGUOUS_MERGE = ((MERGE, 9), (SECOND_PARENT, 7), (INSIDE, 9))
+"""The same pull request, where the merge commit's 7- and 8-digit prefixes are ambiguous."""
+
+
+@pytest.mark.parametrize(
+    ("fixed_in", "pr_commits", "expected"),
+    [
+        ("1234567", AMBIGUOUS_MERGE, False),
+        ("fixed by 12345678", AMBIGUOUS_MERGE, False),
+        ("https://github.com/example/widgets/commit/1234567", AMBIGUOUS_MERGE, False),
+        ("123456789", AMBIGUOUS_MERGE, True),
+        (MERGE, AMBIGUOUS_MERGE, True),
+        ("#6", AMBIGUOUS_MERGE, True),
+        # Selected before the commits were recorded: no prefix is known to be unambiguous.
+        ("1234567", (), False),
+        (MERGE, (), True),
+        ("#6", (), True),
+    ],
+)
+def test_an_ambiguous_prefix_of_the_merge_commit_does_not_count(
+    fixed_in: str, pr_commits: tuple[tuple[str, int], ...], expected: bool
+) -> None:
+    assert names_fix(fixed_in, TARGET, FIX_PR, MERGE, pr_commits) is expected
 
 
 def test_fixed_in_recognizes_commits_inside_the_pull_request_but_not_before_it(

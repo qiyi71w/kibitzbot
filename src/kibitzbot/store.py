@@ -447,6 +447,15 @@ class ReplaySample:
     """Why the sample is not run; ``None`` when it is runnable."""
     selected_at: datetime
 
+    def commit_for(self, kind: JobKind) -> str | None:
+        """The commit the sample's ``kind`` of Replay job runs on: a job on any other commit
+        replays an earlier selection (another fix) and is no result of this one."""
+        if kind is JobKind.REPLAY_PRE_FIX:
+            return self.pre_fix_commit
+        if kind is JobKind.REPLAY_POST_FIX:
+            return self.merge_commit
+        raise ValueError(f"{kind} is not a Replay job kind")
+
 
 @dataclass(frozen=True, slots=True)
 class ReplayJobRow:
@@ -1313,16 +1322,36 @@ class Store:
         self, kind: JobKind, repo: str, number: int, commit: str, now: datetime
     ) -> int:
         """Queue a Replay job of ``kind`` on ``commit`` in the Replay lane, gated as the run
-        type of the same name; an unfinished one for the issue is reused."""
+        type of the same name. An unfinished one for the issue on ``commit`` is reused; one
+        still queued on another commit (an earlier selection's fix) is finished as
+        superseded, and one running on another commit is left to end on its own."""
         if not kind.is_replay:
             raise ValueError(f"{kind} is not a Replay job kind")
         with self.transaction():
-            job_id = self.enqueue(
-                Lane.REPLAY, kind, repo, number, "replay", now, run_type=RunType(kind.value)
+            for job in self.replay_jobs(repo, number):
+                if job.kind is not kind or job.status is JobStatus.DONE:
+                    continue
+                if self.replay_job(job.id).commit == commit:
+                    return job.id
+                if job.status is JobStatus.QUEUED:
+                    self.finish_job(job.id, f"superseded: selected again at {commit}", now)
+            cur = self._conn().execute(
+                "INSERT INTO jobs (lane, lane_rank, priority, kind, repo, number, source,"
+                " status, run_type, enqueued_at) VALUES (?, ?, 0, ?, ?, ?, 'replay', ?, ?, ?)",
+                (
+                    Lane.REPLAY.value,
+                    Lane.REPLAY.rank,
+                    kind.value,
+                    repo,
+                    number,
+                    JobStatus.QUEUED.value,
+                    RunType(kind.value).value,
+                    _ts(now),
+                ),
             )
+            job_id = int(cur.lastrowid or 0)
             self._conn().execute(
-                "INSERT OR IGNORE INTO replay_jobs (job_id, commit_id) VALUES (?, ?)",
-                (job_id, commit),
+                "INSERT INTO replay_jobs (job_id, commit_id) VALUES (?, ?)", (job_id, commit)
             )
             return job_id
 

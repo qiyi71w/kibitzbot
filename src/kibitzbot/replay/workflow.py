@@ -82,6 +82,10 @@ class ReplayWorkflow:
         if sample is None or sample.excluded is not None:
             return self._finish(job, "failed: the sample is not runnable")
         row = self._store.replay_job(job.id)
+        commit = sample.commit_for(job.kind)
+        if row.commit != commit:
+            # Queued for an earlier selection of the sample, with another fix.
+            return self._finish(job, f"superseded: selected again at {commit}")
         clone = self._work_dir / f"job-{job.id}"
         remove_clone(clone)  # left over from an interrupted run
         try:

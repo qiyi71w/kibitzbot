@@ -1,6 +1,7 @@
 """Replay scoring and ``replay report``.
 
-Each sample is scored on its latest finished job of each version:
+Each sample is scored on its latest finished job of each version on the sample's commits
+(a job run for an earlier selection with another fix is listed, not scored):
 
 - **Classification agreement**, pre-fix runs only, in label space: the predicted
   Classification maps through the profile's ``label_map`` to a label, which agrees when it
@@ -16,7 +17,8 @@ Each sample is scored on its latest finished job of each version:
 - **Reproduction confirmed** (reference only): pre-fix Reproductions with outcome
   ``reproduced`` and a passed audit, of those that ran.
 
-A phase that failed produces no score; the job and its error are listed.
+A phase that failed produces no score; the job and its error are listed. A sample is
+evaluated on both versions once both of those jobs exist and neither failed.
 """
 
 from __future__ import annotations
@@ -70,19 +72,23 @@ def names_fix(
     merge_commit: str,
     pr_commits: Sequence[tuple[str, int]],
 ) -> bool:
-    """Whether ``fixed_in`` points at pull request ``fix_pr`` of ``repo``, at
-    ``merge_commit`` (a prefix of at least 7 hex digits), or at one of ``pr_commits``: the
-    commits the pull request alone brings, each with the shortest prefix that names it
-    unambiguously (a shorter prefix is ambiguous and does not count)."""
+    """Whether ``fixed_in`` points at pull request ``fix_pr`` of ``repo``, or at a commit
+    only that pull request brings (``pr_commits``, ``merge_commit`` among them): by full id,
+    or by a prefix at least as long as the shortest that names the commit unambiguously
+    (recorded with it in ``pr_commits``). A commit with no such length recorded (a sample
+    selected before they were) counts by full id only."""
     text = fixed_in.strip()
     if not text:
         return False
-    merge = merge_commit.casefold()
+    shortest = dict(pr_commits)
+    if merge_commit:
+        shortest.setdefault(merge_commit, len(merge_commit))
 
     def names_commit(prefix: str) -> bool:
         prefix = prefix.casefold()
-        return (len(prefix) >= 7 and merge.startswith(prefix)) or any(
-            len(prefix) >= shortest and commit.startswith(prefix) for commit, shortest in pr_commits
+        return any(
+            len(prefix) >= length and commit.casefold().startswith(prefix)
+            for commit, length in shortest.items()
         )
 
     def same_repo(name: str | None) -> bool:
@@ -136,6 +142,15 @@ class ProjectScore:
 
     def finished(self, kind: JobKind | None = None) -> list[JobScore]:
         return [s for _, s in self.jobs if kind is None or s.job.kind is kind]
+
+    def evaluated(self) -> list[ReplaySample]:
+        """Samples whose both versions have a result: their latest finished job on the
+        sample's commit did not fail."""
+        done: dict[int, set[JobKind]] = {}
+        for sample, score in self.jobs:
+            if score.error is None:
+                done.setdefault(sample.number, set()).add(score.job.kind)
+        return [s for s in self.samples if done.get(s.number, set()) >= set(VARIANT)]
 
 
 def score_job(store: Store, sample: ReplaySample, job: Job, profile: ProjectProfile) -> JobScore:
@@ -191,10 +206,13 @@ def score_project(store: Store, repo: str, profile: ProjectProfile) -> ProjectSc
         if sample.excluded is not None:
             continue
         for kind in VARIANT:
+            commit = sample.commit_for(kind)
             jobs = [
                 j
                 for j in store.replay_jobs(sample.repo, sample.number)
-                if j.kind is kind and j.status is JobStatus.DONE
+                if j.kind is kind
+                and j.status is JobStatus.DONE
+                and store.replay_job(j.id).commit == commit
             ]
             if jobs:
                 project.jobs.append((sample, score_job(store, sample, jobs[-1], profile)))
@@ -228,7 +246,8 @@ def render(project: ProjectScore, profile: ProjectProfile, store: Store) -> list
     lines = [
         f"Replay report: {project.repo}",
         f"  samples: {len(project.samples)} selected, {len(runnable)} runnable,"
-        f" {len(project.samples) - len(runnable)} excluded",
+        f" {len(project.samples) - len(runnable)} excluded;"
+        f" {len(project.evaluated())} evaluated on both versions",
     ]
     pre = project.finished(JobKind.REPLAY_PRE_FIX)
     post = project.finished(JobKind.REPLAY_POST_FIX)

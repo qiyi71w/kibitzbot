@@ -164,7 +164,7 @@ bot 对目标仓库的写操作分四级开放，从低到高：
 
 | 条件 | 门槛 | 在哪里看 |
 |---|---|---|
-| Replay 样本数 | 至少 40 个 | `kibitz replay report <owner/name>` 的 `samples: … runnable` |
+| Replay 样本数 | 至少 40 个 | `kibitz replay report <owner/name>` 的 `samples: …; <n> evaluated on both versions`：修复前、修复后两个版本都已跑完且都没有失败的样本数。`runnable` 里还包括排队中、只跑完一个版本或运行失败的样本，不能用来判断这一项 |
 | Classification 一致率 | ≥ 80% | 同一份报告的 `Classification agreement (pre-fix only)` |
 | 修复前的重复误判 | 0 | `pre-fix duplicate misjudgments: 0 of <n>` |
 | 修复后的“已修复”识别率 | ≥ 70% | `post-fix "fixed" recognition` |

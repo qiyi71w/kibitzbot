@@ -426,9 +426,15 @@ def _drop_image_references(text: str) -> str:
     return _DEFINITION_LINE.sub(lambda m: "" if _label(m.group(1)) in unused else m.group(0), text)
 
 
+_LABEL_LINE = re.compile(rf"\n{_CONTAINERS}")
+"""A line break inside a label, with the container markers opening the next line."""
+
+
 def _label(label: str) -> str:
-    """A link label as Markdown matches it: case and runs of whitespace do not matter."""
-    return " ".join(label.split()).casefold()
+    """A link label as Markdown matches it: case and runs of whitespace do not matter, nor
+    the container markers opening each later line of a label in a block quote or list item
+    (``[foo\\n> bar]`` in a block quote is ``[foo bar]``)."""
+    return " ".join(_LABEL_LINE.sub(" ", label).split()).casefold()
 
 
 def _in_repo(url: str, repo: str) -> bool:

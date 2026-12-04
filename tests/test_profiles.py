@@ -80,6 +80,22 @@ def test_broken_and_duplicate_profiles_are_not_loaded(tmp_path: Path) -> None:
     assert len(loaded.errors) == 2
 
 
+@pytest.mark.parametrize("value", ["false", "[]", "0", "null", "''", "classification"])
+def test_phase_models_given_as_anything_but_a_mapping_is_rejected(
+    tmp_path: Path, value: str
+) -> None:
+    (tmp_path / "omitted.yaml").write_text(profile_yaml("example/omitted"))
+    (tmp_path / "empty.yaml").write_text(profile_yaml("example/empty", extra="phase_models: {}\n"))
+    (tmp_path / "bad.yaml").write_text(
+        profile_yaml("example/bad", extra=f"phase_models: {value}\n")
+    )
+
+    loaded = load_profiles(tmp_path)
+
+    assert sorted(loaded.profiles) == ["example/empty", "example/omitted"]
+    assert [error.problems for error in loaded.errors] == [["phase_models must be a mapping"]]
+
+
 def test_sandbox_profile_is_valid_shadow_and_uses_default_labels() -> None:
     profile = load_profile(REPO_ROOT / "profiles/qiyi71w/kibitzbot-sandbox.yaml")
 

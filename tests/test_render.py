@@ -254,6 +254,13 @@ def test_heading_language(
         (f"Before ![shot][] after\n\n> - [shot]: {SHOT}", "Before  after"),
         (f"- Before ![shot][shot] after\n\n  [shot]: {SHOT}", "- Before  after"),
         (f"![shot] and [shot]\n\n> [shot]: {SHOT}", f"and [shot]\n\n> [shot]: {SHOT}"),
+        # A label may run over several lines of its container block; the markers that open
+        # each line are not part of it.
+        (f"Before ![foo bar] after\n\n> [foo\n> bar]: {SHOT}", "Before  after"),
+        (f"Before ![x][foo bar] after\n\n> [foo\n> bar]: {SHOT}", "Before  after"),
+        (f"Before ![foo bar] after\n\n> > [foo\n> > bar]: {SHOT}", "Before  after"),
+        (f"> Before ![foo\n> bar] after\n\n[foo bar]: {SHOT}", "> Before  after"),
+        (f"see [foo bar]\n\n> [foo\n> bar]: {GUIDE}", f"see [foo bar]\n\n> [foo\n> bar]: {GUIDE}"),
         # An escaped "!" before a link, and brackets with no definition, are no images.
         (
             f"See \\![指南][guide].\n\n[guide]: {GUIDE}",

@@ -74,7 +74,7 @@ def parse_profile(data: object, *, source: str = "<profile>") -> ProjectProfile:
     triage_maintainer = data.get("triage_maintainer_issues", False)
     if not isinstance(triage_maintainer, bool):
         problems.append("triage_maintainer_issues must be true or false")
-    phase_models = _phase_models(data.get("phase_models") or {}, problems)
+    phase_models = _phase_models(data.get("phase_models", {}), problems)
     build_hints = data.get("build_hints", "")
     if not isinstance(build_hints, str):
         problems.append("build_hints must be a string")

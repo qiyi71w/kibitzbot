@@ -194,7 +194,7 @@ kibitz replay run <owner/name> <number> [<number> ...]   # 选样本、入队、
 kibitz replay report [<owner/name>]                      # 指标与每次运行的明细
 ```
 
-`replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`），已经有结果的版本不再重跑，加 `--again` 才会重跑。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
+`replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`）。在同一个提交上已经有成功结果的版本不再重跑，加 `--again` 才会重跑；上次结果是失败（`failed: …`）的版本不加 `--again` 也会重新入队。所以恢复失败的批次时直接再执行一次 `replay run` 即可，加 `--again` 会把已经成功的版本也重跑一遍。重新选样时修复 PR 变了（比如 issue 被 reopen 后由另一个 PR 修复），两个版本的提交也随之改变：之前在旧提交上的结果不沿用、不计分，只在明细里列出；还在排队的旧任务被作废（`superseded: …`），两个版本按新的提交重新入队。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
 
 每个 Replay 任务开始时构造自己的受限 clone：一个裸仓库，只有一个分支 `refs/heads/replay` 指向该版本的提交，没有 remote、标签和 reflog；构造方式是从 clone 池的裸 clone 只取这一个提交，构造后逐个核对对象库里的每个对象都能从这个提交到达，不满足就不运行。它作为 `RunContext.source` 交给 Phase runner，首次运行和第二步重跑的 worktree 都从它克隆；运行记录 `run.json` 的 `source`（重跑另有 `rerun_source`、`rerun_checkout`）记下这一点。`as_of` 是 issue 的创建时间，两个版本相同。任务结束后受限 clone 被删除，核验结果（提交、提交数、分支）留在状态库里，报告会列出。
 
@@ -202,9 +202,9 @@ kibitz replay report [<owner/name>]                      # 指标与每次运行
 
 - **Classification 一致率**：只统计修复前的运行，在标签空间里比较。预测的 Classification 经 profile 的 `label_map` 得到标签，这个标签在 issue 现有的、能由某个 Classification 映射得到的标签里，就算一致；issue 没有这样的标签时不计入，在报告里列出。修复后的版本已经含有修复，正确的输出是 `duplicate` 加上指向修复的 `fixed_in`，所以修复后的 Classification 不计入一致率，只用下面的“已修复”识别率计分；报告照样列出它的 `primary` 和 `fixed_in`。
 - **修复前的重复误判数**：样本都有修复，修复前预测为 `duplicate` 的都算误判。
-- **修复后的“已修复”识别率**：`fixed_in` 指向以下任一项才算识别成功：该样本的修复 PR（`#N`、`owner/name#N`、PR 链接等）；它的合并提交（至少 7 位前缀）；只属于这个 PR 的提交，即 `git rev-list <merge>^1..<merge>` 范围内的提交，比如合并提交的第二父或 PR 里的中间提交，写完整 SHA 或无歧义前缀都可以（至少 7 位，且长到在源 clone 里只指向这一个对象）。第一父及更早的提交、有歧义的前缀、不存在的提交都不算。这组提交在选样时从源 clone 算出并随样本保存，所以生成报告不需要访问 clone；在记录这组提交之前选的样本，对它再执行一次 `kibitz replay run` 就会重新选样并补上，已经跑完的版本不会重跑。
+- **修复后的“已修复”识别率**：`fixed_in` 指向以下任一项才算识别成功：该样本的修复 PR（`#N`、`owner/name#N`、PR 链接等）；只属于这个 PR 的提交，即 `git rev-list <merge>^1..<merge>` 范围内的提交，包括合并提交本身、合并提交的第二父和 PR 里的中间提交。提交写完整 SHA 或无歧义前缀都可以（至少 7 位，且长到在源 clone 里只指向这一个对象），合并提交也一样。第一父及更早的提交、有歧义的前缀、不存在的提交都不算。这组提交在选样时从源 clone 算出并随样本保存，所以生成报告不需要访问 clone；在记录这组提交之前选的样本，提交只认完整 SHA，对它再执行一次 `kibitz replay run` 就会重新选样并补上，修复 PR 没变时已经跑完的版本不会重跑。
 - **复现被确认的比例**（只作参考）：修复前跑了 Reproduction 的样本中，结论为 `reproduced` 且核查通过的比例。
 
-阶段失败的运行不打分，在明细里列出错误。issue 实际标签里有一部分可能是报告者选的 issue 模板自动加的，而不是分诊结论，它们照样计入；报告把 issue 创建后 60 秒内就有的标签标为 `[at filing]`。明细里还有作者（是否仓库所有者）、修复 PR、两个版本的提交和每次阶段运行的运行记录编号。
+阶段失败的运行不打分，在明细里列出错误。报告第二行的 `<n> evaluated on both versions` 是两个版本都有结果、且都没有失败的样本数，升档门槛的样本数看这一项。issue 实际标签里有一部分可能是报告者选的 issue 模板自动加的，而不是分诊结论，它们照样计入；报告把 issue 创建后 60 秒内就有的标签标为 `[at filing]`。明细里还有作者（是否仓库所有者）、修复 PR、两个版本的提交和每次阶段运行的运行记录编号。
 
 把项目调到 `shadow` 以上要先满足的样本数、一致率等门槛，见[运维的升档门槛](operations.md#升档门槛)。
