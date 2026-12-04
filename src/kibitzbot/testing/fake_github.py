@@ -137,6 +137,7 @@ class FakeGitHub:
             "user": {"login": author, "type": "User"},
             "author_association": association,
             "created_at": "2026-11-30T08:00:00Z",
+            "updated_at": "2026-11-30T08:00:00Z",
             "labels": [],
         }
         self.repos[repo.casefold()].issues[number] = issue
@@ -358,6 +359,7 @@ class FakeGitHub:
                 "user": {"login": "kibitzbot[bot]", "type": "Bot"},
                 "author_association": "NONE",
                 "created_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-01T00:00:00Z",
                 "labels": [],
             }
             repo.issues[number] = issue
