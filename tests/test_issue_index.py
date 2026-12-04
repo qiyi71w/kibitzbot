@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from conftest import APP_ID, TARGET, Env, profile_yaml, write_config
+from conftest import APP_ID, DESKTOP, TARGET, Env, profile_yaml, write_config
 from kibitzbot.cli import main
 from kibitzbot.context import RunContext
 from kibitzbot.github import APP_SOURCE, GitHubApp, GitHubError
@@ -724,6 +724,68 @@ def test_history_graphql_cannot_page_through_is_withheld_or_not_indexed(env: Env
     assert issue_index.view(TARGET, 80, None) is None
 
 
+def test_a_failed_first_thread_query_keeps_the_stored_item_and_its_mark(env: Env, index) -> None:
+    sync, issue_index = index
+    _closed_long_ago_thread(env)
+    sync.refresh(TARGET, 80)
+
+    env.clock.advance(timedelta(minutes=1))
+    sync.mark(TARGET, 80)
+    env.github.graphql_unavailable = {"Thread"}
+    sync.refresh_marked()
+
+    view = issue_index.view(TARGET, 80, AS_OF)
+    assert view is not None
+    assert view.state_reason == "not_planned"
+    assert [(p.number, p.via) for p in view.linked_pull_requests] == [(82, "connected")]
+    assert sync.store.marked() == [(TARGET, 80)]
+
+    env.github.graphql_unavailable = set()
+    env.clock.advance(timedelta(minutes=1))
+    sync.refresh_marked()
+    assert sync.store.marked() == []
+
+
+def _renamed_after_failing_item(env: Env, sync: IndexSync) -> None:
+    """Item 80 cannot be read to its end (its later timeline page keeps failing) and is
+    marked before item 22, which was renamed."""
+    _closed_long_ago_thread(env)
+    env.github.graphql_unavailable = {"ThreadTimeline"}
+    env.clock.advance(timedelta(hours=1))
+    sync.mark(TARGET, 80)
+    env.clock.advance(timedelta(minutes=1))
+    env.github.put_item(
+        TARGET, _issue(22, "Renamed", "x", "2026-03-16T00:00:00Z", "2026-12-01T12:30:00Z")
+    )
+    sync.mark(TARGET, 22)
+
+
+def test_an_item_that_keeps_failing_does_not_hold_up_the_other_refreshes(env: Env, index) -> None:
+    sync, issue_index = index
+    _renamed_after_failing_item(env, sync)
+
+    sync.refresh_marked()
+
+    assert issue_index.view(TARGET, 80, None) is None
+    renamed = issue_index.view(TARGET, 22, None)
+    assert renamed is not None
+    assert renamed.title == "Renamed"
+    assert sync.store.marked() == [(TARGET, 80)]
+
+
+def test_an_item_that_keeps_failing_does_not_stop_reconciliation(env: Env, index) -> None:
+    sync, issue_index = index
+    _renamed_after_failing_item(env, sync)
+
+    sync.reconcile(TARGET, full=True)
+
+    assert issue_index.view(TARGET, 80, None) is None
+    renamed = issue_index.view(TARGET, 22, None)
+    assert renamed is not None
+    assert renamed.title == "Renamed"
+    assert sync.store.marked() == [(TARGET, 80)]
+
+
 class _InterleavedReader:
     """Runs ``meanwhile`` just before the first read of ``path``, then reads on."""
 
@@ -1023,6 +1085,18 @@ def test_a_low_index_budget_postpones_webhook_refreshes_without_holding_up_runs(
     assert clock.waits == []
     assert reader.requests["core"] == 1  # nothing after the reply below the floor
     assert set(sync.store.marked()) == {(TARGET, 1), (TARGET, 5)}
+
+    # A repository whose installation the index has not looked up yet, marked first: still
+    # no core request before the reset.
+    env.github.put_item(
+        DESKTOP, _issue(3, "Cold", "x", "2026-03-01T00:00:00Z", "2026-03-01T00:00:00Z")
+    )
+    sync.store.mark(DESKTOP, 3, env.clock() - timedelta(days=1))
+    env.step()
+
+    assert reader.requests["core"] == 1
+    assert clock.waits == []
+    assert set(sync.store.marked()) == {(TARGET, 1), (TARGET, 5), (DESKTOP, 3)}
 
     clock.now += 65  # the core budget has reset
     env.github.rate_remaining = {"core": 5000, "graphql": 5000}
