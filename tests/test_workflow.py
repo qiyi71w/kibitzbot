@@ -7,7 +7,9 @@ outcomes and asserts the resulting issue state, Drafts and GitHub writes.
 from __future__ import annotations
 
 import re
+import shutil
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -18,7 +20,7 @@ from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.runner import PhaseOutcome, SessionRef
-from kibitzbot.store import JobKind, JobStatus, Lane
+from kibitzbot.store import JobKind, JobStatus, Lane, Store
 from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
 from kibitzbot.testing.fake_runner import (
     FAKE_CONVERSATION_ID,
@@ -29,6 +31,7 @@ from kibitzbot.testing.fake_runner import (
     reproduction_verdict,
     succeeded,
 )
+from kibitzbot.testing.repos import commit_files, make_bare_repo
 from kibitzbot.verdict import Primary, ReproductionOutcome
 
 NEEDS_REPRO = classification_verdict()
@@ -122,6 +125,14 @@ def test_failed_reproduction_audit_still_reports_not_reproduced(env: Env) -> Non
     assert "**Reproduction:** not reproduced" in comment
     assert "did not confirm" in comment
     assert "$ python -m pytest" not in comment
+    # Nothing of the agent's own account of the reproduction is published unconfirmed;
+    # the Classification's explanation stays.
+    assert "The parser raises on the reporter's input." not in comment
+    assert "I reproduced" not in comment
+    assert "Thanks for the report" in comment
+    # The reviewer still sees the Verdict and that its audit failed.
+    assert "#### reproduction (audit: failed)" in draft_body(env)
+    assert "I reproduced the error" in draft_body(env)
     runs = env.store.runs_for(TARGET, 1)
     assert [r.audit for r in runs] == [AuditStatus.NOT_APPLICABLE, AuditStatus.FAILED]
 
@@ -299,6 +310,10 @@ def test_auth_and_quota_failures_requeue_and_keep_the_session(
 class ProcessDied(BaseException):
     """Stands in for the service process being killed mid-run."""
 
+    @classmethod
+    def raise_(cls, *args: object, **kwargs: object) -> None:
+        raise cls
+
 
 class DyingRunner:
     def __init__(self, inner: FakePhaseRunner) -> None:
@@ -404,3 +419,82 @@ def test_issue_closed_before_its_run_is_not_triaged(env: Env) -> None:
     assert env.github.writes == []
     assert env.state(TARGET, 1) == "skipped"
     assert env.drafts() == {}
+
+
+def test_draft_opened_just_before_a_crash_is_the_one_later_runs_append_to(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The shadow repository accepted the new Draft issue; the process died before the
+    # database recorded it.
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.open_issue(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "record_draft_post", ProcessDied.raise_)
+        with pytest.raises(ProcessDied):
+            env.step()
+    assert list(env.drafts()) == [1]
+
+    orchestrator = env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    assert orchestrator.recover() == 1
+    env.step()
+    assert list(env.drafts()) == [1]
+    assert env.state(TARGET, 1) == "reported"
+
+    orchestrator.retry(TARGET, 1)
+    env.step()
+    assert list(env.drafts()) == [1]
+    [comment] = env.github.comments_of(SHADOW, 1)
+    assert "Comment with the `classification` report" in comment["body"]
+    assert env.store.drafts()[0].posts == 2
+
+
+def interrupted_after_classification(env: Env, remote: Path) -> str:
+    """Classify issue 1 on the remote's first commit, die in Reproduction, then move the
+    default branch on; returns the first commit."""
+    first = make_bare_repo(remote / TARGET, {"README.md": "first\n"})
+    env.remotes = remote
+    env.start(runner=DyingRunner(FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO))])))
+    env.open_issue(1)
+    with pytest.raises(ProcessDied):
+        env.step()
+    commit_files(remote / TARGET, {"README.md": "second\n"}, "second")
+    return first
+
+
+def test_resumed_run_stays_on_the_commit_its_finished_phases_saw(env: Env, tmp_path: Path) -> None:
+    first = interrupted_after_classification(env, tmp_path / "moving-remotes")
+
+    orchestrator = env.start(
+        [
+            (Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED)),
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+        ]
+    )
+    orchestrator.recover()
+    env.step()
+    assert env.state(TARGET, 1) == "reported"
+    assert env.runner.calls[0].ctx.commit == first
+
+    # A new job takes the default branch as it is now.
+    env.open_issue(2)
+    env.step()
+    assert env.runner.calls[1].ctx.commit != first
+    assert env.state(TARGET, 2) == "reported"
+
+
+def test_resumed_run_whose_commit_is_gone_fails_without_fetching_another(
+    env: Env, tmp_path: Path
+) -> None:
+    first = interrupted_after_classification(env, tmp_path / "moving-remotes")
+    shutil.rmtree(env.tmp / "clones")
+
+    orchestrator = env.start([])
+    orchestrator.recover()
+    env.step()
+
+    assert env.runner.calls == []
+    assert env.state(TARGET, 1) == "failed"
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert f"pinned commit {first}" in (record.last_error or "")
+    assert_no_target_writes(env)

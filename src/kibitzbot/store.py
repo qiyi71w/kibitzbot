@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS drafts (
     PRIMARY KEY (repo, number),
     UNIQUE (shadow_repo, shadow_number)
 );
+CREATE TABLE IF NOT EXISTS draft_openings (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
 CREATE TABLE IF NOT EXISTS draft_posts (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL COLLATE NOCASE,
@@ -209,6 +215,13 @@ _ISSUE_COLUMNS = {
     "closed_at": "TEXT",
 }
 """Issue columns added after the first release, added to older databases on open."""
+
+_JOB_COLUMNS = {
+    "run_type": "TEXT",
+    "pinned_source": "TEXT",
+    "pinned_commit": "TEXT",
+}
+"""Job columns added after the first release, added to older databases on open."""
 
 
 class Lane(StrEnum):
@@ -358,6 +371,11 @@ class Job:
     result: str | None
     priority: int = 0
     """Queue order within the lane: lower runs first."""
+    pinned_source: str | None = None
+    """The clone the job's first run used; ``None`` until it has one."""
+    pinned_commit: str | None = None
+    """The commit the job's first run was pinned to; every later run of the job (after a
+    re-queue or a restart) uses it too."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,13 +449,11 @@ class Store:
         self._local = threading.local()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn().executescript(_SCHEMA)
-        columns = {r["name"] for r in self._conn().execute("PRAGMA table_info(jobs)")}
-        if "run_type" not in columns:
-            self._conn().execute("ALTER TABLE jobs ADD COLUMN run_type TEXT")
-        columns = {r["name"] for r in self._conn().execute("PRAGMA table_info(issues)")}
-        for name, kind in _ISSUE_COLUMNS.items():
-            if name not in columns:
-                self._conn().execute(f"ALTER TABLE issues ADD COLUMN {name} {kind}")
+        for table, added in (("jobs", _JOB_COLUMNS), ("issues", _ISSUE_COLUMNS)):
+            columns = {r["name"] for r in self._conn().execute(f"PRAGMA table_info({table})")}
+            for name, kind in added.items():
+                if name not in columns:
+                    self._conn().execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -743,6 +759,13 @@ class Store:
             (run_type.value, priority, job_id),
         )
 
+    def pin_job(self, job_id: int, source: Path, commit: str) -> None:
+        """Record the clone and commit the job's runs use from now on."""
+        self._exec(
+            "UPDATE jobs SET pinned_source = ?, pinned_commit = ? WHERE id = ?",
+            (str(source), commit, job_id),
+        )
+
     def count_jobs(self, kind: JobKind, repo: str, number: int, since: datetime) -> int:
         """Jobs of ``kind`` queued for the issue after ``since``."""
         rows = self._rows(
@@ -857,6 +880,19 @@ class Store:
         )
         return (rows[0]["repo"], rows[0]["number"]) if rows else None
 
+    def start_draft_opening(self, repo: str, number: int, now: datetime) -> None:
+        """Note that the issue's Draft issue is about to be opened in the shadow repository:
+        until ``record_draft_post`` records it, it may exist there unrecorded."""
+        self._exec(
+            "INSERT OR IGNORE INTO draft_openings (repo, number, started_at) VALUES (?, ?, ?)",
+            (repo, number, _ts(now)),
+        )
+
+    def draft_opening_started(self, repo: str, number: int) -> bool:
+        return bool(
+            self._rows("SELECT 1 FROM draft_openings WHERE repo = ? AND number = ?", (repo, number))
+        )
+
     def record_draft_post(
         self,
         job: Job,
@@ -871,6 +907,10 @@ class Store:
                 "INSERT OR IGNORE INTO drafts (repo, number, shadow_repo, shadow_number,"
                 " created_at) VALUES (?, ?, ?, ?, ?)",
                 (job.repo, job.number, shadow[0], shadow[1], _ts(now)),
+            )
+            self._conn().execute(
+                "DELETE FROM draft_openings WHERE repo = ? AND number = ?",
+                (job.repo, job.number),
             )
             post_id = int(
                 self._conn()
@@ -1355,6 +1395,8 @@ def _job(r: sqlite3.Row) -> Job:
         enqueued_at=_dt(r["enqueued_at"]),
         result=r["result"],
         priority=r["priority"],
+        pinned_source=r["pinned_source"],
+        pinned_commit=r["pinned_commit"],
     )
 
 

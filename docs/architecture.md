@@ -45,7 +45,7 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
   - 窗口结束时（`kibitzbot.trigger.plan_batch`，与扣减在同一个事务里）：每位非 Maintainer 作者按滚动 1 小时计数再查一次，每批扣 1 次，扣了就超限的作者，他在这批里的事件全部移除、只计数；每日次数用完时，非 Maintainer 的事件全部移除。所以同一作者同时在多个 issue 上开着窗口，放行的批次也不会超过他的限额。剩下的事件为空就不运行。
   - 批次类别取剩下作者里身份最高的：Maintainer > Reporter > 第三方。只有第三方批次过 Quota reserve 闸门（R = 0.20）：放行时不满足就“降级忽略”，不运行、不扣次数；满足就以 `third_party_follow_up` 入队，调度时还会再过一次闸门。Maintainer 批次的队列优先级高于其他 Follow-up（也排在新 issue 之前）。同一个 issue 已有排队中的 Follow-up 时，新批次并入它，运行类型和优先级取两者中较高的。
 - **👀**：触发策略决定开始分诊时，事件处理当场就加 👀（实际阶段允许时），不等运行结束；加失败或阶段不够时，由这次运行的写入补上或列进 Draft。
-- **队列**存在 SQLite 里。同一时间只有一个运行；持有运行锁的进程才执行运行，所以 `serve` 和 `kibitz retry` 同时存在时也不会并发。live 任务排在 Replay 任务之前。
+- **队列**存在 SQLite 里。同一时间只有一个运行；持有运行锁的进程才执行运行，所以 `serve` 和 `kibitz retry` 同时存在时也不会并发。live 任务排在 Replay 任务之前。每取一个任务之前，先路由已落库的事件、放行到期的合并窗口：期间到达的 live 工作排到 Replay 任务前面，任务也能看到这些事件的结果（例如 reopen 设下的“不再关闭”标记）。正在跑的运行不会被打断。
 - **额度与暂停**（`kibitzbot.quota_guard.QuotaGuard`）：每个任务入队时带一个运行类型（`kibitzbot.quota.RunType`：新 issue、Reporter 或 Maintainer 的 Follow-up、第三方 Follow-up、Replay 修复前、Replay 修复后）。取任务前先读一次额度，这次读数也是 Quota reserve 闸门（纯函数 `kibitzbot.quota.gate`）的输入：受闸门约束的任务不满足条件时留在队列里，后面的任务照常执行。运行结束后再读一次，用前后差值更新该运行类型的 c。登录失效或某个额度池为 0 时队列整体暂停，暂停状态存在 SQLite 里，条件解除后自动恢复。规则见[运维](operations.md#quota-reserve)。
 - **心跳**：`serve` 另起一个线程，每 5 分钟定时读一次额度，再按暂停状态和 live 积压算出 up 或 down，推送到 Uptime Kuma（`kibitzbot.heartbeat`）。运行进行中心跳照常推送。
 
@@ -65,7 +65,7 @@ clone 池 fetch 失败（任何阶段之前）─▶ failed
 
 - Reproduction 续接 Classification 的会话，只在 profile 声明了可执行平台时进入。agent 判断这个 issue 只会出现在别的平台上时，结论是 `platform_unavailable`，必须写明 `required_platform` 和 `static_findings`；`needs_info` 必须列出 `missing_info`。缺这些字段的 Verdict 按 `schema_invalid` 处理（`kibitzbot.verdict.outcome_problems`）。
 - **profile 没有可执行平台**（v1 只有 `linux` 可以执行）而 Classification 认为需要复现时，不进入 Reproduction：所需平台取 profile 声明的平台，静态内容取 Classification 的 `static_findings` 和 `code_refs`。只有 Phase runner 交来的静态证据核对（`audit`）为 `passed` 时才出 `platform_unavailable` 报告；否则 issue 进入 `failed`，不产生任何写操作。
-- **复现核查不通过**时，Verdict 已降级为 `not_reproduced`，照常出报告（不列命令），核查结论记录在运行记录里。核查规则见[复现核查](#复现核查)。
+- **复现核查不通过**时，Verdict 已降级为 `not_reproduced`，照常出报告：评论只说明执行记录未能证实复现，不列命令，也不带 agent 的复现摘要和复现说明；核查结论记录在运行记录里，Draft 里的 Verdict 照常显示。核查规则见[复现核查](#复现核查)。
 - **阶段失败**只看 `PhaseOutcome.error_kind`。失败的运行不产生任何写操作或 Draft：
   - `auth_failed`、`quota_exhausted`：事件不终结，运行回到队列，issue 回到 `queued`，会话保留，下次从未完成的阶段继续；同时队列暂停，直到重新登录或额度重置；
   - 其他错误（超时、Soft denial、schema 不符、运行环境错误等）：先立即重读一次额度。某个池为 0（或读额度时提示登录）时按上一条处理，因为额度耗尽时 agy 的错误文本未知，判断不依赖文本；否则 issue 进入 `failed`，失败原因记录下来，可以用 `kibitz retry` 重跑。判定点是 `kibitzbot.workflow.failure_disposition`。
@@ -94,7 +94,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 
 ## clone 池
 
-live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。每次 live 分诊开始时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），本次运行固定在 fetch 到的那个提交上；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
+live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
 
 fetch 的远端由配置项 `clone_remote` 决定，默认 `https://github.com/{repo}.git`；测试和本机端到端运行把它指向本地的 bare repo。App 安装覆盖的仓库用安装 token 认证：token 只通过这一次 git 进程的环境变量（`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` 设置 `http.extraHeader`）交给 git，不写进 clone 的配置、remote URL、命令行参数或日志；App 未安装的公开仓库不带凭据读取。git 不读宿主的全局和系统配置。clone 池本身不挂进任何容器，容器只拿到从它 clone 出来、不带 remote 的 worktree，所以 token 和远端地址都不会进入运行环境。
 
@@ -213,9 +213,9 @@ GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，�
 工作流在运行中计划写操作（👀、映射后的标签、评论、以 duplicate 关闭），运行成功结束后一并交给写入链路（`kibitzbot.writes.WritePublisher`），这是对 GitHub 写入的唯一入口：
 
 1. **标签核对**：标签名对照仓库此刻已有的标签，仓库里没有的去掉。GitHub 收到不存在的标签会新建它，所以这一步保证 bot 从不新建标签。
-2. **阶段闸门**：实际写入阶段 = min(profile 的 `write_stage`, 运行时覆盖)，每次发布时从 SQLite 读取，所以 `kibitz project stage` 改了覆盖之后，下一次写入就生效。需要的阶段不高于实际阶段的写操作直接执行，高于的转成 Draft；标记了“不再关闭”的 issue 的关闭操作一律拒绝。同一次运行已经执行过的写操作不再重复（崩溃后续跑时适用），👀 每个 issue 只加一次。
-3. **秘密扫描**（`kibitzbot.secret_scan`）：先扫描这次运行的全部对外文本，即要直接发出的评论、Draft（含渲染好的评论预览和 Verdict）；没有 Draft 时单独扫描 Verdict，所以结论不随写入阶段变化。命中时一条写操作都不执行，工作流把运行记为 `failed`，并通过告警接口（`kibitzbot.alerts`）发出只含模式名和位置的告警。告警对象构造时会对原因再做一次脱敏，任何告警都带不出秘密。
-4. **执行与 Draft**：逐条执行并记录，再把转成 Draft 的写操作发到 shadow 仓库：每个 issue 对应一个 Draft issue，之后的运行在它下面追加评论。详见[运维](operations.md#写入阶段)。
+2. **阶段闸门**：实际写入阶段 = min(profile 的 `write_stage`, 运行时覆盖)，每条写操作执行前都从 SQLite 重新读取，所以 `kibitz project stage` 改了覆盖之后，下一次写入就生效：已经发出的写入保留，其后超出新阶段的写入转成 Draft。需要的阶段不高于实际阶段的写操作直接执行，高于的转成 Draft；标记了“不再关闭”的 issue，以及 bot 关闭过（因而已被 reopen）的 issue，关闭操作一律拒绝。同一次运行已经执行过的写操作不再重复（崩溃后续跑时适用），👀 每个 issue 只加一次。
+3. **秘密扫描**（`kibitzbot.secret_scan`）：先扫描这次运行的全部对外文本，即要直接发出的评论、Draft（含渲染好的评论预览和 Verdict）；没有 Draft 时单独扫描 Verdict，所以结论不随写入阶段变化。有写操作要直接执行时，再扫描发布途中降档会转成的 Draft。命中时一条写操作都不执行，工作流把运行记为 `failed`，并通过告警接口（`kibitzbot.alerts`）发出只含模式名和位置的告警。告警对象构造时会对原因再做一次脱敏，任何告警都带不出秘密。
+4. **执行与 Draft**：逐条执行并记录，再把转成 Draft 的写操作发到 shadow 仓库：每个 issue 对应一个 Draft issue，之后的运行在它下面追加评论。新建 Draft issue 前先在 SQLite 记下这次尝试，恢复时按标题找回已建好但未记录的 Draft issue，不重复新建。详见[运维](operations.md#写入阶段)。
 
 评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（只留对 Reporter 的 @、去掉图片和仓库外链接、截断到配置的长度）。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
 

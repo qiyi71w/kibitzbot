@@ -11,6 +11,7 @@ import pytest
 from conftest import DESKTOP, REPORTER, TARGET, Env
 from kibitzbot.phases import AuditStatus, Phase
 from kibitzbot.testing.fake_runner import (
+    audit_failed,
     classification_verdict,
     reproduction_verdict,
     succeeded,
@@ -18,6 +19,7 @@ from kibitzbot.testing.fake_runner import (
 from kibitzbot.verdict import Primary, Priority, ReproductionOutcome
 
 NO_REPRO = classification_verdict(needs_reproduction=False)
+SHOT = "https://github.com/example/widgets/raw/main/docs/shot.png"
 
 
 def posted_comment(
@@ -84,6 +86,22 @@ def test_reproduction_shows_rerunnable_commands_and_key_output(env: Env) -> None
         "ValueError: bad token\n```\nexit code: `1`"
     ) in body
     assert details(body).endswith("I reproduced the error on the current default branch.")
+
+
+def test_unconfirmed_reproduction_keeps_none_of_the_agents_claims(env: Env) -> None:
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, audit_failed(reproduction_verdict())),
+        ],
+    )
+
+    assert body.count("**Reproduction:** not reproduced") == 1
+    assert "The execution record did not confirm the claimed reproduction." in body
+    assert "The parser raises on the reporter's input." not in body
+    assert "I reproduced" not in body
+    assert details(body) == "Thanks for the report; this looks like a parser bug."
 
 
 def test_platform_unavailable_from_the_reproduction_verdict(env: Env) -> None:
@@ -191,9 +209,14 @@ def test_heading_language(
             f"Thanks @{REPORTER}, cc @someone and @example/team.",
             f"Thanks @{REPORTER}, cc someone and example/team.",
         ),
-        # Images go, Markdown or HTML.
+        # Images go, Markdown (inline or reference) or HTML.
         ("Before ![screenshot](https://example.com/a.png) after", "Before  after"),
         ('Before <img src="https://example.com/a.png" alt="x"> after', "Before  after"),
+        (f"Before ![screenshot][shot] after\n\n[shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot][] after\n\n[shot]: {SHOT}", "Before  after"),
+        (f"Before ![Shot] after\n\n[shot]: {SHOT} 'title'", "Before  after"),
+        # A definition a remaining link uses stays.
+        (f"![shot] and [shot]\n\n[shot]: {SHOT}", f"and [shot]\n\n[shot]: {SHOT}"),
         # Links outside the repository keep their text and lose the link.
         ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
         ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),

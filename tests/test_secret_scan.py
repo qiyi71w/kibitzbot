@@ -11,6 +11,7 @@ import pytest
 from conftest import TARGET, Env
 from kibitzbot.alerts import Alert, AlertKind
 from kibitzbot.phases import Phase
+from kibitzbot.secret_scan import scan
 from kibitzbot.testing.fake_runner import classification_verdict, succeeded
 
 FAKE = "FAKE" * 9
@@ -78,6 +79,35 @@ def test_secret_free_run_is_not_blocked(env: Env) -> None:
 
     assert env.state(TARGET, 1) == "reported"
     assert env.alerter.alerts == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "refresh_token:1//" + FAKE,
+        '{"token":"1//' + FAKE + '"}',
+        "refresh_token=1//" + FAKE,
+    ],
+)
+@pytest.mark.parametrize("stage", ["shadow", "comments"])
+def test_refresh_token_right_after_its_key_blocks_every_write(
+    env: Env, text: str, stage: str
+) -> None:
+    run_with_explanation(env, f"Your config has {text} in it.", stage)
+
+    assert_blocked(env, FAKE, "google-oauth-refresh-token")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/v1//" + FAKE,
+        "https://example.com//1//" + FAKE,
+        "https://example.com/api/1//" + FAKE,
+    ],
+)
+def test_urls_are_not_refresh_tokens(url: str) -> None:
+    assert scan(url) == ()
 
 
 def test_alert_reasons_never_carry_a_secret() -> None:
