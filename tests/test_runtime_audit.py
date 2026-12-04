@@ -75,6 +75,15 @@ def test_passes_when_every_ref_exists_and_was_read(worktree: Path) -> None:
         "git log -p -- src/app/WinRegistry.java",
         "git log -L 1,5:src/app/WinRegistry.java",
         "git diff HEAD~1 -- src/app/WinRegistry.java",
+        # Short options combine (-in is -i -n); an option taking a value takes the rest of
+        # its word or the next word, which is no option of its own.
+        "git grep -in write -- src/app/WinRegistry.java",
+        "git grep -A3 -n write -- src/app/WinRegistry.java",
+        "git grep -C2 -m 1 write -- src/app/WinRegistry.java",
+        "git grep -n -e -l -- src/app/WinRegistry.java",
+        "git log -pw -- src/app/WinRegistry.java",
+        "git log -wp -- src/app/WinRegistry.java",
+        "git diff -S -s -- src/app/WinRegistry.java",
     ],
 )
 def test_a_command_reading_the_file_counts_as_reading_it(worktree: Path, command: str) -> None:
@@ -98,6 +107,12 @@ def test_a_command_reading_the_file_counts_as_reading_it(worktree: Path, command
         "git diff --stat HEAD~1 -- src/app/WinRegistry.java",
         "git cat-file -t HEAD:src/app/WinRegistry.java",
         "git grep -l write -- src/app/WinRegistry.java",
+        "git grep -il write -- src/app/WinRegistry.java",
+        "git grep -lc write -- src/app/WinRegistry.java",
+        "git grep -qi write -- src/app/WinRegistry.java",
+        "git grep -nL write -- src/app/WinRegistry.java",
+        "git diff -ws -- src/app/WinRegistry.java",
+        "git show -ws HEAD -- src/app/WinRegistry.java",
         "git rev-parse HEAD:src/app/WinRegistry.java",
         "wc -l src/app/WinRegistry.java",
     ],
