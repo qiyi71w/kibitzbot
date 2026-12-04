@@ -189,7 +189,7 @@ $K replay report <owner/name>
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
-2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 装进服务的 `profiles_dir`，属主和权限与已有的 profile 相同（root 所有，组 `kibitz`，文件 0640，目录 0750），然后启动服务（profile 在服务启动时加载）。工作区归 `kibitz`、权限 0700，所以路径都写在 `sudo sh -c` 里面，由 root 去读，不靠调用者的 shell 展开。先装 profile：
+2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 装进服务的 `profiles_dir`，然后启动服务（profile 在服务启动时加载）。权限与已有的一致：profile 文件和它所在的目录归 root、组 `kibitz`，文件 0640、目录 0750；镜像定义归 root、组 `kibitz`，保留工作区里的读和执行权限，只去掉组和其他人的写权限（见下）。工作区归 `kibitz`、权限 0700，所以路径都写在 `sudo sh -c` 里面，由 root 去读，不靠调用者的 shell 展开。先装 profile：
 
    ```bash
    sudo sh -c 'set -e
@@ -198,25 +198,25 @@ $K replay report <owner/name>
    install -o root -g kibitz -m 0640 "$S/<owner>/<name>.yaml" "$D/<owner>/"'
    ```
 
-   profile 有自己的镜像目录时，再把整个目录原样复制过去。服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录，复制后再统一设属主和权限：目录 0750，普通文件 0640，工作区里可执行的文件（例如 Dockerfile 里 `COPY` 进去再 `RUN` 的脚本）是 0750，保留可执行位，只是 other 没有任何权限。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
+   profile 有自己的镜像目录时，再把整个目录原样复制过去。服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录。Docker 的 `COPY` 会把构建上下文里的权限位带进镜像，复制进去的文件归 root；Exec 镜像按约定以 uid 10001 运行，Dockerfile 在 `USER 10001` 之后执行的脚本要靠 other 的执行位。所以复制时保留工作区的权限位，只把属主改成 root、组 `kibitz`，并去掉组和其他人的写权限，不统一改成 0640/0750。外层的 `profiles_dir` 是 root:kibitz 0750，其他用户进不来，镜像目录里留着读和执行位不会因此暴露。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
 
    ```bash
    sudo sh -c 'set -e
    S=/var/lib/kibitz/onboarding/profiles D=/etc/kibitz/profiles I=<镜像名>
    [ -d "$D/images" ] || install -d -o root -g kibitz -m 0750 "$D/images"
    test ! -e "$D/images/$I" || { echo "$D/images/$I already exists" >&2; exit 1; }
-   cp -rT "$S/images/$I" "$D/images/$I"
+   cp -rT --preserve=mode "$S/images/$I" "$D/images/$I"
    chown -R root:kibitz "$D/images/$I"
-   find "$D/images/$I" -type d -exec chmod 0750 {} +
-   find "$D/images/$I" -type f -perm /111 -exec chmod 0750 {} +
-   find "$D/images/$I" -type f ! -perm /111 -exec chmod 0640 {} +
+   chmod -R go-w "$D/images/$I"
    diff -r "$S/images/$I" "$D/images/$I"
-   executables() { find "$1" -type f -perm /111 -printf "%P\n" | sort; }
-   [ "$(executables "$S/images/$I")" = "$(executables "$D/images/$I")" ] \
-     || { echo "executable files differ" >&2; exit 1; }'
+   modes() { find "$1" -printf "%P %M\n" | tr w - | sort; }
+   [ "$(modes "$S/images/$I")" = "$(modes "$D/images/$I")" ] \
+     || { echo "read or execute permissions differ" >&2; exit 1; }
+   [ -z "$(find "$D/images/$I" \( ! -perm -040 -o -type d ! -perm -010 \) -print)" ] \
+     || { echo "group kibitz cannot read everything" >&2; exit 1; }'
    ```
 
-   命令正常结束、没有输出，说明部署目录和工作区的构建输入一致：`diff -r` 核对内容，最后一步核对哪些文件可执行（`diff -r` 看不出权限位，镜像标签也不算权限位）。然后启动服务（服务已经在运行时，改用 `restart`）：
+   命令正常结束、没有输出，说明部署目录和工作区的构建输入一致：`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限（不看写权限），读或执行权限有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位。最后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录；工作区里有只给属主的文件时，先在工作区放开组的读权限再部署。然后启动服务（服务已经在运行时，改用 `restart`）：
 
    ```bash
    sudo systemctl start kibitz.service

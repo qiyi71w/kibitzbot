@@ -62,7 +62,7 @@ sudo install -d -o root -g root -m 0755 /etc/kibitz
 sudo install -d -o kibitz -g kibitz -m 0700 /var/lib/kibitz /var/lib/kibitz/secrets
 ```
 
-`/etc/kibitz` 本身对所有用户可读：第 2 步的出网代理以 `kibitz-proxy` 运行，要读这里的白名单。这个目录里只有配置，不放秘密；配置文件和 profile 各自归 root、组 `kibitz`，文件 0640、目录 0750（见第 5 步），`kibitz-proxy` 读不到。秘密都在只有 `kibitz` 能进的 `/var/lib/kibitz/secrets`。
+`/etc/kibitz` 本身对所有用户可读：第 2 步的出网代理以 `kibitz-proxy` 运行，要读这里的白名单。这个目录里只有配置，不放秘密；配置文件、profile 和镜像定义都归 root、组 `kibitz`，`profiles_dir` 本身是 0750（各文件的权限见第 5 步），`kibitz-proxy` 进不去。秘密都在只有 `kibitz` 能进的 `/var/lib/kibitz/secrets`。
 
 ### 配额
 
@@ -187,7 +187,7 @@ reader = "container"
 kuma_push_url_file = "/var/lib/kibitz/secrets/kuma-push-url"
 ```
 
-`profiles_dir` 里只放这台主机要接入的仓库的 profile（`<owner>/<name>.yaml`），以及它们引用的 `images/<名字>/` 镜像定义，从仓库的 `profiles/` 复制过来（root 所有，组 `kibitz`，文件 0640，目录 0750）。不要直接指向 release 里的 `profiles/`：服务会加载那里的全部 profile。`kibitz profile validate` 列出实际加载的 profile。
+`profiles_dir` 里只放这台主机要接入的仓库的 profile（`<owner>/<name>.yaml`），以及它们引用的 `images/<名字>/` 镜像定义，从仓库的 `profiles/` 复制过来，都归 root、组 `kibitz`。profile 文件 0640，`profiles_dir`、`<owner>/` 和 `images/` 目录 0750；镜像定义保留仓库里的读和执行权限，只去掉组和其他人的写权限（Docker 的 `COPY` 会把权限位带进镜像，Exec 镜像以 uid 10001 运行时要靠 other 的执行位），外层 0750 的目录已经挡住了其他用户。复制和核对的命令见[接入指南](profiles.md#5-启用-shadow-mode)。不要直接指向 release 里的 `profiles/`：服务会加载那里的全部 profile。`kibitz profile validate` 列出实际加载的 profile。
 
 秘密文件归 `kibitz`、权限 600，内容不经过命令行参数和终端输出。webhook secret 用随机值：
 
