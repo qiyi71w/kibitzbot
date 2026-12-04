@@ -20,6 +20,7 @@ from kibitzbot.verdict import Primary, Priority, ReproductionOutcome
 
 NO_REPRO = classification_verdict(needs_reproduction=False)
 SHOT = "https://github.com/example/widgets/raw/main/docs/shot.png"
+GUIDE = "https://github.com/example/widgets/blob/main/docs/guide.md"
 
 
 def posted_comment(
@@ -217,6 +218,16 @@ def test_heading_language(
         (f"Before ![Shot] after\n\n[shot]: {SHOT} 'title'", "Before  after"),
         # A definition a remaining link uses stays.
         (f"![shot] and [shot]\n\n[shot]: {SHOT}", f"and [shot]\n\n[shot]: {SHOT}"),
+        # An escaped "!" before a link, and brackets with no definition, are no images.
+        (
+            f"See \\![指南][guide].\n\n[guide]: {GUIDE}",
+            f"See \\![指南][guide].\n\n[guide]: {GUIDE}",
+        ),
+        (
+            f"\\![指南][guide] ![shot][shot]\n\n[guide]: {GUIDE}\n[shot]: {SHOT}",
+            f"\\![指南][guide] \n\n[guide]: {GUIDE}",
+        ),
+        ("Build it with vec![1, 2] and ![x][].", "Build it with vec![1, 2] and ![x][]."),
         # Links outside the repository keep their text and lose the link.
         ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
         ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),

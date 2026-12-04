@@ -164,10 +164,13 @@ def _headings(language: str) -> _Headings:
 
 # Sanitizing ---------------------------------------------------------------------------
 
-_MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_MD_IMAGE_REFERENCE = re.compile(r"!\[([^\]]*)\]\[([^\]]*)\]")
+_UNESCAPED = r"(?<!\\)((?:\\\\)*)"
+"""Opens an image pattern: its ``!`` is not backslash-escaped (``\\![x]`` is a literal
+``!`` before a link); group 1 keeps the escaped backslashes before it."""
+_MD_IMAGE = re.compile(_UNESCAPED + r"!\[[^\]]*\]\([^)]*\)")
+_MD_IMAGE_REFERENCE = re.compile(_UNESCAPED + r"!\[([^\]]*)\]\[([^\]]*)\]")
 """``![alt][label]`` and ``![label][]``."""
-_MD_IMAGE_SHORTCUT = re.compile(r"!\[([^\]]+)\](?![\[(])")
+_MD_IMAGE_SHORTCUT = re.compile(_UNESCAPED + r"!\[([^\]]+)\](?![\[(])")
 """``![label]``."""
 _DEFINITION_LINE = re.compile(r"^[ \t]*\[([^\]]+)\]:[^\n]*\n?", re.MULTILINE)
 _BRACKETED = re.compile(r"\[([^\]]+)\]")
@@ -194,7 +197,7 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
     def keep(url: str) -> bool:
         return _in_repo(url, repo)
 
-    text = _MD_IMAGE.sub("", text)
+    text = _MD_IMAGE.sub(lambda m: m.group(1), text)
     text = _drop_image_references(text)
     text = _HTML_IMAGE.sub("", text)
     text = _HTML_LINK.sub(lambda m: m.group(0) if keep(m.group(1)) else m.group(2), text)
@@ -215,15 +218,18 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
 
 def _drop_image_references(text: str) -> str:
     """``text`` without reference-style images, nor the definitions no remaining link
-    refers to."""
+    refers to. Brackets whose label has no definition are text, not an image."""
+    defined = {_label(label) for label in _DEFINITION_LINE.findall(text)}
     labels: set[str] = set()
 
-    def drop(label: str) -> str:
+    def drop(match: re.Match[str], label: str) -> str:
+        if _label(label) not in defined:
+            return match.group(0)
         labels.add(_label(label))
-        return ""
+        return match.group(1)
 
-    text = _MD_IMAGE_REFERENCE.sub(lambda m: drop(m.group(2) or m.group(1)), text)
-    text = _MD_IMAGE_SHORTCUT.sub(lambda m: drop(m.group(1)), text)
+    text = _MD_IMAGE_REFERENCE.sub(lambda m: drop(m, m.group(3) or m.group(2)), text)
+    text = _MD_IMAGE_SHORTCUT.sub(lambda m: drop(m, m.group(2)), text)
     if not labels:
         return text
     body = _DEFINITION_LINE.sub("", text)

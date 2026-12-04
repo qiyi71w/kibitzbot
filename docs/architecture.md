@@ -94,7 +94,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 
 ## clone 池
 
-live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
+live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。由还不固定提交的旧版本开始、已有完成阶段却没有固定提交的任务，续跑时从头开始：已完成的阶段作废，会话清掉，重新 fetch 后在新会话里从第一个阶段跑起。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
 
 fetch 的远端由配置项 `clone_remote` 决定，默认 `https://github.com/{repo}.git`；测试和本机端到端运行把它指向本地的 bare repo。App 安装覆盖的仓库用安装 token 认证：token 只通过这一次 git 进程的环境变量（`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` 设置 `http.extraHeader`）交给 git，不写进 clone 的配置、remote URL、命令行参数或日志；App 未安装的公开仓库不带凭据读取。git 不读宿主的全局和系统配置。clone 池本身不挂进任何容器，容器只拿到从它 clone 出来、不带 remote 的 worktree，所以 token 和远端地址都不会进入运行环境。
 

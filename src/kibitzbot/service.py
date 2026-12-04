@@ -527,6 +527,15 @@ class Orchestrator:
             if decision.marks_no_close:
                 self.store.set_no_close(repo, number)
                 self.store.reset_session(repo, number)
+                # A queued triage of the issue may hold Verdicts and writes from before the
+                # reopen: it ends, and the triage queued below starts from scratch.
+                for job in self.store.unfinished_jobs(Lane.LIVE):
+                    if (
+                        job.kind is JobKind.TRIAGE
+                        and job.repo.casefold() == repo.casefold()
+                        and job.number == number
+                    ):
+                        self.store.finish_job(job.id, "superseded: issue reopened", now)
             if decision.action is Action.SKIP:
                 self.store.set_state(repo, number, IssueState.SKIPPED, now)
             elif decision.action is Action.TRIAGE:
@@ -675,8 +684,8 @@ class Orchestrator:
         taken, webhooks stored since the last routing are routed and ended merge windows
         released: live work that arrived meanwhile goes before a Replay job, and a job sees
         what those events changed (a reopen's never-close mark keeps a queued rerun from
-        closing the issue again; the rerun it turns into starts in a new session). A run
-        already going is never interrupted.
+        closing the issue again, and the queued triage it supersedes is replaced by one that
+        starts from scratch in a new session). A run already going is never interrupted.
         """
         while True:
             started = self._clock()
