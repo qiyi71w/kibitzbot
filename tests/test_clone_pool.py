@@ -10,8 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from conftest import TARGET, Env
+from conftest import APP_ID, TARGET, Env
 from kibitzbot.clone_pool import CloneError, ClonePool
+from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
 from kibitzbot.testing.fake_runner import classification_verdict, succeeded
 from kibitzbot.testing.repos import commit_files, make_bare_repo
@@ -137,3 +138,20 @@ def test_failed_fetch_fails_the_job_before_any_phase(env: Env, tmp_path: Path) -
     assert (record.last_error or "").startswith("clone pool: ")
     assert env.runner.calls == []
     assert env.drafts() == {}
+
+
+def test_git_gets_a_token_only_for_installed_repositories(env: Env) -> None:
+    env.github.add_repo("example/public-lib", None, public=True)
+    app = GitHubApp(
+        APP_ID,
+        env.private_key,
+        transport=env.github.transport(),
+        public_read_installation=1,
+    )
+
+    token = app.installation_token(TARGET)
+
+    assert token is not None
+    assert token.startswith("ghs_")
+    # Read through the public-read installation: git fetches public data without credentials.
+    assert app.installation_token("example/public-lib") is None

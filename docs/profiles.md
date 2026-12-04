@@ -96,7 +96,7 @@ kibitz profile draft <owner/name> --profiles-dir <目录>
 - `AGENTS.md`、`GEMINI.md`、`CLAUDE.md` 和 `CONTRIBUTING` 是否存在；
 - issue 模板以及每个模板自动加的标签。
 
-读取方式：配置文件存在、且 kibitzbot App 安装在这个仓库上时，用 App 的安装 token；否则不带凭据访问公开 API。后者只能读公开仓库，GitHub 对每个客户端地址每小时只允许 60 次这样的请求；一次 draft 的请求数大约是 workflow 文件数和 issue 模板数之和再加 5。没有安装 App 的私有仓库读不到。
+读取方式：需要配置文件（App 凭据）。kibitzbot App 安装在这个仓库上时用该安装的 token；没有安装时，用配置里 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据（见[运维](operations.md#没有安装-app-的公开仓库)）。两者都不满足时命令报错退出，不改用不带凭据的访问。没有安装 App 的私有仓库读不到。
 
 它在 profile 目录（默认是配置里的 `profiles_dir`，没有配置文件时是 `./profiles`）写出三个文件：
 

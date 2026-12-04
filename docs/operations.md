@@ -20,6 +20,7 @@ private_key_file = "~/.config/kibitzbot/github-app/private-key.pem"
 webhook_secret_file = "~/.config/kibitzbot/github-app/webhook-secret"
 # api_url = "https://api.github.com"
 # app_slug = "kibitzbot"              # bot 账号为 <slug>[bot]，@<slug> 触发分诊
+# public_read_installation = <安装 id>  # 读取没有安装 App 的公开仓库所用的现有安装，见下文
 
 [shadow]
 repo = "<owner>/kibitzbot-shadow"     # 接收 Draft 的私有仓库
@@ -42,15 +43,25 @@ agy_home = "/srv/kibitz/quota-home"   # 读额度时 agy 的 HOME，里面放 ag
 
 [alerts]
 kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push 地址所在的文件
+
+[index]
+# reconcile_hours = 6                 # issue 索引的对账间隔
+# rate_floor = 1000                   # GitHub 剩余额度低于此数时暂停索引读取，等额度重置
 ```
 
 App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。Kuma push 地址文件的权限不是 600（组或其他用户可读）时，服务拒绝启动。
 
 `[quota]` 和 `[alerts]` 可以省略：没有 `[quota]` 时不读额度，受 Quota reserve 约束的运行一律不开跑，登录失效和额度耗尽也不会暂停队列；没有 `[alerts]` 时告警只写服务日志，不推送心跳。生产部署两者都要配置。`[quota]` 的 HOME 里要有 agy 的凭据文件（`.gemini/antigravity-cli/antigravity-oauth-token`），与阶段运行使用的是同一份凭据。
 
-`[runner] kind = "container"` 是真实的 Phase runner：每个阶段在本机 Docker 上起 Harness 和 Exec container，见[架构](architecture.md#运行环境)。Exec 镜像定义取自 `profiles_dir` 下的 `images/`。`state_dir` 的凭据存储要先放一份 agy 登录：用 `DockerBackend(runtime_config(config)).credentials.install(<token 文件>, <credential-user-scope 文件>)` 复制进去一次（`kibitzbot.service.runtime_config`），原文件不会被修改；之后 agy 刷新 token 时写回的是这份副本。
+`[runner] kind = "container"` 是真实的 Phase runner：每个阶段在本机 Docker 上起 Harness 和 Exec container，见[架构](architecture.md#运行环境)。Exec 镜像定义取自 `profiles_dir` 下的 `images/`；issue 索引（同一个 SQLite 状态库）为每次运行提供 `search_issues`、`fetch_issue_thread` 和 Classification 提示词里的查重候选，索引里没有数据时候选为空。`state_dir` 的凭据存储要先放一份 agy 登录：用 `DockerBackend(runtime_config(config)).credentials.install(<token 文件>, <credential-user-scope 文件>)` 复制进去一次（`kibitzbot.service.runtime_config`），原文件不会被修改；之后 agy 刷新 token 时写回的是这份副本。
 
 `[runner] kind = "fake"` 使用工作流 fake runner，按 `script` 文件的顺序回放阶段结果，格式见 `kibitzbot.testing.runner_script`。它只用于受控的测试和冒烟，内容必须是合成的。
+
+### 没有安装 App 的公开仓库
+
+kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue 索引的回填和对账、`profile draft`、`profile validate`）走同一个入口：App 安装在这个仓库上时用该安装的 token；没有安装时，用 `[github] public_read_installation` 指定的现有安装签发的 token，只读这个仓库的公开数据。对这类仓库的写操作在发出请求之前就被拒绝。这不增加权限，也不引入新凭据；用哪个安装由运营者在配置里决定。
+
+没有配置 `public_read_installation` 时，这类仓库一律读不了（fail closed）：`profile draft` 和 `index sync` 报错退出，`profile validate` 把它记为 rejected，服务里它的项目因标签核对失败而暂停，issue 索引的对账在日志里记一条 `ERROR`，其余仓库照常处理。没有配置文件时，接入命令只能核对 profile 格式，读不了任何仓库。
 
 ## 命令
 
@@ -63,8 +74,19 @@ App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里�
 | `kibitz project stage <owner/name> <stage>` | 设置项目写入阶段的运行时覆盖（急停开关），见[写入阶段](#写入阶段) |
 | `kibitz profile draft <owner/name>` | 只读地收集仓库事实，写出 profile 草稿、Exec 镜像骨架和事实报告，见[接入指南](profiles.md#接入一个仓库) |
 | `kibitz profile validate` | 核对 profile 目录里每个 profile 的格式，以及映射的标签在仓库里是否存在 |
+| `kibitz index sync <owner/name> [--full]` | 立即对账一个仓库的 issue 索引（第一次是回填），见 [issue 索引](#issue-索引) |
+| `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
+| `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
 
 `retry` 先把任务写进队列。如果没有别的进程持有运行锁（例如 `serve` 没在运行），它自己执行队列，结束时打印 issue 的状态和 Draft 位置；否则只打印任务编号，由正在运行的 `serve` 在下一次检查队列时执行。`failed` 的 issue 用 `retry` 重跑。
+
+## issue 索引
+
+`serve` 为每个有 profile 的仓库维护一份 issue 索引：启动时对账一次（第一次是回填全部历史），之后每 `reconcile_hours` 一次；webhook 到达时单独刷新对应的 issue。原理见[架构](architecture.md#issue-索引)。
+
+- **回填**：也可以手动执行 `kibitz index sync <owner/name>`。输出抓取的条目数、用时和按额度类别（`core`、`graphql`）统计的请求数。每个条目大约需要一次 timeline 请求和一次 GraphQL 请求，App 看不到的 pull request 另加一次单条请求。`--full` 重新走一遍全部历史，顺带删除已删除或转走的条目。命令结束时撤销它用过的安装 token。
+- **额度**：索引读取与 App 的其他用途共用 GitHub 额度。任何一个响应报告的剩余额度（`core` 或 `graphql`）低于 `rate_floor`（默认 1000）时，读取暂停到该额度重置，日志有一条 `WARNING`。
+- **查看**：`kibitz index search` 和 `kibitz index show` 输出与 MCP 工具相同的内容。`--before <n>` 把截断设在第 n 号 issue 的创建时间，也就是它在 Replay 里看到的样子；`--as-of <时间>` 指定任意截断时间（带时区）。
 
 ## Project profile 的核对
 

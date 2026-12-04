@@ -35,8 +35,8 @@ def add_recorded(github: FakeGitHub, *, installation_id: int | None, public: boo
     return data
 
 
-def draft(env: Env, url: str, out: Path) -> int:
-    config = write_config(env, url)
+def draft(env: Env, url: str, out: Path, *, public_read_installation: int | None = None) -> int:
+    config = write_config(env, url, public_read_installation=public_read_installation)
     return main(
         ["--config", str(config), "profile", "draft", READBOARD, "--profiles-dir", str(out)]
     )
@@ -100,17 +100,21 @@ def test_draft_from_recorded_metadata_through_the_app(
     ) in note
 
 
-def test_draft_reads_public_repository_without_credentials_deterministically(
+def test_draft_reads_a_public_repository_through_the_public_read_installation_deterministically(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
     add_recorded(env.github, installation_id=None, public=True)
     first, second = env.tmp / "first", env.tmp / "second"
     with serve_http(env.github) as url:
-        assert draft(env, url, first) == 0
-        assert draft(env, url, second) == 0
+        # Without a public-read installation a repository without the App is not read.
+        assert draft(env, url, first) == 1
+        assert "public_read_installation" in capsys.readouterr().err
+        assert not first.exists()
+        assert draft(env, url, first, public_read_installation=1) == 0
+        assert draft(env, url, second, public_read_installation=1) == 0
         profile = first / "qiyi71w" / "readboard.yaml"
         profile.write_text("edited\n")
-        assert draft(env, url, first) == 1
+        assert draft(env, url, first, public_read_installation=1) == 1
 
     assert "already exists" in capsys.readouterr().err
     assert profile.read_text() == "edited\n"
@@ -118,7 +122,7 @@ def test_draft_reads_public_repository_without_credentials_deterministically(
     for name in files:
         assert (first / name).read_bytes() == (second / name).read_bytes()
     report = (second / "qiyi71w/readboard.facts.md").read_text()
-    assert "through the public GitHub REST API without credentials" in report
+    assert "through the token of App installation 1 (public data, read-only)" in report
     assert "Repository: public, fork of yzyray/readboard." in report
 
 
@@ -163,7 +167,9 @@ def test_validate_rejects_missing_fields_unknown_labels_and_pr_review(
     (env.profiles / "public-lib.yaml").write_text(profile_yaml("example/public-lib"))
     public.labels.append("needs-info")
     with serve_http(env.github) as url:
-        config = str(write_config(env, url))
+        assert main(["--config", str(write_config(env, url)), "profile", "validate"]) == 1
+        assert "rejected: example/public-lib: cannot read its labels" in capsys.readouterr().out
+        config = str(write_config(env, url, public_read_installation=1))
         assert main(["--config", config, "profile", "validate"]) == 0
         ok = capsys.readouterr().out
 
@@ -178,7 +184,10 @@ def test_validate_rejects_missing_fields_unknown_labels_and_pr_review(
         rejected = capsys.readouterr().out
 
     assert f"ok: {TARGET}: labels checked through the kibitzbot App's installation token" in ok
-    assert "ok: example/public-lib: labels checked through the public GitHub REST API" in ok
+    assert (
+        "ok: example/public-lib: labels checked through the token of App installation 1 "
+        "(public data, read-only)"
+    ) in ok
     assert "Exec image python:3.12-slim used as is" in ok
     assert f"rejected: {DESKTOP}: labels missing from repository: kind/bug" in rejected
     assert "no-stage.yaml: missing field 'write_stage'" in rejected

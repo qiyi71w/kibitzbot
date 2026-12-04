@@ -1,11 +1,12 @@
 """Onboarding a repository: collect facts, then write a Project profile draft.
 
-``collect_facts`` reads one repository through a ``RepoReader`` (the App's installation token,
-or anonymous access to a public repository) and records only what the repository states:
-languages, build manifests, CI workflow runners and commands, existing labels, agent and
-contribution guides, issue templates. ``write_draft`` turns the facts into a profile draft, an
-Exec image skeleton and a facts report. Nothing is guessed: the label map and the reproduction
-platforms are left out of the draft, so it fails validation until someone fills them in.
+``collect_facts`` reads one repository through a ``RepoReader`` (``GitHubApp``: the App's
+installation token, or the configured public-read installation's) and records only what the
+repository states: languages, build manifests, CI workflow runners and commands, existing
+labels, agent and contribution guides, issue templates. ``write_draft`` turns the facts into a
+profile draft, an Exec image skeleton and a facts report. Nothing is guessed: the label map and
+the reproduction platforms are left out of the draft, so it fails validation until someone
+fills them in.
 Every output is a pure function of the facts, so the same repository state gives the same
 files.
 """
@@ -22,11 +23,8 @@ from typing import Any
 
 import yaml
 
-from kibitzbot.github import GitHubApp, PublicGitHub, RepoReader, read_pages
+from kibitzbot.github import RepoReader, read_pages
 from kibitzbot.profile import LABEL_MAP_KEYS
-
-APP_SOURCE = "the kibitzbot App's installation token"
-PUBLIC_SOURCE = "the public GitHub REST API without credentials"
 
 IMAGES_DIR = "images"
 """Exec image definitions under the profiles directory (see ``kibitzbot.runtime.images``)."""
@@ -166,27 +164,6 @@ class RepoFacts:
                 if step.startswith("uses ") and "setup" in step.split()[1].lower()
             }
         )
-
-
-# Choosing how to read ------------------------------------------------------------------
-
-
-@dataclass
-class Readers:
-    """The App when it is installed on a repository, otherwise anonymous public access."""
-
-    app: GitHubApp | None
-    public: PublicGitHub
-
-    def for_repo(self, repo: str) -> tuple[RepoReader, str]:
-        if self.app is not None and self.app.is_installed(repo):
-            return self.app, APP_SOURCE
-        return self.public, PUBLIC_SOURCE
-
-    def close(self) -> None:
-        if self.app is not None:
-            self.app.close()
-        self.public.close()
 
 
 # Collecting ----------------------------------------------------------------------------

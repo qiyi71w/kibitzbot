@@ -589,7 +589,9 @@ class RunEnvironment:
 class DockerBackend:
     """Run environments on a Docker daemon, plus the stores and caches they share.
 
-    ``extra_tools`` are offered on every run's MCP server next to ``exec_command``.
+    ``extra_tools`` are offered on every run's MCP server next to ``exec_command``;
+    ``run_tools`` builds further tools for one run from its ``RunSpec`` (for example the
+    issue-index queries, bound to the run's ``RunContext.as_of``).
     """
 
     def __init__(
@@ -597,12 +599,14 @@ class DockerBackend:
         config: RuntimeConfig,
         *,
         extra_tools: Sequence[McpTool] = (),
+        run_tools: Callable[[RunSpec], Sequence[McpTool]] = lambda spec: (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.config = config
         self.layout = StateLayout(config.state_dir)
         self._docker = config.docker
         self._extra_tools = extra_tools
+        self._run_tools = run_tools
         self._clock = clock
         self._harness_image: str | None = None
         self._infra_image: str | None = None
@@ -689,7 +693,7 @@ class DockerBackend:
             session_dir=session_key(spec.ctx.mode.value, spec.ctx.repo, spec.issue_number),
             web_search=spec.web_search,
             repository_agents=set(spec.repository_agents),
-            extra_tools=self._extra_tools,
+            extra_tools=[*self._extra_tools, *self._run_tools(spec)],
         )
         try:
             environment.start(self.helper)

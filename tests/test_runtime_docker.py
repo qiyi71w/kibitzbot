@@ -233,6 +233,10 @@ def test_retry_runs_the_queued_job_on_the_container_runner_from_the_config(
         ).stdout.strip()
         assert {s["commit"] for s in summaries} == {head}
         assert all(s["exec_commands"] == 1 for s in summaries)
+        # The issue index's query tools are offered on every run's MCP server.
+        for d in sorted(backend.layout.records.iterdir()):
+            start = json.loads((d / "mcp.jsonl").read_text().splitlines()[0])
+            assert {"search_issues", "fetch_issue_thread"} <= set(start["tools"])
         [draft] = github.issues_of(local_e2e.SHADOW).values()
         assert "#### classification (audit: not_applicable)" in draft["body"]
         assert "#### reproduction (audit: passed)" in draft["body"]

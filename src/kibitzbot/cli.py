@@ -12,17 +12,20 @@ import os
 import re
 import signal
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from kibitzbot.config import Config, ConfigError, load_config
-from kibitzbot.onboarding import Readers
 from kibitzbot.profile import ProjectProfile, WriteStage, effective_stage
 from kibitzbot.profiles import load_profiles, missing_labels
 from kibitzbot.store import JobStatus, Store
+
+if TYPE_CHECKING:
+    from kibitzbot.github import GitHubApp
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +62,38 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("repo", metavar="<owner/name>")
     stage.add_argument("stage", choices=[s.value for s in WriteStage])
     stage.set_defaults(handler=_project_stage)
+
+    index = commands.add_parser("index", help="the local issue index")
+    index_commands = index.add_subparsers(dest="index_command", metavar="<command>")
+    sync = index_commands.add_parser(
+        "sync", help="reconcile a repository's index now (the first run backfills its history)"
+    )
+    sync.add_argument("repo", metavar="<owner/name>")
+    sync.add_argument("--full", action="store_true", help="walk the whole history again")
+    sync.set_defaults(handler=_index_sync)
+    search = index_commands.add_parser(
+        "search", help="search the index as the search_issues tool does"
+    )
+    search.add_argument("repo", metavar="<owner/name>")
+    search.add_argument("query")
+    search.add_argument("--state", choices=["open", "closed", "all"], default="all")
+    search.add_argument("--limit", type=int, default=10)
+    show = index_commands.add_parser(
+        "show", help="one thread as the fetch_issue_thread tool returns it"
+    )
+    show.add_argument("issue", metavar="<owner/name>#<number>")
+    show.add_argument("--page", type=int, default=1)
+    for query in (search, show):
+        cutoff = query.add_mutually_exclusive_group()
+        cutoff.add_argument("--as-of", help="cutoff time (ISO 8601 with time zone)")
+        cutoff.add_argument(
+            "--before",
+            type=int,
+            metavar="<number>",
+            help="cutoff at the creation time of this issue, as in its Replay",
+        )
+    search.set_defaults(handler=_index_search)
+    show.set_defaults(handler=_index_show)
 
     profile = commands.add_parser("profile", help="onboard repositories: Project profiles")
     profile_commands = profile.add_subparsers(dest="profile_command", metavar="<command>")
@@ -106,7 +141,7 @@ def _config(args: argparse.Namespace) -> Config:
 
 
 def _optional_config(args: argparse.Namespace) -> Config | None:
-    """The config when its file exists: onboarding commands also work without one."""
+    """The config when its file exists: onboarding commands also check formats without one."""
     return load_config(args.config) if args.config.exists() else None
 
 
@@ -116,19 +151,17 @@ def _profiles_dir(args: argparse.Namespace, config: Config | None) -> Path:
     return config.profiles_dir if config is not None else Path("profiles")
 
 
-def _readers(config: Config | None) -> Readers:
-    """The App when configured (used for the repositories it is installed on), and anonymous
-    access to public repositories."""
-    from kibitzbot.github import GitHubApp, PublicGitHub
+NO_READER = (
+    "reading GitHub needs the service config (the App credentials in [github]); see --config"
+)
 
-    if config is None:
-        return Readers(None, PublicGitHub())
-    app = GitHubApp(
-        config.github.app_id,
-        config.github.private_key_file.read_text(encoding="utf-8"),
-        api_url=config.github.api_url,
-    )
-    return Readers(app, PublicGitHub(api_url=config.github.api_url))
+
+def _reader(config: Config | None) -> GitHubApp | None:
+    """The App, reading as ``kibitzbot.service.github_app`` decides; ``None`` without a
+    config."""
+    from kibitzbot.service import github_app
+
+    return github_app(config) if config is not None else None
 
 
 def _profile_draft(args: argparse.Namespace) -> int:
@@ -140,18 +173,21 @@ def _profile_draft(args: argparse.Namespace) -> int:
         return 2
     config = _optional_config(args)
     try:
-        readers = _readers(config)
+        reader = _reader(config)
     except OSError as exc:
         print(f"kibitz: cannot read the App private key: {exc}", file=sys.stderr)
         return 1
+    if reader is None:
+        print(f"kibitz: {NO_READER}", file=sys.stderr)
+        return 1
     try:
-        reader, source = readers.for_repo(args.repo)
-        facts = collect_facts(reader, args.repo, source)
+        facts = collect_facts(reader, args.repo, reader.read_source(args.repo))
     except GitHubError as exc:
         print(f"kibitz: {exc}", file=sys.stderr)
         return 1
     finally:
-        readers.close()
+        reader.revoke_tokens()
+        reader.close()
     try:
         files = write_draft(facts, _profiles_dir(args, config))
     except FileExistsError as exc:
@@ -170,7 +206,7 @@ def _profile_draft(args: argparse.Namespace) -> int:
 
 
 def _profile_validate(args: argparse.Namespace) -> int:
-    from kibitzbot.github import GitHubError, read_pages
+    from kibitzbot.github import GitHubError
     from kibitzbot.runtime.images import exec_image
 
     config = _optional_config(args)
@@ -183,15 +219,17 @@ def _profile_validate(args: argparse.Namespace) -> int:
     for error in loaded.errors:
         print(f"rejected: {error}")
     try:
-        readers = _readers(config)
+        reader = _reader(config)
     except OSError as exc:
         print(f"kibitz: cannot read the App private key: {exc}", file=sys.stderr)
         return 1
     try:
         for profile in sorted(loaded.profiles.values(), key=lambda p: p.repo.casefold()):
             try:
-                reader, source = readers.for_repo(profile.repo)
-                labels = [label["name"] for label in read_pages(reader, profile.repo, "/labels")]
+                if reader is None:
+                    raise GitHubError(NO_READER)
+                source = reader.read_source(profile.repo)
+                labels = reader.labels(profile.repo)
             except GitHubError as exc:
                 print(f"rejected: {profile.repo}: cannot read its labels ({exc})")
                 failed = True
@@ -212,7 +250,9 @@ def _profile_validate(args: argparse.Namespace) -> int:
             )
             print(f"ok: {profile.repo}: labels checked through {source}; Exec image {built}")
     finally:
-        readers.close()
+        if reader is not None:
+            reader.revoke_tokens()
+            reader.close()
     return 1 if failed else 0
 
 
@@ -382,3 +422,76 @@ def _drafts(args: argparse.Namespace) -> int:
             f"  posts: {draft.posts}  latest review: {review}"
         )
     return 0
+
+
+def _index_sync(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+    from kibitzbot.index.store import IndexStore
+    from kibitzbot.index.sync import IndexSync
+    from kibitzbot.service import index_reader, utc_now
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    config = _config(args)
+    reader = index_reader(config, Store(config.database))
+    sync = IndexSync(IndexStore(config.database), reader, utc_now)
+    started = time.monotonic()
+    try:
+        report = sync.reconcile(args.repo, full=args.full)
+    except GitHubError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        reader.revoke_tokens()
+    kind = "complete" if report.complete else "incremental"
+    requests = ", ".join(f"{k} {v}" for k, v in sorted(reader.requests.items()))
+    print(
+        f"{report.repo}: {kind} sync, {report.fetched} fetched, {report.removed} removed; "
+        f"{time.monotonic() - started:.0f}s, requests: {requests}"
+    )
+    return 0
+
+
+def _index_tool(args: argparse.Namespace, repo: str, name: str, arguments: dict) -> int:
+    from kibitzbot.index.query import IssueIndex, index_tools
+    from kibitzbot.index.store import IndexStore
+
+    store = IndexStore(_config(args).database)
+    as_of = None
+    if args.as_of:
+        as_of = datetime.fromisoformat(args.as_of.replace("Z", "+00:00"))
+        if as_of.tzinfo is None:
+            print("kibitz: --as-of needs a time zone", file=sys.stderr)
+            return 2
+    elif args.before is not None:
+        anchor = store.get(repo, args.before)
+        if anchor is None:
+            print(f"kibitz: {repo}#{args.before} is not in the index", file=sys.stderr)
+            return 1
+        as_of = anchor.created_at
+    tool = {t.name: t for t in index_tools(IssueIndex(store).cut(repo, as_of))}[name]
+    result = tool.call(arguments)
+    print(f"as of: {as_of.isoformat() if as_of else 'latest sync'}")
+    print(result.text)
+    return 1 if result.is_error else 0
+
+
+def _index_search(args: argparse.Namespace) -> int:
+    return _index_tool(
+        args,
+        args.repo,
+        "search_issues",
+        {"query": args.query, "state": args.state, "limit": args.limit},
+    )
+
+
+def _index_show(args: argparse.Namespace) -> int:
+    match = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", args.issue)
+    if match is None:
+        print("kibitz: expected <owner/name>#<number>", file=sys.stderr)
+        return 2
+    return _index_tool(
+        args,
+        match.group(1),
+        "fetch_issue_thread",
+        {"number": int(match.group(2)), "page": args.page},
+    )
