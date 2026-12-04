@@ -1,0 +1,4 @@
+# Hosts the Exec container may reach through the egress proxy (HTTPS CONNECT, port 443).
+# lizzieyzy-next resolves every dependency and plugin from Maven Central.
+repo.maven.apache.org
+repo1.maven.org

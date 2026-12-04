@@ -14,6 +14,7 @@
 | `src/kibitzbot/verdict.py` | 三种 Verdict 的数据类、JSON Schema 与解析 |
 | `src/kibitzbot/harness/` | Harness 接缝 `run_phase` / `PhaseResult`，`agy.py` 是 agy 的实现 |
 | `src/kibitzbot/runner.py` | Phase runner 接缝 `run` / `PhaseOutcome` |
+| `src/kibitzbot/runtime/` | 真实的 Phase runner 与运行环境：容器、MCP 服务与执行记录、生成的 agy 配置、镜像定义（`images/`）、清理、静态证据核查 |
 | `src/kibitzbot/prompts/` | 各阶段提示词模板 |
 | `src/kibitzbot/service.py` | webhook 接收、事件路由、运行队列、`serve` |
 | `src/kibitzbot/trigger.py` | 触发策略（纯函数） |
@@ -27,8 +28,8 @@
 | `src/kibitzbot/profiles.py` | Project profile 的 YAML 加载与校验 |
 | `src/kibitzbot/store.py` | SQLite 状态存储 |
 | `src/kibitzbot/config.py` | 服务配置 |
-| `src/kibitzbot/testing/` | 测试替身：两种 fake、fake GitHub、webhook 构造 |
-| `profiles/` | 各接入仓库的 Project profile |
+| `src/kibitzbot/testing/` | 测试替身：两种 fake、fake GitHub、webhook 构造、运行环境冒烟用的 profile |
+| `profiles/` | 各接入仓库的 Project profile；`profiles/images/<名称>/` 是 Exec 镜像定义（`Dockerfile`、出网白名单 `egress.txt`） |
 | `tests/fixtures/agy/` | Harness fake 回放的 agy 录制片段及其[来源说明](../tests/fixtures/agy/README.md) |
 
 ## 检查
@@ -39,7 +40,11 @@ uv run ruff format --check
 uv run pytest
 ```
 
-`pytest` 默认只跑 fixture 测试，不启动真实的 agy，也不需要任何凭据。CI 在每个 pull request 上执行这三条命令。
+`pytest` 默认只跑 fixture 测试，不启动真实的 agy 或容器，也不需要任何凭据。CI 在每个 pull request 上执行这三条命令。运行环境的 Phase runner 用 fake 后端测试：真实的 worktree、启动器和 `AgyHarness`，容器换成回放录制的 Harness fake。
+
+### 容器运行环境
+
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接，以及运行结束后不留下容器、网络和运行目录。不调用模型，只需要基础镜像 `python:3.12-slim`。
 
 ## 两种 fake
 
@@ -108,3 +113,23 @@ uv run pytest -s tests/test_real_agy.py
 每个用例只启动一个 `agy -p` 进程；用 `-k` 可以只跑其中一个。agy 已登录时可以先用 `agy usage --json` 确认额度，这个命令不消耗额度。`KIBITZ_REAL_AGY_DIR` 里的 agy 日志含账号邮箱，凭据副本也在其中，不要放进仓库。
 
 真实测试使用 adapter 的默认 settings，只把 agy 固定在 default 模式，用于隔离诊断，不是处理不可信仓库的配置。
+
+## 真实运行环境测试
+
+`tests/test_real_runtime.py` 在本机 Docker 上用构建出的镜像、真实的 agy 和真实的出网检查运行环境，默认跳过。其中三个用例各启动一个 `agy -p`（消耗额度）：内置命令执行被拒绝、live 运行能用 `search_web` 而没有子代理、以及 lizzieyzy-next #262 的 Replay（Classification 判为 `bug`，命令都经 MCP 执行）；其余用例不调用模型：Harness 镜像的 agy 版本、安装目录权限和自动更新开关，Exec container 读不到凭据且只能访问白名单主机，Maven 经代理解析依赖，Harness container 无法访问任意主机。
+
+```bash
+KIBITZ_REAL_RUNTIME=1 \
+KIBITZ_RUNTIME_STATE="$HOME/kibitz-runtime" \
+KIBITZ_REAL_262_SOURCE="$HOME/lizzieyzy-next-262" \
+KIBITZ_REAL_262_ISSUE="$HOME/issue-262.json" \
+uv run pytest -s tests/test_real_runtime.py
+```
+
+| 变量 | 作用 |
+|---|---|
+| `KIBITZ_RUNTIME_STATE` | 运行环境的状态目录：凭据存储、会话、共享缓存、运行记录。登录凭据用 `DockerBackend.credentials.install(token, scope)` 复制进来一次，原文件不会被修改 |
+| `KIBITZ_REAL_262_SOURCE` | wimi321/lizzieyzy-next 的受限 clone：只含 PR #269 合并提交的第一父提交及其祖先，不配置 remote |
+| `KIBITZ_REAL_262_ISSUE` | GitHub REST API 返回的 #262 issue JSON |
+
+状态目录里的运行记录含 agy 日志（有账号邮箱）和凭据，不要放进仓库。

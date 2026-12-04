@@ -70,6 +70,7 @@ _ISSUE = {
     "candidates": "(none)",
     "project_notes": "Pure Python, no dependencies.",
     "platforms": "linux",
+    "web_search": "Web search is not available in this run.",
 }
 
 

@@ -54,12 +54,20 @@ class SessionUsage:
 
 
 class SoftDenialBasis(StrEnum):
-    """Evidence that the Harness skipped a tool call it could not get approval for."""
+    """Evidence that a phase's result cannot be trusted as the agent's own tool work.
+
+    The first four mean the Harness skipped a tool call it could not get approval for. The
+    last two mean the agent used a tool the run's tool set excludes: a subagent (its tool
+    steps and denials never reach the parent's stream) in any run, or web search in a
+    Replay run.
+    """
 
     STDERR_AUTO_DENIED = "stderr_auto_denied"
     LOG_SOFT_DENY = "log_soft_deny"
     TOOL_PERMISSION_ERROR = "tool_permission_error"
     COMMAND_WITHOUT_OUTPUT = "command_without_output"
+    SUBAGENT_STEP = "subagent_step"
+    WEB_SEARCH_NOT_ALLOWED = "web_search_not_allowed"
 
 
 @dataclass(frozen=True, slots=True)

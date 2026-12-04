@@ -74,6 +74,8 @@ def test_success_returns_verdict_from_structured_output(tmp_path: Path) -> None:
         ("soft-deny-log-only", SoftDenialBasis.LOG_SOFT_DENY),
         ("soft-deny-tool-error-only", SoftDenialBasis.TOOL_PERMISSION_ERROR),
         ("soft-deny-command-without-output-only", SoftDenialBasis.COMMAND_WITHOUT_OUTPUT),
+        ("soft-deny-mcp-exec-without-output-only", SoftDenialBasis.COMMAND_WITHOUT_OUTPUT),
+        ("soft-deny-subagent-step-only", SoftDenialBasis.SUBAGENT_STEP),
     ],
 )
 def test_each_soft_denial_basis_voids_the_verdict(
@@ -84,6 +86,43 @@ def test_each_soft_denial_basis_voids_the_verdict(
     assert result.error_kind is ErrorKind.SOFT_DENIED
     assert result.verdict is None
     assert {d.basis for d in result.soft_denials} == {basis}
+
+
+@pytest.mark.parametrize("web_search", [False, True])
+def test_a_subagent_step_voids_the_verdict_in_any_run(tmp_path: Path, web_search: bool) -> None:
+    result = run(tmp_path, "soft-deny-subagent-step-only", web_search=web_search)
+
+    assert result.error_kind is ErrorKind.SOFT_DENIED
+    assert {(d.basis, d.step_index) for d in result.soft_denials} == {
+        (SoftDenialBasis.SUBAGENT_STEP, 100)
+    }
+
+
+def test_web_search_voids_the_verdict_when_the_tool_set_excludes_it(tmp_path: Path) -> None:
+    result = run(tmp_path, "search-web-step", web_search=False)
+
+    assert result.error_kind is ErrorKind.SOFT_DENIED
+    assert result.verdict is None
+    assert [(d.basis, d.tool_name) for d in result.soft_denials] == [
+        (SoftDenialBasis.WEB_SEARCH_NOT_ALLOWED, "search_web")
+    ]
+
+
+def test_web_search_in_a_run_whose_tool_set_includes_it_keeps_the_verdict(
+    tmp_path: Path,
+) -> None:
+    result = run(tmp_path, "search-web-step", web_search=True)
+
+    assert result.error_kind is None
+    assert isinstance(result.verdict, ClassificationVerdict)
+    assert result.soft_denials == ()
+
+
+def test_custom_main_agent_is_selected_with_agent_argument(tmp_path: Path) -> None:
+    run(tmp_path, "classification-success", agent="kibitz-run1")
+
+    argv = invocation(tmp_path)["argv"]
+    assert argv[argv.index("--agent") + 1] == "kibitz-run1"
 
 
 @pytest.mark.parametrize(

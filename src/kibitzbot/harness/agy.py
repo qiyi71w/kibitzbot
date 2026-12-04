@@ -65,8 +65,10 @@ _LOG_SOFT_DENY = re.compile(
     r'soft-denying tool confirmation(?: "(?P<tool>[^"]*)")?(?: at step (?P<step>\d+))?'
 )
 _PERMISSION_ERROR_TEXTS = ("permission check failed", "denied permission")
-_COMMAND_TOOLS = frozenset({"run_command"})
-"""Tools whose DONE state without output means the command never ran."""
+_COMMAND_TOOL = re.compile(r"^(?:run_command|mcp_.+_exec_command)$")
+"""Tools whose DONE state without output means the command never ran: the built-in
+command tool and every MCP server's ``exec_command``."""
+WEB_SEARCH_TOOL = "search_web"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,7 @@ class _Stream:
     result: Mapping[str, Any] | None = None
     first_conversation_id: str | None = None
     tool_steps: dict[int, Mapping[str, Any]] = field(default_factory=dict)
+    subagent_steps: dict[int, Mapping[str, Any]] = field(default_factory=dict)
 
 
 class AgyHarness:
@@ -106,6 +109,10 @@ class AgyHarness:
     ``agy_command`` is the executable plus any fixed leading arguments; ``home`` becomes
     ``$HOME`` of every agy process; each run writes its own ``--log-file`` under
     ``log_dir``. agy logs contain the account e-mail: keep them out of public artifacts.
+
+    ``agent`` selects a custom main agent (``--agent``) whose definition the caller put
+    in the HOME. ``web_search`` says whether this run's tool set includes ``search_web``;
+    when it does not, a ``search_web`` step voids the phase. A subagent step always does.
     """
 
     def __init__(
@@ -117,6 +124,8 @@ class AgyHarness:
         settings: Mapping[str, Any] = DEFAULT_SETTINGS,
         print_timeouts: Mapping[Phase, float] = DEFAULT_PRINT_TIMEOUTS,
         kill_grace: float = 60.0,
+        agent: str | None = None,
+        web_search: bool = False,
     ) -> None:
         executable = shutil.which(agy_command[0]) if agy_command else None
         if executable is None:
@@ -127,6 +136,8 @@ class AgyHarness:
         self._settings = {**settings, "agentMode": _DEFAULT_AGENT_MODE}
         self._print_timeouts = dict(print_timeouts)
         self._kill_grace = kill_grace
+        self._agent = agent
+        self._web_search = web_search
 
     def run_phase(
         self,
@@ -160,10 +171,19 @@ class AgyHarness:
             args += ["--conversation", conversation_id]
         if model is not None:
             args += ["--model", model]
+        if self._agent is not None:
+            args += ["--agent", self._agent]
         proc = self._spawn(args, cwd=workspace, timeout=print_timeout + self._kill_grace)
         log_text = log_file.read_text(errors="replace") if log_file.exists() else ""
         return _interpret(
-            proc, log_text, phase, schema, conversation_id, prev_cumulative, print_timeout
+            proc,
+            log_text,
+            phase,
+            schema,
+            conversation_id,
+            prev_cumulative,
+            print_timeout,
+            web_search=self._web_search,
         )
 
     def read_quota(self) -> QuotaReading:
@@ -249,15 +269,28 @@ def _parse_stream(stdout: str) -> _Stream:
             stream.result = event.get("result")
         elif kind == "step_update":
             step = event.get("step_update") or {}
-            if step.get("step_type") == "tool" and isinstance(step.get("step_index"), int):
-                stream.tool_steps[step["step_index"]] = step
+            index = step.get("step_index")
+            if not isinstance(index, int):
+                continue
+            if step.get("step_type") == "tool":
+                stream.tool_steps[index] = step
+            elif step.get("step_type") == "subagent":
+                stream.subagent_steps[index] = step
         elif kind is None and "status" in event and "conversation_id" in event:
             # Failures before the session starts print the plain result envelope.
             stream.result = event
     return stream
 
 
-def _soft_denials(stream: _Stream, stderr: str, log_text: str) -> tuple[SoftDenial, ...]:
+def tool_steps(stdout: str) -> list[Mapping[str, Any]]:
+    """The final state of every tool step in an agy stream-json output, in step order."""
+    steps = _parse_stream(stdout).tool_steps
+    return [steps[index] for index in sorted(steps)]
+
+
+def _soft_denials(
+    stream: _Stream, stderr: str, log_text: str, *, web_search: bool
+) -> tuple[SoftDenial, ...]:
     found: list[SoftDenial] = []
     if _STDERR_AUTO_DENIED in stderr:
         found.append(SoftDenial(SoftDenialBasis.STDERR_AUTO_DENIED))
@@ -277,8 +310,16 @@ def _soft_denials(stream: _Stream, stderr: str, log_text: str) -> tuple[SoftDeni
         message = str((info.get("error") or {}).get("message", ""))
         if step.get("state") == "ERROR" and any(t in message for t in _PERMISSION_ERROR_TEXTS):
             found.append(SoftDenial(SoftDenialBasis.TOOL_PERMISSION_ERROR, tool, index))
-        elif step.get("state") == "DONE" and tool in _COMMAND_TOOLS and not info.get("output"):
+        elif (
+            step.get("state") == "DONE"
+            and _COMMAND_TOOL.match(str(tool or ""))
+            and not info.get("output")
+        ):
             found.append(SoftDenial(SoftDenialBasis.COMMAND_WITHOUT_OUTPUT, tool, index))
+        if tool == WEB_SEARCH_TOOL and not web_search:
+            found.append(SoftDenial(SoftDenialBasis.WEB_SEARCH_NOT_ALLOWED, tool, index))
+    for index in sorted(stream.subagent_steps):
+        found.append(SoftDenial(SoftDenialBasis.SUBAGENT_STEP, None, index))
     return tuple(found)
 
 
@@ -299,12 +340,14 @@ def _interpret(
     conversation_id: str | None,
     prev_cumulative: SessionUsage | None,
     print_timeout: float,
+    *,
+    web_search: bool,
 ) -> PhaseResult:
     stream = _parse_stream(proc.stdout)
     result = stream.result
     returned_id = (result or {}).get("conversation_id") or stream.first_conversation_id
     cumulative = _session_usage(result) if result is not None and returned_id else None
-    soft_denials = _soft_denials(stream, proc.stderr, log_text)
+    soft_denials = _soft_denials(stream, proc.stderr, log_text, web_search=web_search)
 
     def done(error_kind: ErrorKind | None, verdict: Any = None) -> PhaseResult:
         return PhaseResult(

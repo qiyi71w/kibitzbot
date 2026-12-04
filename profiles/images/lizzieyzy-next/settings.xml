@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Global Maven settings of the lizzieyzy-next Exec image: shared local repository and
+     the run's egress proxy (reachable as egress-proxy:3128 on the Exec network). -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+  <localRepository>/cache/m2</localRepository>
+  <interactiveMode>false</interactiveMode>
+  <proxies>
+    <proxy>
+      <id>egress-https</id>
+      <active>true</active>
+      <protocol>https</protocol>
+      <host>egress-proxy</host>
+      <port>3128</port>
+      <nonProxyHosts>localhost|127.0.0.1</nonProxyHosts>
+    </proxy>
+    <proxy>
+      <id>egress-http</id>
+      <active>true</active>
+      <protocol>http</protocol>
+      <host>egress-proxy</host>
+      <port>3128</port>
+      <nonProxyHosts>localhost|127.0.0.1</nonProxyHosts>
+    </proxy>
+  </proxies>
+</settings>

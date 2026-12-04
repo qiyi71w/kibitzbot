@@ -30,6 +30,9 @@ outside the repository.
 | `soft-deny-log-only` | composed | `classification-success` plus the V2 log line |
 | `soft-deny-tool-error-only` | composed | `classification-success` plus the V3 `ERROR` tool step |
 | `soft-deny-command-without-output-only` | composed | `classification-success` plus the V2 `DONE` tool step without output |
+| `soft-deny-mcp-exec-without-output-only` | composed | `classification-success` plus an MCP `exec_command` step `DONE` without output (container spike, no MCP allow rule) |
+| `soft-deny-subagent-step-only` | composed | `classification-success` plus the start and end of a `step_type=subagent` step (container spike) |
+| `search-web-step` | composed | `classification-success` plus a `search_web` step, which ends `DONE` without output (container spike) |
 | `auth-required-print` | spike V7 | no credential, `--output-format json`: exit 1, `Error: authentication required. Run 'agy' to log in, then retry.` |
 | `auth-required-stream-json` | real entry | no credential, stream-json: exit 1 after a 60 s wait, `Authentication required. Please visit the URL to log in:` |
 | `auth-sign-in-usage` | spike V7 | `agy usage --json` without credential: exit 1, `Please sign in to view account usage` |
@@ -40,4 +43,6 @@ outside the repository.
 | `hangs` | synthetic | a process that produces nothing and does not exit in time |
 
 *Composed* recordings splice one recorded fragment into `classification-success` so each Soft denial signal can be
-tested alone.
+tested alone. The container spike fragments come from the agy container spike (branch `prototype/agy-container`,
+`spikes/agy-container/`: agy 1.5.23 in a container, generated settings, `gemini-4-hydrogen-medium`); their
+conversation ids and the subagent log path are replaced by synthetic values.

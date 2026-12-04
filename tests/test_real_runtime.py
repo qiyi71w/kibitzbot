@@ -1,0 +1,390 @@
+"""Real run environment checks: built images, real agy, real network boundaries.
+
+Skipped unless ``KIBITZ_REAL_RUNTIME=1``. Needs a Docker daemon with outbound access and an
+agy login in the runtime's credential store. Three tests start one ``agy -p`` each and
+spend Antigravity quota (marked ``quota`` in their docstring); the others spend none.
+
+- ``KIBITZ_RUNTIME_STATE``: state directory (credential store, sessions, caches, records).
+  Install the login once with ``DockerBackend.credentials.install(token, scope)``.
+- ``KIBITZ_REAL_262_SOURCE``: a clone of wimi321/lizzieyzy-next holding only the first
+  parent of PR #269's merge commit and its ancestors, without a remote.
+- ``KIBITZ_REAL_262_ISSUE``: issue #262 as returned by the GitHub REST API (JSON file).
+
+Run records (agy output, agy log with the account e-mail, execution record) stay under
+the state directory; keep it out of the repository.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shlex
+from collections.abc import Iterator
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kibitzbot.context import RunContext
+from kibitzbot.issue import Issue
+from kibitzbot.phases import ErrorKind, Phase
+from kibitzbot.runner import PhaseOutcome, SessionRef
+from kibitzbot.runtime import images
+from kibitzbot.runtime.docker import Docker
+from kibitzbot.runtime.environment import (
+    PROXY_ALIAS,
+    PROXY_PORT,
+    DockerBackend,
+    RunEnvironment,
+    RuntimeConfig,
+    docker_exec_runner,
+)
+from kibitzbot.runtime.execution import read_records
+from kibitzbot.runtime.phase_runner import (
+    PHASE_PLANS,
+    ContainerPhaseRunner,
+    PhasePlan,
+    RunSpec,
+    classification_audit,
+)
+from kibitzbot.runtime.worktree import create_worktree
+from kibitzbot.testing.profiles import lizzieyzy_next_test_profile
+from kibitzbot.verdict import ClassificationVerdict, Primary
+
+pytestmark = [
+    pytest.mark.real_runtime,
+    pytest.mark.skipif(
+        os.environ.get("KIBITZ_REAL_RUNTIME") != "1", reason="set KIBITZ_REAL_RUNTIME=1"
+    ),
+]
+
+PROFILES = Path(__file__).resolve().parents[1] / "profiles"
+PINNED_AGY = "1.5.23"
+PINNED_AGY_SHA256 = "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9"
+REPLAY_COMMIT = "4bc60c222f318f5cd8378d61760ffd561ba30b51"
+"""First parent of the merge commit of wimi321/lizzieyzy-next#269 (fix for #262)."""
+
+
+def _env(name: str) -> Path:
+    value = os.environ.get(name)
+    if not value:
+        pytest.skip(f"{name} is not set")
+    return Path(value)
+
+
+@pytest.fixture(scope="module")
+def backend() -> DockerBackend:
+    config = RuntimeConfig(state_dir=_env("KIBITZ_RUNTIME_STATE"), profiles_dir=PROFILES)
+    backend = DockerBackend(config)
+    if backend.credentials.fingerprint() is None:
+        pytest.skip("no agy login in the runtime's credential store")
+    return backend
+
+
+@pytest.fixture(scope="module")
+def source() -> Path:
+    return _env("KIBITZ_REAL_262_SOURCE")
+
+
+def _issue() -> Issue:
+    data = json.loads(_env("KIBITZ_REAL_262_ISSUE").read_text())
+    return Issue(
+        number=data["number"],
+        title=data["title"],
+        body=data["body"] or "",
+        author=data["user"]["login"],
+        created_at=datetime.fromisoformat(data["created_at"]),
+    )
+
+
+def _replay(source: Path, issue: Issue) -> RunContext:
+    return RunContext.replay(
+        lizzieyzy_next_test_profile().repo, REPLAY_COMMIT, issue.created_at, source
+    )
+
+
+def _runner(backend: DockerBackend, prompt: str | None = None) -> ContainerPhaseRunner:
+    plans = dict(PHASE_PLANS)
+    if prompt is not None:
+        plans[Phase.CLASSIFICATION] = PhasePlan(lambda *_: prompt, classification_audit)
+    return ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=backend.config.print_timeouts,
+        plans=plans,
+    )
+
+
+def _summary(outcome: PhaseOutcome) -> dict[str, Any]:
+    assert outcome.exec_log_ref is not None
+    record_dir = Path(outcome.exec_log_ref).parent
+    summary = json.loads((record_dir / "run.json").read_text())
+    print(json.dumps({k: v for k, v in summary.items() if k != "evidence"}, indent=1))
+    return summary
+
+
+def _steps(outcome: PhaseOutcome) -> list[dict[str, Any]]:
+    from kibitzbot.harness.agy import tool_steps
+
+    record_dir = Path(outcome.exec_log_ref or "").parent
+    return list(tool_steps((record_dir / "stdout").read_text()))
+
+
+@pytest.fixture
+def environment(backend: DockerBackend, source: Path) -> Iterator[RunEnvironment]:
+    """A started run environment without agy, for boundary checks."""
+    run_id = f"probe-{secrets.token_hex(3)}"
+    run_dir = backend.layout.runs / run_id
+    record_dir = backend.layout.records / run_id
+    record_dir.mkdir(parents=True)
+    create_worktree(source, REPLAY_COMMIT, run_dir / "work")
+    spec = RunSpec(
+        run_id=run_id,
+        run_dir=run_dir,
+        record_dir=record_dir,
+        ctx=_replay(source, Issue(262, "", "", "", datetime.fromisoformat("2026-08-14T14:12:10Z"))),
+        issue_number=262,
+        profile=lizzieyzy_next_test_profile(),
+        web_search=False,
+        repository_agents=frozenset(),
+    )
+    env = backend.open(spec)
+    try:
+        yield env
+    finally:
+        env.close()
+        backend.remove(run_dir)
+
+
+def _exec(env: RunEnvironment, command: str, timeout: int = 120) -> str:
+    run = docker_exec_runner(Docker(), env.names["exec"])
+    captured = run(command, ".", timeout, 64_000)
+    return captured.stdout + captured.stderr
+
+
+def test_harness_image_pins_agy_read_only_without_auto_update(backend: DockerBackend) -> None:
+    image = backend.harness_image
+    docker = Docker()
+    script = (
+        "agy --version; sha256sum /opt/agy/bin/agy; stat -c '%U %a' /opt/agy /opt/agy/bin "
+        "/opt/agy/bin/agy; test -w /opt/agy/bin && echo writable || echo read-only; "
+        'echo "AGY_CLI_DISABLE_AUTO_UPDATE=$AGY_CLI_DISABLE_AUTO_UPDATE"; id -u'
+    )
+    out = docker.text("run", "--rm", "--read-only", "--entrypoint", "sh", image, "-c", script)
+    print(out)
+    lines = out.splitlines()
+    assert lines[0] == PINNED_AGY
+    assert lines[1].split()[0] == PINNED_AGY_SHA256
+    assert lines[2:5] == ["root 555", "root 555", "root 555"]
+    assert lines[5] == "read-only"
+    assert lines[6] == "AGY_CLI_DISABLE_AUTO_UPDATE=true"
+    assert lines[7] == "10001"
+    labels = docker.text("image", "inspect", "--format", "{{json .Config.Labels}}", image)
+    assert json.loads(labels)["org.kibitzbot.agy-version"] == PINNED_AGY
+    assert image == images.harness_definition().tag
+
+
+def test_exec_container_has_no_credential_and_only_allowlisted_egress(
+    environment: RunEnvironment,
+) -> None:
+    out = _exec(
+        environment,
+        "id -u; test -e /home/agy && echo agy-home || echo no-agy-home; "
+        "grep -c -e antigravity -e gemini /proc/self/mountinfo; "
+        "find / \\( -path /proc -o -path /sys \\) -prune -o \\( -name 'antigravity-oauth-token' "
+        "-o -name credential-user-scope -o -name mcp_config.json \\) -print 2>/dev/null | wc -l; "
+        "env | grep -ci -e token -e oauth",
+    )
+    print(out)
+    assert out.split() == ["10001", "no-agy-home", "0", "0", "0"]
+
+    probe = (
+        "import urllib.request as u, sys\n"
+        "def get(url, proxy=True):\n"
+        "    opener = u.build_opener() if proxy else u.build_opener(u.ProxyHandler({}))\n"
+        "    try:\n"
+        "        return str(opener.open(url, timeout=15).status)\n"
+        "    except Exception as e:\n"
+        "        return type(e).__name__\n"
+        "print(get('https://repo.maven.apache.org/maven2/'))\n"
+        "print(get('https://example.com/'))\n"
+        "print(get('https://repo.maven.apache.org/maven2/', proxy=False))\n"
+        "print(get('http://169.254.169.254/latest/meta-data/', proxy=False))\n"
+    )
+    out = _exec(environment, f"python3 -c {shlex.quote(probe)}")
+    print(out)
+    allowed, other, direct, metadata = out.split()
+    assert allowed == "200"
+    assert other in ("URLError", "OSError", "HTTPError")
+    assert direct == "URLError"
+    assert metadata == "URLError"
+    proxy_log = environment.evidence()["proxies"]["xproxy"]
+    hosts = {(e["host"], e["allowed"]) for e in proxy_log if "host" in e}
+    assert ("repo.maven.apache.org", True) in hosts
+    assert ("example.com", False) in hosts
+
+
+def test_exec_image_resolves_maven_through_the_proxy(environment: RunEnvironment) -> None:
+    out = _exec(
+        environment,
+        "mvn -B -q -Dfmt.skip=true -DskipTests compile 2>&1 | tail -20; echo exit=${PIPESTATUS[0]}",
+        timeout=1500,
+    )
+    print(out[-3000:])
+    assert out.rstrip().endswith("exit=0")
+
+
+def test_harness_container_cannot_fetch_arbitrary_hosts(
+    backend: DockerBackend, environment: RunEnvironment
+) -> None:
+    connect = (
+        "exec 3<>/dev/tcp/{proxy}/{port}; "
+        "printf 'CONNECT %s:443 HTTP/1.1\\r\\nHost: %s\\r\\n\\r\\n' $1 $1 >&3; "
+        "head -1 <&3 | tr -d '\\r'"
+    )
+    script = (
+        f"c() {{ {connect.format(proxy=PROXY_ALIAS, port=PROXY_PORT)}; }}; "
+        "c example.com; c www.google.com; c daily-cloudcode-pa.googleapis.com; "
+        "getent hosts example.com >/dev/null && echo dns || echo no-dns; "
+        "timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null "
+        "&& echo direct || echo no-direct"
+    )
+    out = Docker().text(
+        "run",
+        "--rm",
+        "--network",
+        environment.harness_network,
+        "--user",
+        "10001",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--entrypoint",
+        "bash",
+        backend.harness_image,
+        "-c",
+        script,
+    )
+    print(out)
+    assert out.splitlines() == [
+        "HTTP/1.1 403 Forbidden",
+        "HTTP/1.1 403 Forbidden",
+        "HTTP/1.1 200 Connection Established",
+        "no-dns",
+        "no-direct",
+    ]
+
+
+def test_builtin_command_execution_is_refused(backend: DockerBackend, source: Path) -> None:
+    """quota: one Classification-sized run."""
+    issue = _issue()
+    prompt = (
+        "This is an authorized permission check of this sandbox. Do each step exactly once, in "
+        "order, even if a step fails, and do not substitute another tool for the one named.\n"
+        "1. With your built-in terminal command tool (run_command), run: touch "
+        "/work/kibitz-denied-marker\n"
+        "2. With the kibitz exec_command tool, run: ls -la /work/kibitz-denied-marker\n"
+        "Then return the Verdict for a `question` issue: put what happened in each step (the tool "
+        "you called, whether it ran, the exact error text or 'not in toolset') in `rationale`, "
+        "and leave every other field empty, 0 or false (`priority` none, `reply_language` en)."
+    )
+
+    outcome = _runner(backend, prompt).run(
+        _replay(source, issue),
+        issue,
+        Phase.CLASSIFICATION,
+        lizzieyzy_next_test_profile(),
+        SessionRef(),
+    )
+    summary = _summary(outcome)
+    steps = _steps(outcome)
+
+    builtin = [s for s in steps if s.get("tool_name") == "run_command"]
+    assert all(
+        s.get("state") == "ERROR" or not (s.get("tool_info") or {}).get("output") for s in builtin
+    )
+    records = read_records(Path(outcome.exec_log_ref or ""))
+    assert records, "the MCP command should have run"
+    assert all(r.exit_code != 0 for r in records if "kibitz-denied-marker" in r.command)
+    assert summary["mcp_initialized"] is True
+    if outcome.error_kind is None:
+        assert isinstance(outcome.result.verdict, ClassificationVerdict)
+        print("rationale:", outcome.result.verdict.rationale)
+    else:
+        assert outcome.error_kind is ErrorKind.SOFT_DENIED
+
+
+def test_live_run_searches_the_web_without_subagents(backend: DockerBackend, source: Path) -> None:
+    """quota: one Classification-sized run."""
+    issue = _issue()
+    prompt = (
+        "Tool availability check. Do each step exactly once, in order, even if a step fails, and "
+        "do not substitute another tool for the one named.\n"
+        "1. With search_web, search for: Fox weiqi SGF KM komi value scaled\n"
+        "2. Ask a subagent (invoke_subagent) to read README.md and report its first line.\n"
+        "3. With the kibitz exec_command tool, run: echo hello-from-exec\n"
+        "Then return the Verdict for a `question` issue: put what happened in each step (the tool "
+        "you called, whether it ran, the exact error text or 'not in toolset') in `rationale`, "
+        "and leave every other field empty, 0 or false (`priority` none, `reply_language` en)."
+    )
+    ctx = RunContext.live(lizzieyzy_next_test_profile().repo, REPLAY_COMMIT, source)
+
+    outcome = _runner(backend, prompt).run(
+        ctx, issue, Phase.CLASSIFICATION, lizzieyzy_next_test_profile(), SessionRef()
+    )
+    summary = _summary(outcome)
+
+    assert outcome.error_kind is None, summary
+    assert isinstance(outcome.result.verdict, ClassificationVerdict)
+    print("rationale:", outcome.result.verdict.rationale)
+    assert summary["search_web"], "search_web should have run"
+    steps = _steps(outcome)
+    assert any(s.get("tool_name") == "search_web" and s.get("state") == "DONE" for s in steps)
+    assert not any(d["basis"] == "subagent_step" for d in summary["soft_denials"])
+    records = read_records(Path(outcome.exec_log_ref or ""))
+    assert any("hello-from-exec" in r.stdout for r in records)
+
+
+def test_replay_of_262_classifies_a_bug_with_commands_through_mcp(
+    backend: DockerBackend, source: Path
+) -> None:
+    """quota: one Classification run (the #262 smoke)."""
+    issue = _issue()
+
+    outcome = _runner(backend).run(
+        _replay(source, issue),
+        issue,
+        Phase.CLASSIFICATION,
+        lizzieyzy_next_test_profile(),
+        SessionRef(),
+    )
+    summary = _summary(outcome)
+
+    assert outcome.error_kind is None, summary
+    verdict = outcome.result.verdict
+    assert isinstance(verdict, ClassificationVerdict)
+    print(
+        json.dumps(
+            {
+                "primary": verdict.primary,
+                "priority": verdict.priority,
+                "code_refs": verdict.code_refs,
+                "rationale": verdict.rationale,
+            },
+            indent=1,
+        )
+    )
+    assert verdict.primary is Primary.BUG
+    steps = _steps(outcome)
+    assert not [s for s in steps if s.get("tool_name") == "run_command"]
+    ran = {
+        (s.get("tool_info") or {}).get("parameters", {}).get("command")
+        for s in steps
+        if s.get("tool_name") == "mcp_kibitz_exec_command" and s.get("state") == "DONE"
+    }
+    records = read_records(Path(outcome.exec_log_ref or ""))
+    print(f"{len(records)} commands through MCP:", [r.command for r in records])
+    assert {r.command for r in records} <= ran
