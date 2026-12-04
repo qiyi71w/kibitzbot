@@ -30,7 +30,7 @@ operator = "<运营者的 GitHub 登录名>"   # 只有这个账号的回复算�
 kind = "container"                    # Phase runner 的实现：container（真实）或 fake
 state_dir = "state/runtime"           # 运行环境的状态目录：凭据存储、会话、共享缓存、运行记录
 # container_runtime = "runsc"         # 两类容器的 OCI 运行时；省略时用 Docker daemon 的默认值
-# prefix = "kibitz"                   # 容器、网络、卷的名字前缀
+# prefix = "kibitz"                   # 容器、网络、卷、镜像的名字前缀：小写字母和数字，中间可用 . _ -；不合法时加载配置即报错
 # [runner.print_timeouts]             # 每个阶段的 --print-timeout，单位秒
 # classification = 900
 # reproduction = 2700

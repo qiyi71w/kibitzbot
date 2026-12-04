@@ -7,6 +7,7 @@ own files and only their locations appear here.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from datetime import timedelta
@@ -17,6 +18,10 @@ from kibitzbot.clone_pool import GITHUB_REMOTE
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 
 DEFAULT_API_URL = "https://api.github.com"
+PREFIX_PATTERN = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+"""``[runner] prefix``: a component of a Docker image name (the run environment names its
+images ``<prefix>-<name>``), which also makes a valid container, network and volume name.
+Lowercase only, so two instances cannot differ in case alone."""
 
 
 class ConfigError(ValueError):
@@ -140,6 +145,13 @@ def load_config(path: Path) -> Config:
     for key in ("script", "state_dir"):
         if key in runner_options:
             runner_options[key] = file(runner, key, "runner")
+    if "prefix" in runner_options:
+        prefix = runner_options["prefix"]
+        if not isinstance(prefix, str) or not PREFIX_PATTERN.fullmatch(prefix):
+            raise ConfigError(
+                f"runner: 'prefix' must be lowercase letters and digits, optionally joined by "
+                f"'.', '_', '__' or '-' (a Docker image name component); got {prefix!r}"
+            )
     port = _require(data, "port", int, "config") if "port" in data else 8787
     explanation_limit = DEFAULT_EXPLANATION_LIMIT
     if "explanation_limit" in data:
