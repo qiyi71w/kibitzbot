@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
@@ -16,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from conftest import TARGET, Env
 from kibitzbot.context import RunContext
 from kibitzbot.harness import SoftDenialBasis
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
@@ -23,11 +23,17 @@ from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.runner import PhaseOutcome, SessionRef
-from kibitzbot.runtime.docker import DockerError
+from kibitzbot.runtime.docker import Docker, DockerError
+from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
 from kibitzbot.runtime.execution import Captured, ExecRecord
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RerunSpec, RunSpec
 from kibitzbot.testing.fake_agy import fake_agy_command
-from kibitzbot.testing.fake_runner import classification_verdict, reproduction_verdict
+from kibitzbot.testing.fake_runner import (
+    classification_verdict,
+    follow_up_verdict,
+    reproduction_verdict,
+)
+from kibitzbot.testing.repos import git, make_repo
 from kibitzbot.verdict import (
     ClassificationVerdict,
     Primary,
@@ -54,27 +60,13 @@ def _profile(*platforms: Platform) -> ProjectProfile:
     )
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
 @pytest.fixture
 def source(tmp_path: Path) -> tuple[Path, str]:
     """A repository whose first commit is the run's commit; a later commit changes calc.py."""
     repo = tmp_path / "source"
-    repo.mkdir()
-    _git(repo, "init", "-q")
-    (repo / "calc.py").write_text("def mean(v):\n    return sum(v) / (len(v) - 1)\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "first")
-    first = _git(repo, "rev-parse", "HEAD")
+    first = make_repo(repo, {"calc.py": "def mean(v):\n    return sum(v) / (len(v) - 1)\n"})
     (repo / "calc.py").write_text("def mean(v):\n    return sum(v) / len(v)\n")
-    _git(repo, "commit", "-q", "-am", "fix")
+    git("-C", str(repo), "commit", "-q", "-am", "fix")
     return repo, first
 
 
@@ -284,9 +276,9 @@ def test_worktree_has_no_remote_and_no_path_back_to_the_source(
 
     class Inspecting(FakeBackend):
         def open(self, spec: RunSpec) -> FakeEnvironment:
-            seen["remotes"] = _git(spec.worktree, "remote")
+            seen["remotes"] = git("-C", str(spec.worktree), "remote")
             seen["alternates"] = str((spec.worktree / ".git/objects/info/alternates").exists())
-            seen["head"] = _git(spec.worktree, "rev-parse", "HEAD")
+            seen["head"] = git("-C", str(spec.worktree), "rev-parse", "HEAD")
             return super().open(spec)
 
     backend = Inspecting(
@@ -633,3 +625,118 @@ def test_each_outcome_validates_with_the_fields_it_needs(
         assert outcome.result.verdict.outcome is verdict.outcome
     else:
         assert outcome.result.verdict is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {
+            "outcome": ReproductionOutcome.PLATFORM_UNAVAILABLE,
+            "required_platform": "windows",
+            "static_findings": "Only the Windows registry path is affected.",
+        },
+        {"outcome": ReproductionOutcome.NEEDS_INFO, "missing_info": ("SGF",)},
+    ],
+    ids=["platform-unavailable", "needs-info"],
+)
+@pytest.mark.parametrize(
+    ("records", "audit", "outcome"),
+    [
+        ([_exec_record()], AuditStatus.PASSED, None),
+        ([_exec_record(stderr=X11)], AuditStatus.FAILED, ReproductionOutcome.NOT_REPRODUCED),
+    ],
+    ids=["confirmed", "unconfirmed"],
+)
+def test_commands_claimed_with_any_outcome_are_audited(
+    tmp_path: Path,
+    source: tuple[Path, str],
+    changes: dict[str, Any],
+    records: list[ExecRecord],
+    audit: AuditStatus,
+    outcome: ReproductionOutcome | None,
+) -> None:
+    repo, first = source
+    verdict = replace(REPRODUCED, **changes)
+    # No re-run is expected: only a reproduced claim has the second step.
+    backend = _reproduction(tmp_path, verdict, records=records)
+
+    result = _run_reproduction(tmp_path, backend, _replay(repo, first))
+
+    assert result.error_kind is None
+    assert result.audit is audit
+    assert result.result.verdict.outcome is (outcome or verdict.outcome)
+    summary = _summary(tmp_path)
+    assert summary.get("downgraded", False) is (audit is AuditStatus.FAILED)
+    assert bool(summary["audit_problems"]) is (audit is AuditStatus.FAILED)
+
+
+@pytest.mark.parametrize(
+    ("phase", "language", "expected"),
+    [
+        (Phase.CLASSIFICATION, "ja", "written in `ja`,"),
+        (Phase.CLASSIFICATION, None, "written in `reply_language`,"),
+        (Phase.REPRODUCTION, "ja", "for the Reporter in `ja` describing"),
+        (Phase.FOLLOW_UP, "ja", "the reply for the Reporter in `ja`,"),
+    ],
+)
+def test_explanations_are_asked_for_in_the_profile_reply_language(
+    tmp_path: Path,
+    source: tuple[Path, str],
+    phase: Phase,
+    language: str | None,
+    expected: str,
+) -> None:
+    repo, first = source
+    verdict = {
+        Phase.CLASSIFICATION: classification_verdict(needs_reproduction=False),
+        Phase.REPRODUCTION: REPRODUCED,
+        Phase.FOLLOW_UP: follow_up_verdict(),
+    }[phase]
+    backend = FakeBackend(_recording(tmp_path / "rec", verdict), tmp_path / "invocation.json")
+    profile = replace(_profile(), reply_language=language)
+
+    _runner(tmp_path, backend).run(_replay(repo, first), ISSUE, phase, profile, SessionRef())
+
+    argv = json.loads((tmp_path / "invocation.json").read_text())["argv"]
+    assert expected in argv[argv.index("-p") + 1]
+
+
+def test_docker_unavailable_fails_each_phase_as_runtime_error_and_the_queue_goes_on(
+    env: Env, tmp_path: Path
+) -> None:
+    """The daemon is down from the start: preparing the containers fails, and so does the
+    run directory's removal (it needs a helper container)."""
+    state = tmp_path / "runtime"
+    backend = DockerBackend(
+        RuntimeConfig(
+            state_dir=state,
+            profiles_dir=env.profiles,
+            docker=Docker(binary=shutil.which("false") or "false"),
+        )
+    )
+    runner = ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+    )
+    env.start(runner=runner)
+    env.open_issue(1)
+    env.open_issue(2)
+
+    env.step()
+
+    for number in (1, 2):
+        record = env.store.get_issue(TARGET, number)
+        assert record is not None
+        assert (record.state.value, record.last_error) == (
+            "failed",
+            "classification: runtime_error",
+        )
+    summaries = [json.loads((d / "run.json").read_text()) for d in backend.layout.records.iterdir()]
+    assert len(summaries) == 2
+    for summary in summaries:
+        assert summary["error_kind"] == "runtime_error"
+        assert "DockerError" in summary["runtime_error"]
+        assert summary["left_behind"] == str(backend.layout.runs / summary["run_id"])
+        assert "DockerError" in summary["cleanup_errors"][0]

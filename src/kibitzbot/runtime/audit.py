@@ -8,24 +8,29 @@ looked at in this run, before the worktree is removed:
 
 1. ``static_findings`` is not empty and ``code_refs`` has at least one entry;
 2. every code ref names a file that exists in the run's worktree;
-3. every such file was read in this phase, by a successful ``read_file`` step of the
-   Harness or by a command in the MCP execution record that names it.
+3. every such file was read in this phase: by a successful ``read_file`` step of the
+   Harness, or by a command in the MCP execution record that names it in a part of the
+   command (pipeline or list element) that shows file content. Commands that only list
+   files or report on them (``LISTING_COMMANDS``, e.g. ``ls`` or ``stat``) name a file
+   without reading it.
 
 **Reproduction audit**, in two steps:
 
-1. ``execution_audit``: every command the Verdict claims is in the MCP execution record
-   with the claimed exit code, and every non-empty line of its ``output_excerpt`` occurs
-   in that record's output. A ``reproduced`` claim also needs at least one claimed command
-   and at least one excerpt line: an exit code alone cannot tell an environment error
-   from the reported failure (both are often exit 1).
-2. ``rerun_audit`` (Replay only): the same commands, re-run in a clean checkout with the
-   agent's workspace changes, give the same exit codes and excerpt lines.
+1. ``execution_audit``: every command the Verdict claims, whatever its outcome, is in the
+   MCP execution record with the claimed exit code, and every non-empty line of its
+   ``output_excerpt`` occurs in that record's output. A ``reproduced`` claim also needs at
+   least one claimed command and at least one excerpt line: an exit code alone cannot tell
+   an environment error from the reported failure (both are often exit 1).
+2. ``rerun_audit`` (Replay, ``reproduced`` only): the same commands, re-run in a clean
+   checkout with the agent's workspace changes, give the same exit codes and excerpt
+   lines.
 """
 
 from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,13 +96,77 @@ def files_read(steps: Iterable[Mapping[str, Any]]) -> set[str]:
     return paths
 
 
-def _named_by(record: ExecRecord, path: str) -> bool:
-    """Whether the command names ``path`` as a whole word (not a longer path or name)."""
+LISTING_COMMANDS = frozenset(
+    {
+        *("ls", "dir", "tree", "find", "stat", "file", "du", "wc"),
+        *("test", "[", "[[", "realpath", "readlink", "dirname", "basename"),
+        *("md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum", "echo", "printf", "touch"),
+    }
+)
+"""Commands that list files or report on them (names, type, size, counts, checksums)
+without showing their content: naming a file in one of them is no evidence of reading it.
+Every other command naming a file (``cat``, ``sed -n``, ``head``, ``grep``, ``git show``,
+…) counts as reading it. ``find -exec`` is counted with ``find``, as a listing."""
+GIT_LISTING_COMMANDS = frozenset({"ls-files", "ls-tree", "status"})
+"""``git`` subcommands that only list files."""
+
+_SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")"})
+_ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+_WRAPPERS = frozenset({"sudo", "env", "command", "time", "nice", "nohup", "exec"})
+
+
+def _segments(command: str) -> list[list[str]]:
+    """The simple commands of a shell command line, as word lists: split at newlines,
+    ``;``, ``&&``, ``||``, ``|``, ``&`` and parentheses."""
+    segments: list[list[str]] = []
+    for line in command.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:  # unbalanced quotes: fall back to plain words
+            words = line.split()
+        current: list[str] = []
+        for word in words:
+            if word in _SEPARATORS:
+                segments.append(current)
+                current = []
+            else:
+                current.append(word)
+        segments.append(current)
+    return [s for s in segments if s]
+
+
+def _lists_only(words: Sequence[str]) -> bool:
+    """Whether a simple command is one of the listing commands."""
+    rest = list(words)
+    while rest and (_ASSIGNMENT.match(rest[0]) or rest[0] in _WRAPPERS):
+        rest.pop(0)
+    if not rest:
+        return True
+    name = posixpath.basename(rest[0])
+    if name == "git":
+        args = iter(rest[1:])
+        for arg in args:
+            if arg in ("-C", "-c"):
+                next(args, None)
+            elif not arg.startswith("-"):
+                return arg in GIT_LISTING_COMMANDS
+        return True
+    return name in LISTING_COMMANDS
+
+
+def _read_by(record: ExecRecord, path: str) -> bool:
+    """Whether a part of the command that can show file content names ``path`` as a whole
+    word (not a longer path or name)."""
     names = {path, f"{WORKDIR}/{path}"}
     if record.cwd not in (".", ""):
         names.add(posixpath.relpath(path, record.cwd))
+    patterns = [re.compile(rf"(?<![\w./-]){re.escape(n)}(?![\w/-]|\.\w)") for n in names]
     return any(
-        re.search(rf"(?<![\w./-]){re.escape(n)}(?![\w/-]|\.\w)", record.command) for n in names
+        any(p.search(" ".join(words)) for p in patterns)
+        for words in _segments(record.command)
+        if not _lists_only(words)
     )
 
 
@@ -120,7 +189,7 @@ def static_evidence_audit(
         if target is None or not target.is_relative_to(root) or not target.is_file():
             problems.append(f"code ref {ref!r} names no file in the worktree")
             continue
-        if path not in read and not any(_named_by(r, path) for r in records):
+        if path not in read and not any(_read_by(r, path) for r in records):
             problems.append(f"code ref {ref!r} was not read in this phase")
     return AuditResult(AuditStatus.FAILED if problems else AuditStatus.PASSED, tuple(problems))
 
@@ -138,11 +207,15 @@ def missing_lines(excerpt: str, stdout: str, stderr: str) -> list[str]:
 def execution_audit(verdict: ReproductionVerdict, records: Sequence[ExecRecord]) -> AuditResult:
     """First step: the claimed commands against the run's MCP execution record.
 
-    Applies to ``reproduced`` and ``not_reproduced``; the other outcomes rest on no
-    command. A passing ``reproduced`` audit lists the claims for the Replay re-run.
+    Every claimed command is checked, whatever the outcome; ``platform_unavailable`` and
+    ``needs_info`` without commands rest on none and are not audited. A passing
+    ``reproduced`` audit lists the claims for the Replay re-run.
     """
     reproduced = verdict.outcome is ReproductionOutcome.REPRODUCED
-    if not reproduced and verdict.outcome is not ReproductionOutcome.NOT_REPRODUCED:
+    if not verdict.commands and verdict.outcome in (
+        ReproductionOutcome.PLATFORM_UNAVAILABLE,
+        ReproductionOutcome.NEEDS_INFO,
+    ):
         return AuditResult(AuditStatus.NOT_APPLICABLE)
     problems: list[str] = []
     if reproduced and not verdict.commands:

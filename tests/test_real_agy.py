@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -29,6 +28,7 @@ from kibitzbot.harness import PhaseResult
 from kibitzbot.harness.agy import AgyHarness
 from kibitzbot.phases import ErrorKind, Phase
 from kibitzbot.profile import DEFAULT_PHASE_MODELS
+from kibitzbot.testing.repos import make_repo
 from kibitzbot.verdict import ClassificationVerdict, schema_for
 
 pytestmark = [
@@ -71,6 +71,7 @@ _ISSUE = {
     "project_notes": "Pure Python, no dependencies.",
     "platforms": "linux",
     "web_search": "Web search is not available in this run.",
+    "explanation_language": "`reply_language`",
 }
 
 
@@ -84,13 +85,8 @@ def run_dir(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
 
 def _workspace(run_dir: Path) -> Path:
     repo = run_dir / "workspace"
-    repo.mkdir()
-    (repo / "calc.py").write_text(_CALC)
-    (repo / "README.md").write_text("# calc\n\nSmall statistics helpers.\n")
-    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-    subprocess.run([*git, "init", "-q"], check=True)
-    subprocess.run([*git, "add", "."], check=True)
-    subprocess.run([*git, "commit", "-q", "-m", "initial"], check=True)
+    files = {"calc.py": _CALC, "README.md": "# calc\n\nSmall statistics helpers.\n"}
+    make_repo(repo, files, "initial")
     return repo
 
 

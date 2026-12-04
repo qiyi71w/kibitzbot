@@ -131,12 +131,6 @@ prefix = "{prefix}"
 """
     )
     (directory / "github-port").write_text(f"{github_port}\n")
-    # A fresh state directory makes image pruning due at once, and pruning removes every
-    # kibitzbot image this scenario does not use. Mark it done, so the scenario leaves the
-    # daemon's other kibitzbot images alone.
-    stamp = directory / "state" / "runtime" / "image-prune.json"
-    stamp.parent.mkdir(parents=True)
-    stamp.write_text(json.dumps({"last": datetime.now(UTC).isoformat(), "removed": []}))
     return config
 
 

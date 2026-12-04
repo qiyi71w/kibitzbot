@@ -24,9 +24,11 @@ which is deleted at the end of the run.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import secrets
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -93,7 +95,9 @@ class RuntimeConfig:
     docker: Docker = field(default_factory=Docker)
     container_runtime: str | None = None
     """OCI runtime for both containers (``runsc`` for gVisor); ``None`` = daemon default."""
-    prefix: str = "kibitz"
+    prefix: str = images.DEFAULT_PREFIX
+    """Names everything the instance creates on the daemon (containers, networks, store
+    volumes, images); instances sharing a daemon need different prefixes."""
     harness_egress: tuple[str, ...] = HARNESS_EGRESS
     harness_resources: Resources = Resources()
     exec_resources: Resources = Resources(pids=1024)
@@ -166,6 +170,10 @@ class CredentialStore:
         )
 
     def fingerprint(self) -> str | None:
+        """``None`` when the store holds no credential (or does not exist yet: mounting a
+        missing volume would create an unbound one that ``install`` then rejects)."""
+        if not self.docker.exists("volume", self.volume):
+            return None
         return self.helper.sha256(self.volume, CREDENTIAL_NAME)
 
 
@@ -378,6 +386,7 @@ class RunEnvironment:
         self._session_dir = session_dir
         self._extra_tools = extra_tools
         self._cache_dir = cache_dir
+        self._mcp_dir: Path | None = None
         self.exec = ExecSandbox(
             config,
             run_id=run_id,
@@ -427,8 +436,14 @@ class RunEnvironment:
 
     def start(self, helper: Helper) -> None:
         """Bring up the run after its worktree exists in ``worktree``."""
-        for path in (self.home, self.log_dir, self.launcher_home, self.run_dir / "mcp"):
+        for path in (self.home, self.log_dir, self.launcher_home):
             path.mkdir(parents=True, exist_ok=True)
+        # The MCP socket's address has to fit AF_UNIX's ~107 bytes, which a run directory
+        # under a long state directory need not: it lives in a short private directory
+        # (0700) of its own; only its inner directory is mounted into the relay container.
+        self._mcp_dir = Path(tempfile.mkdtemp(prefix="kibitz-mcp-"))
+        socket_dir = self._mcp_dir / "sock"
+        socket_dir.mkdir(mode=0o711)
         token = secrets.token_urlsafe(32)
         tools = [
             exec_command_tool(self.exec.runner(), self.exec_record, self.config.exec_limits),
@@ -453,7 +468,7 @@ class RunEnvironment:
         self.mcp = McpServer(
             run_id=self.run_id,
             token=token,
-            socket_path=self.run_dir / "mcp" / "mcp.sock",
+            socket_path=socket_dir / "mcp.sock",
             journal=self.mcp_journal,
             tools=tools,
         )
@@ -486,7 +501,7 @@ class RunEnvironment:
             MCP_ALIAS,
             *hardening(),
             "--mount",
-            f"type=bind,src={(self.run_dir / 'mcp').resolve()},dst=/sock",
+            f"type=bind,src={socket_dir},dst=/sock",
             "--env",
             "RELAY_SOCKET=/sock/mcp.sock",
             "--env",
@@ -584,6 +599,11 @@ class RunEnvironment:
             self.mcp.close()
         self._docker.remove_containers(self.names.values())
         self._docker.remove_networks([self.harness_network, self.exec_network])
+        if self._mcp_dir is not None:
+            for directory in (self._mcp_dir / "sock", self._mcp_dir):
+                with contextlib.suppress(FileNotFoundError):
+                    directory.rmdir()
+            self._mcp_dir = None
 
 
 class DockerBackend:
@@ -614,7 +634,8 @@ class DockerBackend:
     @property
     def harness_image(self) -> str:
         if self._harness_image is None:
-            self._harness_image = images.ensure(self._docker, images.harness_definition())
+            definition = images.harness_definition(self.config.prefix)
+            self._harness_image = images.ensure(self._docker, definition)
         return self._harness_image
 
     @property
@@ -635,30 +656,35 @@ class DockerBackend:
         return CacheStore(self.layout.caches, self.config.cache_max_bytes, self.remove)
 
     def pruner(self) -> ImagePruner:
+        """Prunes this instance's images only: those labelled with its prefix."""
         return ImagePruner(
             self._docker,
-            MANAGED_LABEL,
+            f"{images.PREFIX_LABEL}={self.config.prefix}",
             self.layout.image_prune_stamp,
             self.config.image_prune_interval,
             self._clock,
         )
 
     def current_images(self) -> set[str]:
+        prefix = self.config.prefix
         definitions = [
-            images.harness_definition(),
-            images.infra_definition(),
-            *images.exec_definitions(self.config.profiles_dir),
+            images.harness_definition(prefix),
+            images.infra_definition(prefix),
+            *images.exec_definitions(self.config.profiles_dir, prefix),
         ]
         return {d.tag for d in definitions}
 
     @property
     def infra_image(self) -> str:
         if self._infra_image is None:
-            self._infra_image = images.ensure(self._docker, images.infra_definition())
+            definition = images.infra_definition(self.config.prefix)
+            self._infra_image = images.ensure(self._docker, definition)
         return self._infra_image
 
     def _exec_image(self, profile: ProjectProfile) -> ExecImage:
-        exec_image = images.exec_image(profile.exec_image, self.config.profiles_dir)
+        exec_image = images.exec_image(
+            profile.exec_image, self.config.profiles_dir, self.config.prefix
+        )
         if exec_image.definition is not None:
             images.ensure(self._docker, exec_image.definition)
         return exec_image

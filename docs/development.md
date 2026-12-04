@@ -173,7 +173,7 @@ uv run kibitz --config "$DIR/kibitz.toml" status
 - `retry` 在 `serve` 持有运行锁时只排队，打印任务编号；`serve` 在下一次检查队列时执行（场景配置的 `poll_seconds` 是 5）。
 - fake GitHub 把收到的每个请求追加到 `$DIR/github-requests.jsonl`：方法、路径、凭据种类、状态码，写请求还有请求体。Draft 是发往 `kibitz-e2e/kibitzbot-shadow` 的 `POST`，正文含两个阶段的 Verdict 和待执行的写操作。
 - 运行记录在 `$DIR/state/runtime/records/<运行 ID>/`：`run.json`（阶段、模式、提交、容器镜像、MCP 握手、命令数、核查结论、用量）、`stdout`（agy 的 stream-json）、`exec.jsonl`（MCP 执行记录）、`agy.log`。SQLite 里每个阶段的运行行指向对应的 `exec.jsonl`。
-- 场景的 Docker 资源名以 `kibitze2e` 开头（`prepare --prefix` 可改）；结束后用 `docker volume rm kibitze2e-credentials kibitze2e-sessions` 删掉凭据和会话卷。
+- 场景的 Docker 资源名以 `kibitze2e` 开头（`prepare --prefix` 可改）；结束后用 `docker volume rm kibitze2e-credentials kibitze2e-sessions` 删掉凭据和会话卷，用 `docker image rm $(docker image ls -q --filter label=org.kibitzbot.prefix=kibitze2e)` 删掉场景构建的镜像。
 
 `$DIR` 里有 agy 日志（含账号邮箱）、凭据副本和测试私钥，不要放进仓库。
 

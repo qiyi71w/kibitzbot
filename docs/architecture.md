@@ -84,7 +84,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 3. `recorded_context`（平台、版本等）追加到 issue 的状态里。
 
 - **改判与标签**：新旧 Classification 按 profile 映射成标签后比较，映射到同一个标签（例如 `proposal` 和 `enhancement` 都映射到 `enhancement`）时不产生任何标签写操作。不同时，只移除 bot 自己按映射打上的旧分类标签：写入链路按写入记录核对，只有 bot 执行过添加、且之后没有移除过的标签才会被移除；只在 Draft 里出现过的添加，移除也只出现在 Draft 里。`label_map` 以外的标签、维护者自己加的标签都不动。移除标签是一种写操作（`unlabel`），需要 `labels` 阶段，经过同一个阶段闸门和秘密扫描。
-- **语言**：回复跟随最近一条人发评论（bot 账号的评论除外）的语言，profile 的 `reply_language` 可以强制指定。kibitzbot 按文字所属的书写系统判断（汉字、假名、谚文、西里尔字母），拉丁字母的语言都按英文骨架处理。
+- **语言**：回复跟随最近一条人发评论（bot 账号的评论除外）的语言，profile 的 `reply_language` 可以强制指定，这时各阶段的提示词也要求 agent 用这个语言写说明段。kibitzbot 按文字所属的书写系统判断（汉字、假名、谚文、西里尔字母），拉丁字母的语言都按英文骨架处理。
 - **失败**：Follow-up 的阶段失败或写入被秘密扫描拦下时，不产生任何写操作，issue 保持原来的状态，失败原因记在 `last_error`；之后的评论照常触发 Follow-up。`auth_failed`、`quota_exhausted` 时运行回到队列，规则与分诊相同。
 - **会话已删除**：issue 的会话文件过了保留期被删除后（见[清理与持久数据](#清理与持久数据)），再触发的 Follow-up 改为从头重新分诊。
 
@@ -133,7 +133,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 - **镜像**：profile 的 `exec_image` 指向 `profiles/images/` 下的一个目录时，从该目录构建（标签带定义内容的哈希），目录里的 `egress.txt` 列出 Exec container 可以经代理访问的主机；否则把它当作镜像引用直接使用，不开放任何出网。第一个镜像是 `profiles/images/lizzieyzy-next/`（Java 21、Maven、Xvfb、CJK 字体，可多架构构建），Maven 经 `egress-proxy:3128` 解析依赖，本地仓库放在共享缓存里。镜像需要提供 `bash` 和 coreutils 的 `timeout`，uid 10001 的 HOME 要可写（运行时设为 `/tmp`）。
 - **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs。没有凭据、没有 Harness 的 HOME。
-- **MCP 服务**在 Orchestrator 进程里运行，监听本次运行目录下的 Unix socket；Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
+- **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在系统临时目录下一个只有 Orchestrator 用户可进入的短路径目录里，只把放 socket 的那一层挂进中继容器；运行结束即删除，这样状态目录再长，socket 地址也不会超过 `AF_UNIX` 的长度上限）；Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
 - **返回给 agent 的输出有上限，执行记录完整保存**：MCP 服务对每个工具返回给 agent 的结果统一设上限，按 UTF-8 计 4000 字节；超出时只返回开头和结尾，中间注明省略的字节数，`structuredContent` 放不下时不返回。返回的内容从工具自己保存的文本（对 `exec_command` 就是执行记录里的那份）截取，agent 看到的每一行都在执行记录里，复现核查因此不受影响。原因：agy 1.5.23 会把过长的工具结果换成预览，再让 agent 去读 agy HOME 里的完整输出文件，而 settings 禁止读那个目录，这次读取会让整个阶段按 Soft denial 作废。实测约 6.6 KB 的结果原样到达、约 16 KB 的被换成预览；agy 按字符、字节还是 token 计数未确认，4000 字节在多字节文字下也留有余量。
@@ -142,13 +142,13 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 ### 阶段失败与证据核查
 
-- 建 worktree、构建镜像、启动容器或 MCP 服务失败，记为 `runtime_error`；agy 自身的失败照 `PhaseResult.error_kind`；MCP 执行工具不可用记为 `harness_error`。
+- 建 worktree、构建镜像、启动容器或 MCP 服务失败，记为 `runtime_error`；关闭运行环境或删除运行目录失败（例如 Docker 中途不可用）也不会让 runner 抛出异常：失败写进运行摘要（`run.json` 的 `cleanup_errors`，删不掉的运行目录记在 `left_behind`，留待以后清理），阶段本来没有失败时记为 `runtime_error`，服务继续处理下一个任务；agy 自身的失败照 `PhaseResult.error_kind`；MCP 执行工具不可用记为 `harness_error`。
 - Soft denial 判定在四条依据之外还有两条：任何运行出现子代理步骤（`step_type=subagent`），或者 Replay 运行出现 `search_web` 步骤，该阶段都按 `soft_denied` 作废。第 4 条“命令类步骤 `DONE` 但没有 output”同样适用于 MCP 执行工具（`mcp_<server>_exec_command`）。live 运行的 `search_web` 查询记进运行记录。
-- **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者在执行记录的某条命令里出现过。结论写进 `PhaseOutcome.audit`。
+- **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者被执行记录里某条能显示文件内容的命令读过（如 `cat`、`sed -n`、`head`、`grep`、`git show`）。命令按管道和命令列表拆开逐段判断；只列举或查看元数据的命令（`ls`、`find`、`stat`、`test`、`file`、`wc` 等，清单见 `kibitzbot.runtime.audit.LISTING_COMMANDS`）提到这个文件不算读过。结论写进 `PhaseOutcome.audit`。
 
 ### 复现核查
 
-Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和 `not_reproduced` 两种结论都要核对；`platform_unavailable` 和 `needs_info` 不依赖命令，不做这项核对。
+Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出的命令不论结论是什么都要核对；`platform_unavailable` 和 `needs_info` 不列命令时不依赖命令，不做这项核对。
 
 1. **对照执行记录**（live 和 Replay 都做）：Verdict 里的每条命令，都要在本阶段的 MCP 执行记录里找到命令字符串相同的一条，退出码相同，`output_excerpt` 的每个非空行都出现在那条记录的 stdout 或 stderr 里。同一条命令跑过多次时，有一次符合即可。`reproduced` 还要求至少列出一条命令、至少有一行摘录：只看退出码分不清环境错误和目标断言失败（例如 X11 报错和断言失败都是 exit 1）。没有执行记录就不可能得出 `reproduced`。
 2. **重跑**（只在 Replay 的 `reproduced` 结论上做，第一步通过之后）：本次运行的容器关闭后，把 agent 对 worktree 的改动（新建的测试、小程序等，`.gitignore` 忽略的构建产物不算）取成补丁，存进运行记录（`workspace.patch`）；再从同一个 `RunContext.source` 新建一个干净的 worktree，检出同一个提交，应用补丁，新开一个 Exec container（没有 Harness），按 Verdict 列出的顺序、在执行记录里的工作目录下重跑这些命令，超时取执行工具的上限。每条命令的退出码和摘录行都要和声称的一致。重跑结果写进运行记录（`rerun.jsonl`）。补丁只用于这次重跑，不推送，也不提交到目标仓库。
@@ -160,7 +160,7 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 - 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要，Replay 重跑时还有 agent 的工作区补丁和重跑记录）另存，agy 日志含账号邮箱，只留本地。
 - **保留期**（`kibitzbot.retention`，`serve` 每小时检查一次，期限可配置，见[运维](operations.md#保留期)）：issue 关闭 30 天后删除它在会话存储里的目录（`live/<owner>/<name>/<number>`），并忘掉 issue 上的会话 ID；关闭后又 reopen 的不删。运行记录里的 agy 日志保留 14 天。MCP 执行记录和运行摘要跟着运行记录走，不随会话删除。删除只发生在配置的状态目录里：会话目录由仓库名和编号算出，必须落在会话存储之内；运行记录里只删名为 `agy.log` 的文件，符号链接不跟随。
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
-- 镜像按周期清理（默认每天一次）：kibitzbot 标记的镜像里，标签不是当前定义的（旧版本）和悬空的层被删除。
+- 镜像按周期清理（默认每天一次）：只清理本实例的镜像。镜像名带实例的前缀（`RuntimeConfig.prefix`，默认 `kibitz`，例如 `kibitz-harness:<哈希>`），并带有记录前缀的标签；其中标签不是当前定义的（旧版本）和悬空的层被删除。共用一个 Docker daemon 的实例要用不同的前缀，彼此的镜像互不覆盖、互不清理。
 
 ## issue 索引
 

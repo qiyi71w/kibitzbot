@@ -8,8 +8,9 @@ without secrets.
 
 Detection rules come from observed agy 1.5.23 behaviour on linux_amd64: exit status and
 ``status`` do not reveal Soft denials, so four independent signals are checked; login
-failure is exit 1 plus a fixed text, matched case-insensitively because agy capitalises
-it differently depending on how it was started.
+failure is exit 1 plus a fixed text in agy's own diagnostics (stderr or the result's
+``error``, never a tool's output), matched case-insensitively because agy capitalises it
+differently depending on how it was started.
 """
 
 from __future__ import annotations
@@ -332,6 +333,14 @@ def _session_usage(result: Mapping[str, Any]) -> SessionUsage:
     )
 
 
+def _diagnostics(stderr: str, result: Mapping[str, Any] | None) -> str:
+    """What agy itself reports: its stderr and the result envelope's ``error``. Tool steps
+    on stdout carry repository output (a build or a fetch can print anything) and are left
+    out."""
+    error = (result or {}).get("error")
+    return stderr + "\n" + (error if isinstance(error, str) else "")
+
+
 def _interpret(
     proc: _Process,
     log_text: str,
@@ -361,7 +370,7 @@ def _interpret(
         )
 
     succeeded = proc.exit_code == 0 and result is not None and result.get("status") == "SUCCESS"
-    if proc.exit_code == 1 and _AUTH_REQUIRED.search(proc.stdout + proc.stderr):
+    if proc.exit_code == 1 and _AUTH_REQUIRED.search(_diagnostics(proc.stderr, result)):
         return done(ErrorKind.AUTH_FAILED)
     if proc.timed_out or (not succeeded and proc.duration >= print_timeout):
         return done(ErrorKind.TIMEOUT)

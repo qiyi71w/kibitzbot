@@ -9,8 +9,12 @@ Three kinds of image take part in a run:
   from that directory, whose ``egress.txt`` lists the hosts the Exec container may reach.
   Any other value is used as an image reference as is, with no egress at all.
 
-Built images are tagged ``<repository>:<content hash>`` and labelled as kibitzbot's, so a
-changed definition gets a new tag and image pruning can tell current tags from old ones.
+Built images are tagged ``<prefix>-<name>:<content hash>`` and labelled as kibitzbot's and
+as the instance's (``PREFIX_LABEL``), so a changed definition gets a new tag and image
+pruning can tell current tags from old ones, among the instance's own images only. The
+prefix (``RuntimeConfig.prefix``) names everything an instance creates on the daemon;
+instances sharing a daemon have different prefixes (their store volumes already need it),
+so no instance replaces or removes another's tags.
 """
 
 from __future__ import annotations
@@ -21,6 +25,9 @@ from pathlib import Path
 
 from kibitzbot.runtime.docker import MANAGED_LABEL, Docker
 
+DEFAULT_PREFIX = "kibitz"
+PREFIX_LABEL = "org.kibitzbot.prefix"
+"""Label carrying the prefix of the instance that built an image."""
 PACKAGE_IMAGES = Path(__file__).parent / "images"
 PROFILE_IMAGES_DIR = "images"
 """Exec image definitions: ``<profiles_dir>/images/<name>/``."""
@@ -29,12 +36,13 @@ EGRESS_FILE = "egress.txt"
 
 @dataclass(frozen=True, slots=True)
 class ImageDefinition:
-    repository: str
+    prefix: str
+    name: str
     context: Path
 
     @property
     def tag(self) -> str:
-        return f"{self.repository}:{content_hash(self.context)}"
+        return f"{self.prefix}-{self.name}:{content_hash(self.context)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,28 +53,28 @@ class ExecImage:
     definition: ImageDefinition | None
 
 
-def harness_definition() -> ImageDefinition:
-    return ImageDefinition("kibitz-harness", PACKAGE_IMAGES / "harness")
+def harness_definition(prefix: str) -> ImageDefinition:
+    return ImageDefinition(prefix, "harness", PACKAGE_IMAGES / "harness")
 
 
-def infra_definition() -> ImageDefinition:
-    return ImageDefinition("kibitz-infra", PACKAGE_IMAGES / "infra")
+def infra_definition(prefix: str) -> ImageDefinition:
+    return ImageDefinition(prefix, "infra", PACKAGE_IMAGES / "infra")
 
 
-def exec_image(name: str, profiles_dir: Path) -> ExecImage:
+def exec_image(name: str, profiles_dir: Path, prefix: str = DEFAULT_PREFIX) -> ExecImage:
     context = profiles_dir / PROFILE_IMAGES_DIR / name
     if "/" in name or ":" in name or not (context / "Dockerfile").is_file():
         return ExecImage(ref=name, egress=(), definition=None)
-    definition = ImageDefinition(f"kibitz-exec-{name}", context)
+    definition = ImageDefinition(prefix, f"exec-{name}", context)
     return ExecImage(definition.tag, read_egress(context / EGRESS_FILE), definition)
 
 
-def exec_definitions(profiles_dir: Path) -> list[ImageDefinition]:
+def exec_definitions(profiles_dir: Path, prefix: str) -> list[ImageDefinition]:
     root = profiles_dir / PROFILE_IMAGES_DIR
     if not root.is_dir():
         return []
     return [
-        ImageDefinition(f"kibitz-exec-{d.name}", d)
+        ImageDefinition(prefix, f"exec-{d.name}", d)
         for d in sorted(root.iterdir())
         if (d / "Dockerfile").is_file()
     ]
@@ -98,6 +106,8 @@ def ensure(docker: Docker, definition: ImageDefinition) -> str:
             "build",
             "--label",
             f"{MANAGED_LABEL}=true",
+            "--label",
+            f"{PREFIX_LABEL}={definition.prefix}",
             "--tag",
             tag,
             str(definition.context),

@@ -1,4 +1,9 @@
-"""Local Git repositories standing in for GitHub remotes of the clone pool."""
+"""Local Git repositories for tests: run sources, and stand-ins for GitHub remotes of the
+clone pool.
+
+Git runs without the system and global configuration (no signing, no hooks, no identity
+of the developer's) and with a fixed test identity and date.
+"""
 
 from __future__ import annotations
 
@@ -26,36 +31,44 @@ _ENV = {
 }
 
 
-def _git(*args: str) -> str:
+def git(*args: str) -> str:
+    """Run git with the isolated test configuration; returns its stripped stdout."""
     command = [_GIT, *args]
     proc = subprocess.run(command, env=_ENV, check=True, capture_output=True, text=True)  # noqa: S603
     return proc.stdout.strip()
+
+
+def make_repo(path: Path, files: Mapping[str, str], message: str = "first") -> str:
+    """A repository with a work tree at ``path`` whose ``main`` holds ``files`` in one
+    commit; returns the commit id."""
+    path.mkdir(parents=True, exist_ok=True)
+    git("-C", str(path), "init", "--quiet", "--initial-branch=main")
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text)
+    git("-C", str(path), "add", "--all")
+    git("-C", str(path), "commit", "--quiet", "-m", message)
+    return git("-C", str(path), "rev-parse", "HEAD")
 
 
 def make_bare_repo(path: Path, files: Mapping[str, str], message: str = "first") -> str:
     """A bare repository at ``path`` whose ``main`` holds ``files`` in one commit; returns
     the commit id."""
     with tempfile.TemporaryDirectory(prefix="kibitz-repo-") as tmp:
-        work = Path(tmp)
-        _git("-C", tmp, "init", "--quiet", "--initial-branch=main")
-        for name, text in files.items():
-            (work / name).parent.mkdir(parents=True, exist_ok=True)
-            (work / name).write_text(text)
-        _git("-C", tmp, "add", "--all")
-        _git("-C", tmp, "commit", "--quiet", "-m", message)
+        make_repo(Path(tmp), files, message)
         path.parent.mkdir(parents=True, exist_ok=True)
-        _git("clone", "--bare", "--quiet", tmp, str(path))
-    return _git("-C", str(path), "rev-parse", "refs/heads/main")
+        git("clone", "--bare", "--quiet", tmp, str(path))
+    return git("-C", str(path), "rev-parse", "refs/heads/main")
 
 
 def commit_files(path: Path, files: Mapping[str, str], message: str) -> str:
     """A new commit on ``main`` of the bare repository at ``path``; returns its id."""
     with tempfile.TemporaryDirectory(prefix="kibitz-repo-") as tmp:
-        _git("clone", "--quiet", str(path), tmp)
+        git("clone", "--quiet", str(path), tmp)
         for name, text in files.items():
             (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
             (Path(tmp) / name).write_text(text)
-        _git("-C", tmp, "add", "--all")
-        _git("-C", tmp, "commit", "--quiet", "-m", message)
-        _git("-C", tmp, "push", "--quiet", "origin", "main")
-    return _git("-C", str(path), "rev-parse", "refs/heads/main")
+        git("-C", tmp, "add", "--all")
+        git("-C", tmp, "commit", "--quiet", "-m", message)
+        git("-C", tmp, "push", "--quiet", "origin", "main")
+    return git("-C", str(path), "rev-parse", "refs/heads/main")

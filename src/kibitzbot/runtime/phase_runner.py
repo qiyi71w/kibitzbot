@@ -8,7 +8,10 @@ environment and the worktree are removed, whatever happened.
 Failures map onto ``PhaseOutcome.error_kind``: preparing the worktree or the containers
 fails as ``runtime_error``; a Harness failure is copied from ``PhaseResult``; a run in which
 agy never completed the MCP handshake fails as ``harness_error`` (agy keeps running
-without the tools in that case, so its own result cannot show it).
+without the tools in that case, so its own result cannot show it). Failing to tear the run
+down (closing the environment, removing the run directory) never escapes the runner: it is
+recorded in the run summary (``cleanup_errors``; ``left_behind`` names a run directory left
+for a later cleanup) and fails an otherwise successful phase as ``runtime_error``.
 
 Phases are described by ``PhasePlan`` (prompt, audit, and what a failed audit does to the
 Verdict); ``PHASE_PLANS`` holds the Classification, Reproduction and Follow-up plans.
@@ -178,6 +181,9 @@ def classification_prompt(
             "project_notes": profile.build_hints or "(none)",
             "platforms": ", ".join(p.value for p in profile.reproduction_platforms),
             "web_search": web,
+            "explanation_language": (
+                f"`{profile.reply_language}`" if profile.reply_language else "`reply_language`"
+            ),
         },
     )
 
@@ -256,6 +262,20 @@ PHASE_PLANS: dict[Phase, PhasePlan] = {
     Phase.FOLLOW_UP: PhasePlan(follow_up_prompt, follow_up_audit),
 }
 
+_RUNTIME_FAILURES = (DockerError, OSError, subprocess.SubprocessError)
+"""Failures of the run environment (Docker, files, processes); never a phase's own."""
+
+
+def _clean_up(summary: dict[str, Any], what: str, step: Callable[[], None]) -> bool:
+    """Run one cleanup step; a failure goes into the run summary's ``cleanup_errors``
+    instead of replacing the run's outcome. Returns whether the step succeeded."""
+    try:
+        step()
+    except _RUNTIME_FAILURES as exc:
+        summary.setdefault("cleanup_errors", []).append(f"{what}: {type(exc).__name__}: {exc}")
+        return False
+    return True
+
 
 @dataclass
 class ContainerPhaseRunner:
@@ -297,24 +317,48 @@ class ContainerPhaseRunner:
             "conversation_in": session_ref.conversation_id,
             "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
-        environment: Environment | None = None
         try:
-            try:
-                summary["checkout"] = create_worktree(ctx.source, ctx.commit, run_dir / "work")
-                spec = RunSpec(
-                    run_id=run_id,
-                    run_dir=run_dir,
-                    record_dir=record_dir,
-                    ctx=ctx,
-                    issue_number=issue.number,
-                    profile=profile,
-                    web_search=ctx.mode is RunMode.LIVE,
-                    repository_agents=frozenset(repository_agent_names(run_dir / "work")),
-                )
-                environment = self.backend.open(spec)
-            except (WorktreeError, DockerError, OSError, subprocess.SubprocessError) as exc:
-                summary["runtime_error"] = f"{type(exc).__name__}: {exc}"
-                return self._finish(summary, record_dir, None, ErrorKind.RUNTIME_ERROR, None)
+            result, error_kind, audit = self._attempt(
+                plan, ctx, issue, phase, profile, session_ref, run_dir, record_dir, summary
+            )
+        finally:
+            if not _clean_up(summary, "run directory", lambda: self.backend.remove(run_dir)):
+                summary["left_behind"] = str(run_dir)
+        if summary.get("cleanup_errors") and error_kind is None:
+            # Docker failed under the run: what it left is unknown, the phase does not count.
+            error_kind = ErrorKind.RUNTIME_ERROR
+        return self._finish(summary, record_dir, result, error_kind, audit)
+
+    def _attempt(
+        self,
+        plan: PhasePlan,
+        ctx: RunContext,
+        issue: Issue,
+        phase: Phase,
+        profile: ProjectProfile,
+        session_ref: SessionRef,
+        run_dir: Path,
+        record_dir: Path,
+        summary: dict[str, Any],
+    ) -> tuple[PhaseResult | None, ErrorKind | None, AuditStatus | None]:
+        """The phase in its environment, which is closed before returning."""
+        try:
+            summary["checkout"] = create_worktree(ctx.source, ctx.commit, run_dir / "work")
+            spec = RunSpec(
+                run_id=summary["run_id"],
+                run_dir=run_dir,
+                record_dir=record_dir,
+                ctx=ctx,
+                issue_number=issue.number,
+                profile=profile,
+                web_search=ctx.mode is RunMode.LIVE,
+                repository_agents=frozenset(repository_agent_names(run_dir / "work")),
+            )
+            environment = self.backend.open(spec)
+        except (WorktreeError, *_RUNTIME_FAILURES) as exc:
+            summary["runtime_error"] = f"{type(exc).__name__}: {exc}"
+            return None, ErrorKind.RUNTIME_ERROR, None
+        try:
             summary["agent"] = environment.agent
             summary["web_search"] = spec.web_search
             harness = AgyHarness(
@@ -362,25 +406,21 @@ class ContainerPhaseRunner:
                     result.verdict, profile, PhaseEvidence(spec.worktree, steps, records)
                 )
             self._copy_logs(environment.log_dir, record_dir)
-            environment.close()
-            environment = None
-            if audit.rerun and ctx.mode is RunMode.REPLAY:
-                summary["audit_first_step"] = audit.status.value
-                audit = self._rerun(spec, audit.rerun, summary)
-            summary["audit"] = audit.status.value
-            summary["audit_problems"] = list(audit.problems)
-            if (
-                audit.status is AuditStatus.FAILED
-                and plan.downgrade is not None
-                and result.verdict is not None
-            ):
-                summary["downgraded"] = True
-                result = dataclasses.replace(result, verdict=plan.downgrade(result.verdict))
-            return self._finish(summary, record_dir, result, error_kind, audit.status)
         finally:
-            if environment is not None:
-                environment.close()
-            self.backend.remove(run_dir)
+            _clean_up(summary, "run environment", environment.close)
+        if audit.rerun and ctx.mode is RunMode.REPLAY:
+            summary["audit_first_step"] = audit.status.value
+            audit = self._rerun(spec, audit.rerun, summary)
+        summary["audit"] = audit.status.value
+        summary["audit_problems"] = list(audit.problems)
+        if (
+            audit.status is AuditStatus.FAILED
+            and plan.downgrade is not None
+            and result.verdict is not None
+        ):
+            summary["downgraded"] = True
+            result = dataclasses.replace(result, verdict=plan.downgrade(result.verdict))
+        return result, error_kind, audit.status
 
     def _rerun(
         self, spec: RunSpec, claims: Sequence[Claim], summary: dict[str, Any]
@@ -402,14 +442,14 @@ class ContainerPhaseRunner:
             )
             for claim in claims:
                 results.append(sandbox.run(claim.command, claim.cwd))
-        except (WorktreeError, DockerError, OSError, subprocess.SubprocessError) as exc:
+        except (WorktreeError, *_RUNTIME_FAILURES) as exc:
             summary["rerun_error"] = f"{type(exc).__name__}: {exc}"
             return AuditResult(
                 AuditStatus.FAILED, (f"the re-run could not be done: {type(exc).__name__}",)
             )
         finally:
             if sandbox is not None:
-                sandbox.close()
+                _clean_up(summary, "re-run sandbox", sandbox.close)
             summary["rerun_seconds"] = round(time.monotonic() - started, 1)
             _write_rerun_record(spec.record_dir / "rerun.jsonl", claims, results)
         return rerun_audit(claims, results)

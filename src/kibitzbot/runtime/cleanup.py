@@ -6,8 +6,9 @@ outlives a run is bounded here:
 - ``CacheStore``: one shared cache directory per Exec image (for example the Maven local
   repository), reused across runs. When their total size exceeds the limit, the least
   recently used caches are removed until it fits; caches in use are never removed.
-- ``ImagePruner``: at most once per interval, removes kibitzbot-labelled images whose tag
-  is not current (an older build of a changed definition) and dangling layers.
+- ``ImagePruner``: at most once per interval, removes the images carrying its label (the
+  instance's own, see ``kibitzbot.runtime.images``) whose tag is not current (an older
+  build of a changed definition), and their dangling layers.
 """
 
 from __future__ import annotations

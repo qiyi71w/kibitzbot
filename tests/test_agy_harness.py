@@ -172,6 +172,15 @@ def test_print_without_login_reports_auth_failed(tmp_path: Path, recording: str)
     assert result.cumulative is None
 
 
+def test_login_text_in_a_tool_result_does_not_make_another_failure_a_login_failure(
+    tmp_path: Path,
+) -> None:
+    # A command's output says "Authentication required"; agy then exits 1 for another reason.
+    result = run(tmp_path, "auth-text-in-tool-output")
+
+    assert result.error_kind is ErrorKind.HARNESS_ERROR
+
+
 def test_quota_read_without_login_reports_auth_failed(tmp_path: Path) -> None:
     reading = harness(tmp_path, "auth-sign-in-usage").read_quota()
 

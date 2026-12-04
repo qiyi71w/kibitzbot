@@ -44,6 +44,8 @@ from kibitzbot.replay.clone import (
 from kibitzbot.replay.report import agrees, names_fix
 from kibitzbot.replay.samples import select_sample
 from kibitzbot.runner import PhaseOutcome, PhaseRunner, SessionRef
+from kibitzbot.runtime.docker import Docker
+from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
 from kibitzbot.runtime.execution import Captured, ExecRecord
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RerunSpec, RunSpec
 from kibitzbot.service import Orchestrator, ProjectRegistry
@@ -59,10 +61,12 @@ from kibitzbot.testing.fake_runner import (
     reproduction_verdict,
     succeeded,
 )
+from kibitzbot.testing.repos import git
 from kibitzbot.testing.webhooks import issue_opened
 from kibitzbot.verdict import (
     Primary,
     ReproductionCommand,
+    ReproductionOutcome,
     Verdict,
 )
 from test_cli import SCRIPT
@@ -71,15 +75,6 @@ FILED = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 FIXED = FILED + timedelta(days=2)
 ISSUE, FIX_PR, WITHHELD, UNLABELLED, ENHANCEMENT = 5, 6, 7, 8, 9
 BUGGY = "def mean(v):\n    return sum(v) / (len(v) - 1)\n"
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
 
 
 @dataclass(frozen=True)
@@ -103,33 +98,33 @@ def history(env: Env) -> History:
     env.remotes = env.tmp / "origin"
     repo = env.remotes / "example" / "widgets"
     repo.mkdir(parents=True)
-    _git(repo, "init", "-q", "-b", "main")
+    git("-C", str(repo), "init", "-q", "-b", "main")
     (repo / "calc.py").write_text(BUGGY)
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "base")
-    base = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "checkout", "-q", "-b", "fix-mean")
+    git("-C", str(repo), "add", ".")
+    git("-C", str(repo), "commit", "-q", "-m", "base")
+    base = git("-C", str(repo), "rev-parse", "HEAD")
+    git("-C", str(repo), "checkout", "-q", "-b", "fix-mean")
     (repo / "calc.py").write_text("def mean(v):\n    return sum(v) / len(v)\n")
-    _git(repo, "commit", "-q", "-am", "fix mean")
-    fix = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "checkout", "-q", "main")
+    git("-C", str(repo), "commit", "-q", "-am", "fix mean")
+    fix = git("-C", str(repo), "rev-parse", "HEAD")
+    git("-C", str(repo), "checkout", "-q", "main")
     (repo / "README").write_text("calc\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "docs")
-    pre_fix = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge pull request #6", "fix-mean")
-    merge = _git(repo, "rev-parse", "HEAD")
+    git("-C", str(repo), "add", ".")
+    git("-C", str(repo), "commit", "-q", "-m", "docs")
+    pre_fix = git("-C", str(repo), "rev-parse", "HEAD")
+    git("-C", str(repo), "merge", "-q", "--no-ff", "-m", "Merge pull request #6", "fix-mean")
+    merge = git("-C", str(repo), "rev-parse", "HEAD")
     (repo / "NEWS").write_text("mean fixed\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "news")
-    later = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "tag", "-a", "v2", "-m", "v2")
-    _git(repo, "branch", "next")
-    _git(repo, "checkout", "-q", "-b", "release", base)
+    git("-C", str(repo), "add", ".")
+    git("-C", str(repo), "commit", "-q", "-m", "news")
+    later = git("-C", str(repo), "rev-parse", "HEAD")
+    git("-C", str(repo), "tag", "-a", "v2", "-m", "v2")
+    git("-C", str(repo), "branch", "next")
+    git("-C", str(repo), "checkout", "-q", "-b", "release", base)
     (repo / "calc.py").write_text("def mean(v):\n    return 3.0\n")
-    _git(repo, "commit", "-q", "-am", "hotfix")
-    side = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "checkout", "-q", "main")
+    git("-C", str(repo), "commit", "-q", "-am", "hotfix")
+    side = git("-C", str(repo), "rev-parse", "HEAD")
+    git("-C", str(repo), "checkout", "-q", "main")
     return History(repo, base, pre_fix, fix, merge, later, side)
 
 
@@ -433,7 +428,10 @@ def test_restricted_clone_holds_the_commit_and_its_ancestors_only(
     facts = build_restricted_clone(history.origin, history.pre_fix, clone)
 
     assert facts["commits"] == 2
-    assert set(_git(clone, "rev-list", "--all").split()) == {history.base, history.pre_fix}
+    assert set(git("-C", str(clone), "rev-list", "--all").split()) == {
+        history.base,
+        history.pre_fix,
+    }
     for later in (history.fix, history.merge, history.later, history.side):
         assert (
             subprocess.run(
@@ -441,9 +439,9 @@ def test_restricted_clone_holds_the_commit_and_its_ancestors_only(
             ).returncode
             != 0
         )
-    assert _git(clone, "remote") == ""
-    assert _git(clone, "for-each-ref") == f"{history.pre_fix} commit\trefs/heads/replay"
-    assert _git(clone, "tag") == ""
+    assert git("-C", str(clone), "remote") == ""
+    assert git("-C", str(clone), "for-each-ref") == f"{history.pre_fix} commit\trefs/heads/replay"
+    assert git("-C", str(clone), "tag") == ""
     assert not (clone / "logs").exists()
     assert not (clone / "FETCH_HEAD").exists()
     assert not (clone / "packed-refs").exists()
@@ -455,8 +453,15 @@ def test_restricted_clone_check_catches_an_unreachable_newer_object(
     clone = tmp_path / "restricted"
     build_restricted_clone(history.origin, history.pre_fix, clone)
     # The fix's objects sneak in without any ref pointing at them.
-    _git(
-        clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(history.origin), history.fix
+    git(
+        "-C",
+        str(clone),
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--no-write-fetch-head",
+        str(history.origin),
+        history.fix,
     )
 
     with pytest.raises(ReplayCloneError, match="not reachable"):
@@ -534,7 +539,7 @@ class _Environment:
 class _Sandbox:
     def __init__(self, spec: RerunSpec) -> None:
         self.spec = spec
-        self.history = set(_git(spec.worktree, "rev-list", "--all").split())
+        self.history = set(git("-C", str(spec.worktree), "rev-list", "--all").split())
 
     def run(self, command: str, cwd: str) -> Captured:
         return Captured(1, False, "", ASSERTION, 0.1)
@@ -552,7 +557,7 @@ class _Backend:
         self.sandboxes: list[_Sandbox] = []
 
     def open(self, spec: RunSpec) -> _Environment:
-        self.opened.append((spec, set(_git(spec.worktree, "rev-list", "--all").split())))
+        self.opened.append((spec, set(git("-C", str(spec.worktree), "rev-list", "--all").split())))
         (spec.worktree / "test_mean.py").write_text(REPRO_TEST)
         record = ExecRecord(REPRO_COMMAND, ".", 1, False, "", ASSERTION, 0.1, "t")
         (spec.record_dir / "exec.jsonl").write_text(json.dumps(asdict(record)) + "\n")
@@ -640,9 +645,74 @@ def test_both_versions_and_the_rerun_work_from_the_restricted_clone_and_write_no
     # Restricted clones are gone once their job ends; the source was the clone pool's bare
     # clone, synced with the default branch.
     assert not (env.tmp / "state" / "replay" / f"job-{pre_job.id}").exists()
-    assert _git(pool, "rev-parse", "--is-bare-repository", "refs/heads/main") == (
+    assert git("-C", str(pool), "rev-parse", "--is-bare-repository", "refs/heads/main") == (
         f"true\n{history.later}"
     )
+    _assert_no_github_write_or_draft(env)
+
+
+def test_commands_claimed_with_another_outcome_are_audited_but_not_rerun(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    recordings = env.tmp / "recordings"
+    # The record has the command exiting 1; the Verdict claims it exited 0.
+    unconfirmed = reproduction_verdict(
+        outcome=ReproductionOutcome.PLATFORM_UNAVAILABLE,
+        commands=(ReproductionCommand(REPRO_COMMAND, 0, ""),),
+        required_platform="windows",
+        static_findings="Only the Windows registry path is affected.",
+    )
+    backend = _Backend(
+        [
+            _recording(recordings / "pre-c", classification_verdict()),
+            _recording(recordings / "pre-r", unconfirmed),
+            _recording(recordings / "post-c", NO_REPRO),
+        ]
+    )
+    runner = ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=env.tmp / "runs",
+        records_dir=env.tmp / "records",
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+    )
+    service = _start(env, runner)
+
+    _, (pre, _post) = service.queue_replay(TARGET, ISSUE)
+    env.step()
+
+    assert env.store.job(pre).result == "reproduction: not_reproduced (audit failed)"
+    assert backend.sandboxes == []
+
+
+def test_docker_unavailable_fails_replay_jobs_as_runtime_error_and_the_queue_goes_on(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    backend = DockerBackend(
+        RuntimeConfig(
+            state_dir=env.tmp / "runtime",
+            profiles_dir=env.profiles,
+            docker=Docker(binary=shutil.which("false") or "false"),
+        )
+    )
+    runner = ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+    )
+    service = _start(env, runner)
+
+    _, jobs = service.queue_replay(TARGET, ISSUE)
+    env.step()
+
+    assert [env.store.job(j).result for j in jobs] == [
+        "failed: classification: runtime_error",
+        "failed: classification: runtime_error",
+    ]
     _assert_no_github_write_or_draft(env)
 
 

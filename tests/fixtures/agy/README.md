@@ -35,6 +35,7 @@ outside the repository.
 | `search-web-step` | composed | `classification-success` plus a `search_web` step, which ends `DONE` without output (container spike) |
 | `auth-required-print` | spike V7 | no credential, `--output-format json`: exit 1, `Error: authentication required. Run 'agy' to log in, then retry.` |
 | `auth-required-stream-json` | real entry | no credential, stream-json: exit 1 after a 60 s wait, `Authentication required. Please visit the URL to log in:` |
+| `auth-text-in-tool-output` | synthetic | an MCP `exec_command` step whose output contains `Authentication required`, then exit 1 with a non-login `error` in the result: not a login failure |
 | `auth-sign-in-usage` | spike V7 | `agy usage --json` without credential: exit 1, `Please sign in to view account usage` |
 | `usage-json` | spike V7 | `agy usage --json` with a valid credential |
 | `v4-classification` | spike V4 | first phase of a conversation (prototype schema), cumulative usage |

@@ -55,6 +55,45 @@ def test_passes_when_every_ref_exists_and_was_read(worktree: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "grep -n write src/app/WinRegistry.java",
+        "ls src/app && cat src/app/WinRegistry.java",
+        "git show HEAD:src/app/WinRegistry.java | head -40",
+    ],
+)
+def test_a_command_reading_the_file_counts_as_reading_it(worktree: Path, command: str) -> None:
+    result = static_evidence_audit(
+        VERDICT, worktree, [_read("/work/src/app/Store.java")], [_exec(command)]
+    )
+
+    assert result.status is AuditStatus.PASSED, result.problems
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -l src/app/WinRegistry.java",
+        "stat src/app/WinRegistry.java",
+        "test -f src/app/WinRegistry.java && echo present",
+        "find src/app/WinRegistry.java -newer src/app/Store.java",
+        "wc -l src/app/WinRegistry.java",
+    ],
+)
+def test_listing_or_inspecting_the_file_does_not_count_as_reading_it(
+    worktree: Path, command: str
+) -> None:
+    result = static_evidence_audit(
+        VERDICT, worktree, [_read("/work/src/app/Store.java")], [_exec(command)]
+    )
+
+    assert result.status is AuditStatus.FAILED
+    assert result.problems == (
+        "code ref 'src/app/WinRegistry.java#write' was not read in this phase",
+    )
+
+
+@pytest.mark.parametrize(
     ("change", "steps", "records", "problem"),
     [
         (

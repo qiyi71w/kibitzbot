@@ -79,6 +79,7 @@ Wanted different behavior → `enhancement`/`proposal`, whatever the title says.
 - `reply_language`: language of the Reporter's text (BCP 47 tag, e.g. `en`, `zh-CN`).
 - `code_refs`: the files you read that support the verdict, as repository-relative paths, optionally followed by
   `:line` or `#symbol` (e.g. `src/app/Parser.java:120`).
-- `explanation`: one short paragraph for the Reporter, written in `reply_language`, explaining the classification.
+- `explanation`: one short paragraph for the Reporter, written in {{explanation_language}}, explaining the
+  classification.
 - `static_findings`: only when `needs_reproduction` is true and none of the project's platforms is `linux`: what you
   checked statically and what you found. Otherwise `""`.

@@ -199,7 +199,7 @@ def test_harness_image_pins_agy_read_only_without_auto_update(backend: DockerBac
     assert lines[7] == "10001"
     labels = docker.text("image", "inspect", "--format", "{{json .Config.Labels}}", image)
     assert json.loads(labels)["org.kibitzbot.agy-version"] == PINNED_AGY
-    assert image == images.harness_definition().tag
+    assert image == images.harness_definition(backend.config.prefix).tag
 
 
 def test_exec_container_has_no_credential_and_only_allowlisted_egress(
