@@ -153,6 +153,9 @@ def fenced(text: str, info: str = "") -> str:
 
 
 def code_span(text: str) -> str:
+    """``text`` as inline code on one line: runs of whitespace, line breaks included,
+    become one space, so no blank line ends the span and no backtick run closes it."""
+    text = " ".join(text.split())
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     ticks = "`" * (longest + 1)
     pad = " " if text.startswith("`") or text.endswith("`") else ""
