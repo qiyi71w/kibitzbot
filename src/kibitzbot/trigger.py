@@ -99,8 +99,9 @@ class TriggerInput:
     mention: str
     """How the bot is @-mentioned, e.g. ``@kibitzbot``."""
     closed_by_bot: bool = False
-    """The issue's latest close was kibitzbot's: it executed a close and the issue is not yet
-    marked never-close (after the mark, kibitzbot never closes it again)."""
+    """The issue's latest close was kibitzbot's: it executed a close, or sent one whose
+    outcome is unknown (``Store.bot_closed``), and the issue is not yet marked never-close
+    (after the mark, kibitzbot never closes it again)."""
     now: datetime | None = None
     """When the event is handled; the comment and edit rules need it for ``run_at``."""
 
