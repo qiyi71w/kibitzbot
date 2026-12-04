@@ -1,0 +1,74 @@
+#!/bin/bash
+# Sign agy in once on the deployment host, inside a throwaway container from the Harness image.
+#
+#   sudo /usr/local/lib/kibitz/agy-login
+#
+# agy runs in the run user's rootless Docker with the same hardening as a run (uid 10001, read-only
+# root filesystem, no capabilities), its HOME on the named volume KIBITZ_LOGIN_VOLUME, and reaches
+# Google only through the host egress proxy. Sign-in is agy's out-of-band flow: it prints a URL to
+# open in a browser on your own computer and asks for the authorization code that page shows.
+# The credential stays in the volume; `kibitz credentials install --from-volume <volume>` copies it
+# into the run environment's credential store. Afterwards one `agy usage --json` (spends no quota)
+# checks the login; only the pool ids and remaining fractions are printed.
+set -euo pipefail
+
+RUN_USER=${KIBITZ_RUN_USER:-kibitz-run}
+VOLUME=${KIBITZ_LOGIN_VOLUME:-kibitz-agy-login}
+PROXY=${KIBITZ_LOGIN_PROXY:-http://10.0.2.2:3128}   # host proxy as seen from a rootless container
+RUNTIME=${KIBITZ_LOGIN_RUNTIME:-runsc}
+PREFIX=${KIBITZ_PREFIX:-kibitz}
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+RUN_UID=$(id -u "$RUN_USER")
+RUN_HOME=$(getent passwd "$RUN_USER" | cut -d: -f6)
+
+as_run() {
+  runuser -u "$RUN_USER" -- env -i PATH=/usr/bin:/bin HOME="$RUN_HOME" \
+    XDG_RUNTIME_DIR="/run/user/$RUN_UID" DOCKER_HOST="unix:///run/user/$RUN_UID/docker.sock" "$@"
+}
+
+IMAGE=${KIBITZ_HARNESS_IMAGE:-$(as_run docker image ls \
+  --filter "label=org.kibitzbot.prefix=$PREFIX" --filter "reference=$PREFIX-harness:*" \
+  --format '{{.Repository}}:{{.Tag}}' | head -n 1)}
+[ -n "$IMAGE" ] || { echo "no $PREFIX-harness image; build it first" >&2; exit 1; }
+
+as_run docker volume inspect "$VOLUME" >/dev/null 2>&1 \
+  || as_run docker volume create --label org.kibitzbot.managed=true "$VOLUME" >/dev/null
+
+agy_run() { # $1: -it for the interactive sign-in, or -i
+  local tty=$1; shift
+  as_run docker run "$tty" --rm --runtime "$RUNTIME" \
+    --user 10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+    --mount "type=volume,src=$VOLUME,dst=/home/agy" \
+    --env "HTTPS_PROXY=$PROXY" --env "HTTP_PROXY=$PROXY" \
+    --env "https_proxy=$PROXY" --env "http_proxy=$PROXY" \
+    --env NO_PROXY=localhost,127.0.0.1 --env no_proxy=localhost,127.0.0.1 \
+    --env AGY_CLI_DISABLE_AUTO_UPDATE=true --env "TERM=${TERM:-xterm-256color}" \
+    "$IMAGE" "$@"
+}
+
+echo "agy sign-in: image $IMAGE, runtime $RUNTIME, volume $VOLUME"
+echo "Choose the Google account sign-in, open the URL in your own browser, paste the code back."
+echo "When agy says you are signed in, leave it with /quit (or Ctrl+C twice)."
+if [ -t 0 ]; then agy_run -it || true; else echo "needs an interactive terminal" >&2; exit 2; fi
+
+echo
+echo "Checking the login with 'agy usage --json' (spends no quota):"
+set +e
+OUT=$(agy_run -i usage --json 2>&1)
+STATUS=$?
+set -e
+printf '%s' "$OUT" | python3 -c '
+import json, sys
+text = sys.stdin.read()
+try:
+    groups = json.loads(text)["command"]["data"]["groups"]
+except (ValueError, KeyError, TypeError):
+    print("  not signed in" if "sign in" in text.lower() else "  unexpected output from agy usage")
+    sys.exit(1)
+for g in groups:
+    for b in g["buckets"]:
+        print("  %s: %.1f%% left, resets %s" % (b["id"], 100 * float(b["remaining_fraction"]), b["reset_time"]))
+'
+echo "agy usage exit status $STATUS"

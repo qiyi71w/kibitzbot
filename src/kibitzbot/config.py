@@ -62,11 +62,16 @@ class RunnerConfig:
 
 @dataclass(frozen=True, slots=True)
 class QuotaConfig:
-    agy_home: Path
-    """HOME of the ``agy usage --json`` quota reads; holds the agy credential file."""
+    agy_home: Path | None
+    """HOME of host ``agy usage --json`` quota reads; holds the agy credential file.
+    ``None`` with the container reader."""
     agy_command: tuple[str, ...] = ("agy",)
     read_interval: timedelta = timedelta(minutes=5)
     """Periodic quota reading, besides the readings around each run."""
+    reader: str = "host"
+    """``host``: ``agy_command`` in ``agy_home``; ``container``: a Harness container on the
+    run environment's credential store (``[runner] kind = "container"``), so the login
+    exists only there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +166,9 @@ def load_config(path: Path) -> Config:
     quota = None
     if "quota" in data:
         table = _require(data, "quota", dict, "config")
+        reader = table.get("reader", "host")
+        if reader not in ("host", "container"):
+            raise ConfigError('quota: \'reader\' must be "host" or "container"')
         command = table.get("agy_command", ["agy"])
         if (
             not isinstance(command, list)
@@ -168,10 +176,16 @@ def load_config(path: Path) -> Config:
             or not all(isinstance(part, str) for part in command)
         ):
             raise ConfigError("quota: 'agy_command' must be a non-empty list of strings")
+        if reader == "container" and ("agy_home" in table or "agy_command" in table):
+            raise ConfigError(
+                "quota: 'agy_home' and 'agy_command' belong to the host reader; the container "
+                "reader uses the run environment's credential store"
+            )
         quota = QuotaConfig(
-            agy_home=file(table, "agy_home", "quota"),
+            agy_home=file(table, "agy_home", "quota") if reader == "host" else None,
             agy_command=tuple(command),
             read_interval=timedelta(seconds=float(table.get("read_interval_seconds", 300))),
+            reader=reader,
         )
     alerts = None
     if "alerts" in data:

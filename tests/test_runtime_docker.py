@@ -8,6 +8,7 @@ daemon's base image ``python:3.12-slim``.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import secrets
@@ -24,7 +25,7 @@ from kibitzbot.config import load_config
 from kibitzbot.context import RunContext
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
 from kibitzbot.issue import Issue
-from kibitzbot.phases import AuditStatus, Phase
+from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.runner import SessionRef
 from kibitzbot.runtime.docker import Docker
@@ -93,16 +94,47 @@ def _remove_instance(backend: DockerBackend) -> None:
         docker.remove_image(ref)
 
 
-@pytest.fixture
-def backend(tmp_path: Path, fake_harness_image: str) -> Iterator[FakeHarnessBackend]:
+@pytest.fixture(params=[False, True], ids=["one-user", "shared-group"])
+def backend(
+    request: pytest.FixtureRequest, tmp_path: Path, fake_harness_image: str
+) -> Iterator[FakeHarnessBackend]:
+    """Both layouts: the Orchestrator's own Docker, or the deployment's run area shared
+    with the daemon user's group.
+
+    The shared layout needs a rootless daemon, where a container's group 0 is the daemon
+    user's group; on a rootful one it is the host's root group. Run it with the state
+    under a setgid directory of the daemon user's group, from the Orchestrator's user:
+    ``--basetemp=<run area>/test`` (the deployment check)."""
+    if request.param:
+        security = Docker().text("info", "--format", "{{json .SecurityOptions}}")
+        if "rootless" not in security:
+            pytest.skip("the shared-group layout needs a rootless Docker daemon")
     prefix = f"kbtest{secrets.token_hex(3)}"
-    config = RuntimeConfig(state_dir=tmp_path / "state", profiles_dir=tmp_path, prefix=prefix)
+    state = tmp_path / "state"
+    umask = os.umask(0o022)
+    if request.param:
+        state.mkdir()
+        state.chmod(0o2770)
+    config = RuntimeConfig(
+        state_dir=state, profiles_dir=tmp_path, prefix=prefix, shared_group=request.param
+    )
     backend = FakeHarnessBackend(config, fake_harness_image)
     try:
         yield backend
     finally:
-        backend.remove(tmp_path / "state")
+        backend.remove(state)
         _remove_instance(backend)
+        os.umask(umask)
+
+
+def _runner(backend: DockerBackend) -> ContainerPhaseRunner:
+    return ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+        run_dir_mode=0o2770 if backend.config.shared_group else 0o700,
+    )
 
 
 @pytest.fixture
@@ -119,12 +151,7 @@ def test_runs_persist_credential_and_conversation_and_record_commands(
     (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
     backend.credentials.install(tmp_path / "token", tmp_path / "scope")
     installed = backend.credentials.fingerprint()
-    runner = ContainerPhaseRunner(
-        backend=backend,
-        runs_dir=backend.layout.runs,
-        records_dir=backend.layout.records,
-        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
-    )
+    runner = _runner(backend)
     ctx = RunContext.replay(PROFILE.repo, commit, datetime.now(UTC), repo)
 
     first = runner.run(ctx, ISSUE, Phase.CLASSIFICATION, PROFILE, SessionRef())
@@ -167,12 +194,7 @@ def test_replay_reproduction_reruns_the_claim_in_a_new_exec_container(
     (tmp_path / "token").write_bytes(b"synthetic-credential\n")
     (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
     backend.credentials.install(tmp_path / "token", tmp_path / "scope")
-    runner = ContainerPhaseRunner(
-        backend=backend,
-        runs_dir=backend.layout.runs,
-        records_dir=backend.layout.records,
-        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
-    )
+    runner = _runner(backend)
     ctx = RunContext.replay(PROFILE.repo, commit, datetime.now(UTC), repo)
     first = runner.run(ctx, ISSUE, Phase.CLASSIFICATION, PROFILE, SessionRef())
     assert first.error_kind is None, first
@@ -210,6 +232,45 @@ def test_fingerprint_of_an_empty_store_leaves_it_installable(
     backend.credentials.install(tmp_path / "token", tmp_path / "scope")
 
     assert backend.credentials.fingerprint() is not None
+    stored = backend.helper.run("ls /m", [(backend.layout.credentials, "/m")]).decode().split()
+    assert stored == ["antigravity-oauth-token", "credential-user-scope"]
+
+
+def test_quota_is_read_with_the_credential_store_and_a_missing_login_asks_to_sign_in(
+    tmp_path: Path, backend: FakeHarnessBackend
+) -> None:
+    signed_out = backend.read_quota()
+
+    assert signed_out.error_kind is ErrorKind.AUTH_FAILED
+
+    (tmp_path / "token").write_bytes(b"synthetic-credential\n")
+    (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
+    backend.credentials.install(tmp_path / "token", tmp_path / "scope")
+    reading = backend.read_quota()
+
+    assert reading.error_kind is None, reading
+    assert [(b.id, b.remaining_fraction) for b in reading.buckets] == [("gemini-5h", 0.5)]
+    assert list(backend.layout.runs.iterdir()) == []
+
+
+def test_login_is_installed_from_a_sign_in_volume(
+    tmp_path: Path, backend: FakeHarnessBackend
+) -> None:
+    volume = f"{backend.config.prefix}-signin"
+    token = b"synthetic-credential\n"
+    backend.helper.write_files(
+        volume,
+        {
+            ".gemini/antigravity-cli/antigravity-oauth-token": (token, 0o600),
+            ".config/antigravity/credential-user-scope": (b"synthetic-scope\n", 0o600),
+        },
+    )
+    try:
+        backend.credentials.install_from_volume(volume)
+    finally:
+        Docker()("volume", "rm", volume, check=False)
+
+    assert backend.credentials.fingerprint() == hashlib.sha256(token).hexdigest()
     stored = backend.helper.run("ls /m", [(backend.layout.credentials, "/m")]).decode().split()
     assert stored == ["antigravity-oauth-token", "credential-user-scope"]
 

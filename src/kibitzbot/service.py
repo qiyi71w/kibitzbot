@@ -773,7 +773,9 @@ def _fake_runner(config: Config) -> PhaseRunner:
     return FakePhaseRunner(load_runner_script(Path(config.runner.options["script"])))
 
 
-CONTAINER_OPTIONS = frozenset({"state_dir", "container_runtime", "prefix", "print_timeouts"})
+CONTAINER_OPTIONS = frozenset(
+    {"state_dir", "container_runtime", "prefix", "print_timeouts", "shared_group", "upstream_proxy"}
+)
 """``[runner]`` settings of ``kind = "container"``, each a ``RuntimeConfig`` field."""
 
 
@@ -799,11 +801,17 @@ def runtime_config(config: Config) -> RuntimeConfig:
             raise ConfigError(f"runner: print_timeouts.{name} must be a positive number")
         timeouts[phase] = float(seconds)
     extra: dict[str, Any] = {}
-    for key in ("container_runtime", "prefix"):
+    for key in ("container_runtime", "prefix", "upstream_proxy"):
         if key in options:
             if not isinstance(options[key], str) or not options[key]:
                 raise ConfigError(f"runner: {key!r} must be a non-empty string")
             extra[key] = options[key]
+    if "upstream_proxy" in extra and not extra["upstream_proxy"].startswith("http://"):
+        raise ConfigError("runner: 'upstream_proxy' must be an http://host:port URL")
+    if "shared_group" in options:
+        if not isinstance(options["shared_group"], bool):
+            raise ConfigError("runner: 'shared_group' must be true or false")
+        extra["shared_group"] = options["shared_group"]
     return RuntimeConfig(
         state_dir=Path(options["state_dir"]),
         profiles_dir=config.profiles_dir,
@@ -827,6 +835,7 @@ def container_runner(config: Config) -> ContainerPhaseRunner:
         records_dir=backend.layout.records,
         print_timeouts=backend.config.print_timeouts,
         duplicate_candidates=index.duplicate_candidates,
+        run_dir_mode=0o2770 if backend.config.shared_group else 0o700,
     )
 
 
@@ -838,12 +847,21 @@ RUNNER_FACTORIES: dict[str, Callable[[Config], PhaseRunner]] = {
 
 
 def quota_reader(config: Config) -> QuotaReader | None:
-    """``agy usage --json`` in the configured quota HOME; ``None`` without ``[quota]``."""
+    """``agy usage --json``: on the host in the configured quota HOME, or with ``[quota]
+    reader = "container"`` in a Harness container on the run environment's credential
+    store; ``None`` without ``[quota]``."""
     if config.quota is None:
         return None
+    if config.quota.reader == "container":
+        if config.runner.kind != "container":
+            raise ConfigError('quota: reader "container" needs [runner] kind = "container"')
+        return DockerBackend(runtime_config(config))
+    home = config.quota.agy_home
+    if home is None:
+        raise ConfigError("quota: missing 'agy_home'")
     return AgyHarness(
-        home=config.quota.agy_home,
-        log_dir=config.quota.agy_home / "logs",
+        home=home,
+        log_dir=home / "logs",
         agy_command=config.quota.agy_command,
     )
 

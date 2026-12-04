@@ -287,6 +287,9 @@ class ContainerPhaseRunner:
     print_timeouts: Mapping[Phase, float]
     duplicate_candidates: DuplicateCandidates = no_issue_index
     plans: Mapping[Phase, PhasePlan] = field(default_factory=lambda: dict(PHASE_PLANS))
+    run_dir_mode: int = 0o700
+    """Mode of each run directory: private, or ``0o2770`` when the Docker daemon's user
+    reaches it through a shared group (``RuntimeConfig.shared_group``)."""
 
     def run(
         self,
@@ -304,7 +307,7 @@ class ContainerPhaseRunner:
         record_dir = self.records_dir / run_id
         record_dir.mkdir(parents=True)
         run_dir.mkdir(parents=True)
-        run_dir.chmod(0o700)
+        run_dir.chmod(self.run_dir_mode)
         summary: dict[str, Any] = {
             "run_id": run_id,
             "phase": phase.value,

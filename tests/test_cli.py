@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import SHADOW, TARGET, Env, write_config
+from conftest import SECRET, SHADOW, TARGET, Env, write_config
 from kibitzbot.cli import main
 from kibitzbot.config import load_config
 from kibitzbot.service import run_lock
@@ -85,3 +85,22 @@ def test_explanation_limit_comes_from_the_config(env: Env) -> None:
 
     [draft] = env.drafts().values()
     assert "**Details:**\n\nThe parser options are described in the…\n" in draft["body"]
+
+
+def test_webhook_set_url_uses_the_secret_the_service_verifies_and_never_prints_it(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url = "https://hooks.example/webhook/github"
+    with serve_http(env.github) as api:
+        config = write_config(env, api, script=SCRIPT)
+        assert main(["--config", str(config), "webhook", "set-url", url]) == 0
+
+    assert env.github.hook == {
+        "url": url,
+        "content_type": "json",
+        "secret": SECRET.decode(),
+        "insecure_ssl": "0",
+    }
+    out = capsys.readouterr()
+    assert out.out == f"webhook: {url} (json)\n"
+    assert SECRET.decode() not in out.out + out.err

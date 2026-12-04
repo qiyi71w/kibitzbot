@@ -26,7 +26,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import os
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,8 +39,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
-from kibitzbot.phases import Phase
+from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS, AgyHarness, QuotaReading
+from kibitzbot.phases import ErrorKind, Phase
 from kibitzbot.runtime import images, settings
 from kibitzbot.runtime.cleanup import CacheStore, ImagePruner
 from kibitzbot.runtime.docker import CONTAINER_UID, MANAGED_LABEL, Docker, DockerError, Helper
@@ -57,6 +60,8 @@ from kibitzbot.runtime.mcp import McpServer, McpTool
 if TYPE_CHECKING:
     from kibitzbot.profile import ProjectProfile
     from kibitzbot.runtime.phase_runner import RerunSpec, RunSpec
+
+log = logging.getLogger(__name__)
 
 HARNESS_EGRESS = (
     "daily-cloudcode-pa.googleapis.com",
@@ -111,6 +116,17 @@ class RuntimeConfig:
     )
     cache_max_bytes: int = 20 * 1024**3
     image_prune_interval: timedelta = timedelta(days=1)
+    shared_group: bool = False
+    """The Orchestrator and the Docker daemon run as different host users (ADR 0003): the
+    rootless daemon's user owns the daemon, the Orchestrator's user is in that user's group
+    and owns the run area, which it creates group-writable (umask 007, set-group-ID state
+    directory). The containers that use those host paths join the group (``--group-add 0``:
+    gid 0 of the daemon's user namespace is the daemon user's group) instead of being given
+    the files, which the daemon could not take over. ``False``: one user runs both."""
+    upstream_proxy: str | None = None
+    """HTTP proxy (``http://host:port``) the per-run egress proxies reach their allowed hosts
+    through, for example the host's allowlist proxy when the daemon's user may only connect
+    to that; ``None``: they connect directly."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +189,25 @@ class CredentialStore:
             {CREDENTIAL_NAME: (token.read_bytes(), 0o600), SCOPE_NAME: (scope.read_bytes(), 0o600)},
         )
 
+    def install_from_volume(self, source: str) -> None:
+        """Copy an agy login from the HOME volume of a sign-in container into the store,
+        inside a helper container: the credential never passes through the host."""
+        if not self.docker.exists("volume", source):
+            raise DockerError(f"no volume {source}")
+        self.ensure_volume()
+        copies = (
+            (settings.CREDENTIAL_FILE, CREDENTIAL_NAME),
+            (settings.SCOPE_FILE, SCOPE_NAME),
+        )
+        uid = CONTAINER_UID
+        self.helper.run(
+            "set -e; "
+            + "; ".join(
+                f"install -o {uid} -g {uid} -m 600 /src/{src} /m/{name}" for src, name in copies
+            ),
+            [(source, "/src"), (self.volume, "/m")],
+        )
+
     def fingerprint(self) -> str | None:
         """``None`` when the store holds no credential (or does not exist yet: mounting a
         missing volume would create an unbound one that ``install`` then rejects)."""
@@ -204,8 +239,10 @@ def docker_exec_runner(docker: Docker, container: str) -> CommandRunner:
     return run
 
 
-def hardening() -> list[str]:
-    """``docker run`` options every kibitzbot container gets."""
+def hardening(shared_group: bool = False) -> list[str]:
+    """``docker run`` options every kibitzbot container gets; ``shared_group`` adds the
+    group of the run area for the containers that use its host paths."""
+    group = ["--group-add", "0"] if shared_group else []
     return [
         "--user",
         str(CONTAINER_UID),
@@ -216,6 +253,7 @@ def hardening() -> list[str]:
         "no-new-privileges",
         "--label",
         f"{MANAGED_LABEL}=true",
+        *group,
     ]
 
 
@@ -243,11 +281,81 @@ def start_proxy(
         f"PROXY_ALLOW={','.join(allow)}",
         "--env",
         f"PROXY_PORT={PROXY_PORT}",
+        *(["--env", f"PROXY_UPSTREAM={config.upstream_proxy}"] if config.upstream_proxy else []),
         infra_image,
         "/app/proxy.py",
     )
     docker("network", "connect", "bridge", name)
     wait_log(docker, name, '"event": "start"')
+
+
+def harness_args(
+    config: RuntimeConfig,
+    *,
+    name: str,
+    network: str,
+    image: str,
+    home: Path,
+    credentials: str | None,
+    no_proxy: str = "localhost,127.0.0.1",
+    mounts: Sequence[str] = (),
+) -> list[str]:
+    """``docker run`` arguments of a Harness container, up to its image: HOME from ``home``,
+    the credential store's two files mounted writable (a refreshed token lands in the store;
+    ``None``: no login), egress only through the proxy on ``network``, plus ``mounts``."""
+    container_home = settings.CONTAINER_HOME
+    proxy = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
+    login = (
+        [
+            f"type=volume,src={credentials},dst={container_home}/{settings.CREDENTIAL_FILE},"
+            f"volume-subpath={CREDENTIAL_NAME}",
+            f"type=volume,src={credentials},dst={container_home}/{settings.SCOPE_FILE},"
+            f"volume-subpath={SCOPE_NAME}",
+        ]
+        if credentials is not None
+        else []
+    )
+    all_mounts = [f"type=bind,src={home.resolve()},dst={container_home}", *login, *mounts]
+    args = [
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        network,
+        *hardening(config.shared_group),
+        *config.harness_resources.args(),
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=512m",  # noqa: S108 - the container's private tmpfs
+        *runtime_args(config),
+        "--env",
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+    ]
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        args += ["--env", f"{key}={proxy}"]
+    args += ["--env", f"NO_PROXY={no_proxy}", "--env", f"no_proxy={no_proxy}"]
+    for mount in all_mounts:
+        args += ["--mount", mount]
+    return [*args, image]
+
+
+def launcher(
+    docker: Docker, args: Sequence[str], spec: Path, log_dir: Path, tee_dir: Path
+) -> tuple[str, ...]:
+    """``agy_command`` for ``AgyHarness``: ``kibitzbot.runtime.launch`` running ``docker
+    <args>``, with its spec written to ``spec``."""
+    spec.write_text(
+        json.dumps(
+            {
+                "docker": [docker.binary, *args],
+                "env": docker.client_env(),
+                "log_dir": str(log_dir),
+                "log_mount": LOG_MOUNT,
+                "tee_dir": str(tee_dir),
+            }
+        )
+    )
+    return (sys.executable, "-m", "kibitzbot.runtime.launch", str(spec))
 
 
 def wait_running(docker: Docker, names: Sequence[str], timeout: float = 30) -> None:
@@ -321,7 +429,7 @@ class ExecSandbox:
             self.names["exec"],
             "--network",
             self.network,
-            *hardening(),
+            *hardening(self.config.shared_group),
             *self.config.exec_resources.args(),
             "--tmpfs",
             "/tmp:rw,exec,nosuid,nodev,size=2g",  # noqa: S108 - the container's private tmpfs
@@ -445,8 +553,12 @@ class RunEnvironment:
             path.mkdir(parents=True, exist_ok=True)
         # The MCP socket lives in a private directory (0700) of its own under the short
         # SOCKET_PARENT, so its address fits AF_UNIX's limit (McpServer checks it); only its
-        # inner directory is mounted into the relay container.
+        # inner directory is mounted into the relay container. With a shared group the
+        # daemon resolves that mount as another user: the group may pass through (0710).
         self.mcp_dir = Path(tempfile.mkdtemp(prefix="kibitz-mcp-", dir=SOCKET_PARENT))
+        if self.config.shared_group:
+            os.chown(self.mcp_dir, -1, self.config.state_dir.stat().st_gid)
+            self.mcp_dir.chmod(0o710)
         socket_dir = self.mcp_dir / "sock"
         socket_dir.mkdir(mode=0o711)
         token = secrets.token_urlsafe(32)
@@ -462,10 +574,10 @@ class RunEnvironment:
             agent=self.agent,
             web_search=self.web_search,
         )
-        helper.write_files(self.home, files)
-        helper.make_dirs(self.home, [str(Path(settings.SCOPE_FILE).parent)])
         helper.own(self.run_dir, ["work", "out", "home"])
         helper.own(self._cache_dir.parent, [self._cache_dir.name])
+        helper.write_files(self.home, files)
+        helper.make_dirs(self.home, [str(Path(settings.SCOPE_FILE).parent)])
         helper.make_dirs(
             self._sessions_volume,
             [f"{self._session_dir}/conversations", f"{self._session_dir}/brain"],
@@ -504,7 +616,7 @@ class RunEnvironment:
             self.harness_network,
             "--network-alias",
             MCP_ALIAS,
-            *hardening(),
+            *hardening(self.config.shared_group),
             "--mount",
             f"type=bind,src={socket_dir},dst=/sock",
             "--env",
@@ -519,59 +631,28 @@ class RunEnvironment:
 
     def agy_command(self) -> tuple[str, ...]:
         """``agy_command`` for ``AgyHarness``: the launcher with this run's spec."""
-        spec = self.run_dir / "launch.json"
-        spec.write_text(
-            json.dumps(
-                {
-                    "docker": [self._docker.binary, *self._harness_run_args()],
-                    "env": self._docker.client_env(),
-                    "log_dir": str(self.log_dir),
-                    "log_mount": LOG_MOUNT,
-                    "tee_dir": str(self.tee_dir),
-                }
-            )
-        )
-        return (sys.executable, "-m", "kibitzbot.runtime.launch", str(spec))
-
-    def _harness_run_args(self) -> list[str]:
         home = settings.CONTAINER_HOME
-        proxy = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
-        no_proxy = f"{MCP_ALIAS},localhost,127.0.0.1"
-        creds = self._credentials.volume
         sessions = self._sessions_volume
-        mounts = [
-            f"type=bind,src={self.home.resolve()},dst={home}",
-            f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
-            f"type=bind,src={self.log_dir.resolve()},dst={LOG_MOUNT}",
-            f"type=volume,src={creds},dst={home}/{settings.CREDENTIAL_FILE},"
-            f"volume-subpath={CREDENTIAL_NAME}",
-            f"type=volume,src={creds},dst={home}/{settings.SCOPE_FILE},volume-subpath={SCOPE_NAME}",
-            f"type=volume,src={sessions},dst={home}/{settings.CONVERSATIONS_DIR},"
-            f"volume-subpath={self._session_dir}/conversations",
-            f"type=volume,src={sessions},dst={home}/{settings.BRAIN_DIR},"
-            f"volume-subpath={self._session_dir}/brain",
-        ]
-        args = [
-            "run",
-            "--rm",
-            "--name",
-            self.names["agy"],
-            "--network",
-            self.harness_network,
-            *hardening(),
-            *self.config.harness_resources.args(),
-            "--tmpfs",
-            "/tmp:rw,nosuid,nodev,size=512m",  # noqa: S108 - the container's private tmpfs
-            *runtime_args(self.config),
-            "--env",
-            "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-        ]
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            args += ["--env", f"{key}={proxy}"]
-        args += ["--env", f"NO_PROXY={no_proxy}", "--env", f"no_proxy={no_proxy}"]
-        for mount in mounts:
-            args += ["--mount", mount]
-        return [*args, self._harness_image]
+        args = harness_args(
+            self.config,
+            name=self.names["agy"],
+            network=self.harness_network,
+            image=self._harness_image,
+            home=self.home,
+            credentials=self._credentials.volume,
+            no_proxy=f"{MCP_ALIAS},localhost,127.0.0.1",
+            mounts=[
+                f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
+                f"type=bind,src={self.log_dir.resolve()},dst={LOG_MOUNT}",
+                f"type=volume,src={sessions},dst={home}/{settings.CONVERSATIONS_DIR},"
+                f"volume-subpath={self._session_dir}/conversations",
+                f"type=volume,src={sessions},dst={home}/{settings.BRAIN_DIR},"
+                f"volume-subpath={self._session_dir}/brain",
+            ],
+        )
+        return launcher(
+            self._docker, args, self.run_dir / "launch.json", self.log_dir, self.tee_dir
+        )
 
     def mcp_initialized(self) -> bool:
         return self.mcp is not None and self.mcp.initialized()
@@ -611,6 +692,83 @@ class RunEnvironment:
             self.mcp_dir = None
 
 
+class QuotaProbe:
+    """A Harness container for ``agy usage --json`` alone, on an internal network of its own
+    with the Harness egress proxy, reading with the run environment's credential store (the
+    only copy of the login). ``close`` removes the containers and the network."""
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        *,
+        run_id: str,
+        run_dir: Path,
+        harness_image: str,
+        infra_image: str,
+        credentials: CredentialStore,
+    ) -> None:
+        self.config = config
+        self.run_dir = run_dir
+        self._harness_image = harness_image
+        self._infra_image = infra_image
+        self._credentials = credentials
+        p = config.prefix
+        self.network = f"{p}-q-{run_id}"
+        self.names = {role: f"{p}-{role}-{run_id}" for role in ("qagy", "qproxy")}
+
+    @property
+    def home(self) -> Path:
+        return self.run_dir / "home"
+
+    @property
+    def launcher_home(self) -> Path:
+        return self.run_dir / "launcher"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.run_dir / "out"
+
+    def start(self, helper: Helper) -> None:
+        for path in (self.home, self.launcher_home, self.log_dir):
+            path.mkdir(parents=True, exist_ok=True)
+        helper.own(self.run_dir, ["home"])
+        helper.make_dirs(
+            self.home,
+            [str(Path(settings.CREDENTIAL_FILE).parent), str(Path(settings.SCOPE_FILE).parent)],
+        )
+        self._credentials.ensure_volume()
+        self.config.docker(
+            "network", "create", "--internal", "--label", f"{MANAGED_LABEL}=true", self.network
+        )
+        start_proxy(
+            self.config,
+            self._infra_image,
+            self.names["qproxy"],
+            self.network,
+            self.config.harness_egress,
+        )
+
+    def agy_command(self) -> tuple[str, ...]:
+        # An empty store is mounted as no login at all, so agy itself reports it the way it
+        # does on a host without one (the sign-in message ``read_quota`` recognizes).
+        login = self._credentials.volume if self._credentials.fingerprint() else None
+        args = harness_args(
+            self.config,
+            name=self.names["qagy"],
+            network=self.network,
+            image=self._harness_image,
+            home=self.home,
+            credentials=login,
+        )
+        return launcher(
+            self.config.docker, args, self.run_dir / "launch.json", self.log_dir, self.run_dir
+        )
+
+    def close(self) -> None:
+        self.config.docker.remove_containers(self.names.values())
+        self.config.docker.remove_networks([self.network])
+
+
 class DockerBackend:
     """Run environments on a Docker daemon, plus the stores and caches they share.
 
@@ -635,6 +793,10 @@ class DockerBackend:
         self._clock = clock
         self._harness_image: str | None = None
         self._infra_image: str | None = None
+        if config.shared_group:
+            # Everything this process creates in the run area must stay usable by the
+            # daemon's user, which reaches it through the group only.
+            os.umask(0o007)
 
     @property
     def harness_image(self) -> str:
@@ -645,7 +807,7 @@ class DockerBackend:
 
     @property
     def helper(self) -> Helper:
-        return Helper(self._docker, self.harness_image)
+        return Helper(self._docker, self.harness_image, shared_group=self.config.shared_group)
 
     @property
     def credentials(self) -> CredentialStore:
@@ -759,3 +921,35 @@ class DockerBackend:
 
     def remove(self, path: Path) -> None:
         self.helper.remove(path)
+
+    def read_quota(self) -> QuotaReading:
+        """``QuotaReader``: ``agy usage --json`` in a Harness container on the credential
+        store, so the login exists only there. agy's answer is read exactly as on the host
+        (``AgyHarness.read_quota``); when the container cannot be started the reading fails
+        as ``runtime_error``."""
+        run_id = f"q{time.strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
+        run_dir = self.layout.runs / run_id
+        probe: QuotaProbe | None = None
+        try:
+            run_dir.mkdir(parents=True)
+            probe = QuotaProbe(
+                self.config,
+                run_id=run_id,
+                run_dir=run_dir,
+                harness_image=self.harness_image,
+                infra_image=self.infra_image,
+                credentials=self.credentials,
+            )
+            probe.start(self.helper)
+            harness = AgyHarness(
+                home=probe.launcher_home, log_dir=probe.log_dir, agy_command=probe.agy_command()
+            )
+            return harness.read_quota()
+        except (DockerError, OSError, subprocess.SubprocessError) as exc:
+            log.warning("quota reading could not start: %s: %s", type(exc).__name__, exc)
+            return QuotaReading((), ErrorKind.RUNTIME_ERROR)
+        finally:
+            if probe is not None:
+                probe.close()
+            with contextlib.suppress(DockerError, OSError, subprocess.SubprocessError):
+                self.remove(run_dir)

@@ -51,7 +51,7 @@ uv run pytest
 
 ### 容器运行环境
 
-`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。不调用模型，只需要基础镜像 `python:3.12-slim`。
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。还检查容器里读额度（凭据存储为空时 agy 提示登录）和 `credentials install --from-volume` 的复制。不调用模型，只需要基础镜像 `python:3.12-slim`。运行环境相关的用例各跑两种布局：服务自己的 Docker，以及服务和 rootless daemon 分属两个用户、运行区经组共享（`shared_group`）；后者只在 rootless daemon 上跑，rootful Docker 上跳过，部署时的跑法见[安装](install.md#9-隔离检查)。
 
 ## 两种 fake
 

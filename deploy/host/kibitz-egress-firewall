@@ -1,0 +1,116 @@
+#!/bin/bash
+# uid egress filter for kibitz-run and kibitz-proxy.
+# Installed as /usr/local/sbin/kibitz-egress-firewall.
+#
+#   apply   (re)build the dedicated chains and put the two owner jumps at OUTPUT positions 1 and 2
+#   remove  delete the jumps and the dedicated chains (nothing else is touched)
+#   check   exit 0 only if both jumps are at OUTPUT positions 1-2 in iptables and ip6tables
+#   heal    check; on failure stop the kibitz-run user manager, re-apply, start it again
+#
+# Only chains named KIBITZ-* and the jumps into them are ever created, flushed or deleted. Existing rules
+# (rootful Docker, ufw, netfilter-persistent) are never flushed, saved or restored.
+set -euo pipefail
+
+RUN_USER=kibitz-run
+PROXY_USER=kibitz-proxy
+PROXY_PORT=3128
+# Destinations kibitz-proxy may never reach (IMDS / link-local, RFC 1918, CGNAT, loopback, special-purpose).
+BLOCK4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
+# The proxy resolves names through systemd-resolved's stub.
+DNS4=127.0.0.53
+
+ipt() { "$1" -w 10 "${@:2}"; }
+
+jump_spec() { # $1 user $2 chain
+  echo "-m owner --uid-owner $1 -j $2"
+}
+
+delete_jumps() { # $1 iptables|ip6tables
+  local t=$1
+  for pair in "$RUN_USER KIBITZ-RUN-OUT" "$PROXY_USER KIBITZ-PROXY-OUT"; do
+    set -- $pair
+    # shellcheck disable=SC2046
+    while ipt "$t" -C OUTPUT $(jump_spec "$1" "$2") 2>/dev/null; do
+      ipt "$t" -D OUTPUT $(jump_spec "$1" "$2")
+    done
+  done
+}
+
+build_chains() { # $1 iptables|ip6tables
+  local t=$1 rej_tcp="--reject-with tcp-reset" rej
+  if [ "$t" = iptables ]; then rej="--reject-with icmp-admin-prohibited"; else rej="--reject-with icmp6-adm-prohibited"; fi
+  for c in KIBITZ-RUN-OUT KIBITZ-PROXY-OUT; do
+    ipt "$t" -N "$c" 2>/dev/null || ipt "$t" -F "$c"
+  done
+
+  # kibitz-run: replies to inbound flows, plus new TCP to the proxy on host loopback. Nothing else.
+  ipt "$t" -A KIBITZ-RUN-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  if [ "$t" = iptables ]; then
+    ipt "$t" -A KIBITZ-RUN-OUT -o lo -d 127.0.0.1 -p tcp --dport "$PROXY_PORT" -j ACCEPT
+  fi
+  ipt "$t" -A KIBITZ-RUN-OUT -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "kibitz-run-deny: " --log-uid
+  ipt "$t" -A KIBITZ-RUN-OUT -p tcp -j REJECT $rej_tcp
+  ipt "$t" -A KIBITZ-RUN-OUT -j REJECT $rej
+
+  # kibitz-proxy: DNS via the local stub, then only globally routable destinations on 80/443.
+  ipt "$t" -A KIBITZ-PROXY-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  if [ "$t" = iptables ]; then
+    ipt "$t" -A KIBITZ-PROXY-OUT -d "$DNS4" -p udp --dport 53 -j ACCEPT
+    ipt "$t" -A KIBITZ-PROXY-OUT -d "$DNS4" -p tcp --dport 53 -j ACCEPT
+    for n in $BLOCK4; do ipt "$t" -A KIBITZ-PROXY-OUT -d "$n" -j REJECT $rej; done
+    # Two plain rules rather than -m multiport: module autoload is off on the target host and xt_multiport is not loaded.
+    ipt "$t" -A KIBITZ-PROXY-OUT -p tcp --dport 443 -j ACCEPT
+    ipt "$t" -A KIBITZ-PROXY-OUT -p tcp --dport 80 -j ACCEPT
+  fi
+  # IPv6: the host has no global IPv6 route; the proxy and kibitz-run get none.
+  ipt "$t" -A KIBITZ-PROXY-OUT -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "kibitz-proxy-deny: " --log-uid
+  ipt "$t" -A KIBITZ-PROXY-OUT -p tcp -j REJECT $rej_tcp
+  ipt "$t" -A KIBITZ-PROXY-OUT -j REJECT $rej
+}
+
+apply_one() { # $1 iptables|ip6tables
+  local t=$1 hold="-m owner --uid-owner $RUN_USER -j REJECT"
+  # Fail closed while rebuilding: a temporary reject for kibitz-run sits on top until the jumps are in place.
+  # shellcheck disable=SC2086
+  ipt "$t" -I OUTPUT 1 $hold
+  delete_jumps "$t"
+  build_chains "$t"
+  # shellcheck disable=SC2046
+  ipt "$t" -I OUTPUT 1 $(jump_spec "$PROXY_USER" KIBITZ-PROXY-OUT)
+  # shellcheck disable=SC2046
+  ipt "$t" -I OUTPUT 1 $(jump_spec "$RUN_USER" KIBITZ-RUN-OUT)
+  # shellcheck disable=SC2086
+  while ipt "$t" -C OUTPUT $hold 2>/dev/null; do ipt "$t" -D OUTPUT $hold; done
+}
+
+remove_one() {
+  local t=$1
+  delete_jumps "$t"
+  for c in KIBITZ-RUN-OUT KIBITZ-PROXY-OUT; do
+    ipt "$t" -F "$c" 2>/dev/null || true
+    ipt "$t" -X "$c" 2>/dev/null || true
+  done
+}
+
+check_one() {
+  local t=$1 rules
+  rules=$(ipt "$t" -S OUTPUT | sed -n '2,3p')
+  [ "$rules" = "-A OUTPUT -m owner --uid-owner $(id -u $RUN_USER) -j KIBITZ-RUN-OUT
+-A OUTPUT -m owner --uid-owner $(id -u $PROXY_USER) -j KIBITZ-PROXY-OUT" ]
+}
+
+case "${1:-}" in
+  apply) apply_one iptables; apply_one ip6tables ;;
+  remove) remove_one iptables; remove_one ip6tables ;;
+  check) check_one iptables && check_one ip6tables ;;
+  heal)
+    if check_one iptables && check_one ip6tables; then exit 0; fi
+    echo "kibitz-egress-firewall: jumps missing or not first in OUTPUT; stopping kibitz-run and re-applying" >&2
+    unit="user@$(id -u $RUN_USER).service"
+    systemctl stop "$unit" || true
+    apply_one iptables; apply_one ip6tables
+    check_one iptables && check_one ip6tables
+    systemctl start "$unit"
+    exit 1 ;;
+  *) echo "usage: $0 apply|remove|check|heal" >&2; exit 2 ;;
+esac

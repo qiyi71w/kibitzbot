@@ -126,10 +126,17 @@ class Docker:
 
 @dataclass(frozen=True, slots=True)
 class Helper:
-    """File operations as root in a throwaway container from ``image`` (no network)."""
+    """File operations as root in a throwaway container from ``image`` (no network).
+
+    Root of the daemon's user namespace runs with gid 0, the daemon user's group, so with
+    ``shared_group`` it reaches the Orchestrator's group-writable run area like the other
+    containers do; it cannot take those files over (their owner is not mapped into the
+    namespace), which ``own`` therefore leaves as they are.
+    """
 
     docker: Docker
     image: str
+    shared_group: bool = False
 
     def run(
         self,
@@ -164,7 +171,11 @@ class Helper:
         return self.docker(*args, self.image, "-c", script, input=input).stdout
 
     def own(self, directory: Path, names: Iterable[str]) -> None:
-        """Give entries of ``directory`` (recursively) to the container user."""
+        """Give entries of ``directory`` (recursively) to the container user. With a shared
+        group they stay the Orchestrator's, group-writable, and the containers use them
+        through the group (see ``RuntimeConfig.shared_group``)."""
+        if self.shared_group:
+            return
         targets = " ".join(shlex.quote(posixpath.join("/m", n)) for n in names)
         self.run(f"chown -R {CONTAINER_UID}:{CONTAINER_UID} {targets}", [(directory, "/m")])
 

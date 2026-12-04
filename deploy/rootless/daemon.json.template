@@ -1,0 +1,13 @@
+{
+  "data-root": "/srv/kibitz-run/docker",
+  "hosts": [
+    "unix:///run/user/<run-uid>/docker.sock",
+    "unix:///srv/kibitz-run/run/docker.sock"
+  ],
+  "runtimes": {
+    "runsc": {
+      "path": "/usr/local/bin/runsc",
+      "runtimeArgs": ["--platform=systrap", "--ignore-cgroups"]
+    }
+  }
+}

@@ -10,6 +10,7 @@
 
 - [架构](docs/architecture.md)：事件流、触发策略、运行队列、issue 状态机和写入链路
 - [运维](docs/operations.md)：配置、命令、Project profile 的核对、写入阶段与急停开关、Shadow mode 与 Draft 评审
+- [安装](docs/install.md)：在一台 Linux 主机上部署：专用用户、出网过滤、rootless Docker 与 gVisor、服务单元、webhook 入口和隔离检查
 - [Project profile 与接入指南](docs/profiles.md)：profile 格式与核对、`profile draft` / `profile validate`、接入新仓库的步骤、已接入的仓库
 - [开发与测试](docs/development.md)：环境准备、fixture 测试、真实 Harness 测试、各种 fake 的用法
 - [术语表](GLOSSARY.md)

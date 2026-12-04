@@ -26,6 +26,7 @@ from kibitzbot.store import JobStatus, Store
 
 if TYPE_CHECKING:
     from kibitzbot.github import GitHubApp
+    from kibitzbot.runtime.environment import CredentialStore
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -140,6 +141,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="profiles to check (default: the config's profiles_dir, else ./profiles)",
     )
     validate.set_defaults(handler=_profile_validate)
+
+    credentials = commands.add_parser(
+        "credentials", help="the agy login in the run environment's credential store"
+    )
+    credential_commands = credentials.add_subparsers(
+        dest="credentials_command", metavar="<command>"
+    )
+    install = credential_commands.add_parser(
+        "install",
+        help="copy an agy login into the store: from a sign-in volume, or from the token and "
+        "user-scope files; the content is never shown",
+    )
+    source = install.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--from-volume",
+        metavar="<volume>",
+        help="HOME volume of a sign-in container (for example the one deploy/agy-login uses)",
+    )
+    source.add_argument(
+        "--files",
+        nargs=2,
+        type=Path,
+        metavar=("<token file>", "<user-scope file>"),
+        help="agy's antigravity-oauth-token and credential-user-scope files",
+    )
+    install.set_defaults(handler=_credentials_install)
+    credential_status = credential_commands.add_parser(
+        "status", help="whether the store holds a login, and its fingerprint"
+    )
+    credential_status.set_defaults(handler=_credentials_status)
+
+    webhook = commands.add_parser("webhook", help="the GitHub App's webhook (operator setup)")
+    webhook_commands = webhook.add_subparsers(dest="webhook_command", metavar="<command>")
+    set_url = webhook_commands.add_parser(
+        "set-url",
+        help="point the App's webhook at a URL, with the secret from [github] "
+        "webhook_secret_file (never shown)",
+    )
+    set_url.add_argument("url", metavar="<https URL>")
+    set_url.set_defaults(handler=_webhook_set_url)
+    deliveries = webhook_commands.add_parser(
+        "deliveries", help="recent deliveries of the App's webhook and their HTTP status"
+    )
+    deliveries.add_argument("--limit", type=int, default=20)
+    deliveries.set_defaults(handler=_webhook_deliveries)
+    redeliver = webhook_commands.add_parser("redeliver", help="ask GitHub to send a delivery again")
+    redeliver.add_argument("delivery", metavar="<delivery id>", type=int)
+    redeliver.set_defaults(handler=_webhook_redeliver)
     return parser
 
 
@@ -183,6 +232,96 @@ def _reader(config: Config | None) -> GitHubApp | None:
     from kibitzbot.service import github_app
 
     return github_app(config) if config is not None else None
+
+
+def _credential_store(config: Config) -> CredentialStore:
+    from kibitzbot.runtime.environment import DockerBackend
+    from kibitzbot.service import runtime_config
+
+    if config.runner.kind != "container":
+        raise ConfigError('credentials: the store belongs to [runner] kind = "container"')
+    return DockerBackend(runtime_config(config)).credentials
+
+
+def _credentials_install(args: argparse.Namespace) -> int:
+    from kibitzbot.runtime.docker import DockerError
+
+    store = _credential_store(_config(args))
+    try:
+        if args.from_volume is not None:
+            store.install_from_volume(args.from_volume)
+        else:
+            store.install(*args.files)
+    except (DockerError, OSError) as exc:
+        print(f"kibitz: credentials not installed: {exc}", file=sys.stderr)
+        return 1
+    return _print_credential_status(store)
+
+
+def _credentials_status(args: argparse.Namespace) -> int:
+    return _print_credential_status(_credential_store(_config(args)))
+
+
+def _print_credential_status(store: CredentialStore) -> int:
+    fingerprint = store.fingerprint()
+    if fingerprint is None:
+        print(f"credentials: none in {store.volume}")
+        return 1
+    print(f"credentials: present in {store.volume} (sha256 {fingerprint[:12]})")
+    return 0
+
+
+def _app(args: argparse.Namespace) -> GitHubApp:
+    from kibitzbot.service import github_app
+
+    return github_app(_config(args))
+
+
+def _webhook_set_url(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+
+    if not args.url.startswith("https://"):
+        print("kibitz: the webhook URL must be https://", file=sys.stderr)
+        return 2
+    config = _config(args)
+    secret = config.github.webhook_secret_file.read_bytes().strip().decode()
+    if not secret:
+        print("kibitz: the webhook secret file is empty", file=sys.stderr)
+        return 1
+    try:
+        hook = _app(args).set_webhook(args.url, secret)
+    except GitHubError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    print(f"webhook: {hook.get('url')} ({hook.get('content_type')})")
+    return 0
+
+
+def _webhook_deliveries(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+
+    try:
+        deliveries = _app(args).webhook_deliveries(args.limit)
+    except GitHubError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    for d in deliveries:
+        event = d.get("event", "") + (f".{d['action']}" if d.get("action") else "")
+        again = " (redelivery)" if d.get("redelivery") else ""
+        print(f"{d['id']}  {d.get('delivered_at')}  {event}  {d.get('status_code')}{again}")
+    return 0
+
+
+def _webhook_redeliver(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+
+    try:
+        _app(args).redeliver(args.delivery)
+    except GitHubError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    print(f"redelivery of {args.delivery} requested")
+    return 0
 
 
 def _profile_draft(args: argparse.Namespace) -> int:

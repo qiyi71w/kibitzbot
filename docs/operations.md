@@ -31,15 +31,19 @@ kind = "container"                    # Phase runner 的实现：container（真
 state_dir = "state/runtime"           # 运行环境的状态目录：凭据存储、会话、共享缓存、运行记录
 # container_runtime = "runsc"         # 两类容器的 OCI 运行时；省略时用 Docker daemon 的默认值
 # prefix = "kibitz"                   # 容器、网络、卷、镜像的名字前缀：小写字母和数字，中间可用 . _ -；不合法时加载配置即报错
+# shared_group = true                 # 服务和 Docker daemon 不是同一个用户时打开，见下文
+# upstream_proxy = "http://10.0.2.2:3128"  # 两个出网代理的上游；省略时代理直接连目标主机
 # [runner.print_timeouts]             # 每个阶段的 --print-timeout，单位秒
 # classification = 900
 # reproduction = 2700
 # follow_up = 2700
 
 [quota]
-agy_home = "/srv/kibitz/quota-home"   # 读额度时 agy 的 HOME，里面放 agy 的凭据文件
-# agy_command = ["agy"]
+reader = "container"                  # 在 Harness container 里用运行环境的凭据存储读额度
 # read_interval_seconds = 300         # 定时读额度的间隔
+# 另一种读法（reader = "host"，默认）：在本机直接跑 agy，凭据文件放在 agy_home 里
+# agy_home = "/srv/kibitz/quota-home"
+# agy_command = ["agy"]
 
 [alerts]
 kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push 地址所在的文件
@@ -55,9 +59,29 @@ kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push �
 
 App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。Kuma push 地址文件的权限不是 600（组或其他用户可读）时，服务拒绝启动。
 
-`[quota]` 和 `[alerts]` 可以省略：没有 `[quota]` 时不读额度，受 Quota reserve 约束的运行一律不开跑，登录失效和额度耗尽也不会暂停队列；没有 `[alerts]` 时告警只写服务日志，不推送心跳。生产部署两者都要配置。`[quota]` 的 HOME 里要有 agy 的凭据文件（`.gemini/antigravity-cli/antigravity-oauth-token`），与阶段运行使用的是同一份凭据。
+`[quota]` 和 `[alerts]` 可以省略：没有 `[quota]` 时不读额度，受 Quota reserve 约束的运行一律不开跑，登录失效和额度耗尽也不会暂停队列；没有 `[alerts]` 时告警只写服务日志，不推送心跳。生产部署两者都要配置。
 
-`[runner] kind = "container"` 是真实的 Phase runner：每个阶段在本机 Docker 上起 Harness 和 Exec container，见[架构](architecture.md#运行环境)。Exec 镜像定义取自 `profiles_dir` 下的 `images/`；issue 索引（同一个 SQLite 状态库）为每次运行提供 `search_issues`、`fetch_issue_thread` 和 Classification 提示词里的查重候选，索引里没有数据时候选为空。`state_dir` 的凭据存储要先放一份 agy 登录：用 `DockerBackend(runtime_config(config)).credentials.install(<token 文件>, <credential-user-scope 文件>)` 复制进去一次（`kibitzbot.service.runtime_config`），原文件不会被修改；之后 agy 刷新 token 时写回的是这份副本。
+`[quota]` 有两种读法，读出的结果和登录失效的判定完全一样：
+
+- `reader = "container"`：每次读额度起一个只跑 `agy usage --json` 的 Harness container，有自己的 internal 网络和出网代理，挂的是阶段运行使用的凭据存储。登录因此只存在一份，主机上没有 agy 的凭据文件。需要 `[runner] kind = "container"`，不接受 `agy_home` 和 `agy_command`。凭据存储为空时，agy 照常报告未登录，按登录失效处理；容器起不来时这次读数按 `runtime_error` 失败。
+- `reader = "host"`（默认）：在本机以 `agy_home` 为 HOME 运行 `agy_command`。HOME 里要有 agy 的凭据文件（`.gemini/antigravity-cli/antigravity-oauth-token`），并且与阶段运行使用的是同一份凭据。
+
+`[runner] kind = "container"` 是真实的 Phase runner：每个阶段在本机 Docker 上起 Harness 和 Exec container，见[架构](architecture.md#运行环境)。Exec 镜像定义取自 `profiles_dir` 下的 `images/`；issue 索引（同一个 SQLite 状态库）为每次运行提供 `search_issues`、`fetch_issue_thread` 和 Classification 提示词里的查重候选，索引里没有数据时候选为空。`state_dir` 的凭据存储要先放一份 agy 登录，见[凭据](#agy-凭据)。
+
+`shared_group` 用于服务和 Docker daemon 分属两个用户的部署（例如 rootless Docker 跑在专用用户下）：`state_dir` 归服务用户、属组是 daemon 用户的组，权限 2770。打开后，需要读写状态目录的容器（Harness、Exec、MCP 中继和内部的辅助容器）都加入组 0，在 rootless daemon 里它对应 daemon 用户的组；两个出网代理不加入。服务进程的 umask 设为 007，运行目录建成 2770，MCP socket 所在目录改成状态目录的组、权限 0710，不再把文件改给容器用户。默认关闭：服务和 daemon 同一个用户时不需要。
+
+`upstream_proxy` 用于主机本身只能经代理出网的部署：两个出网代理对白名单主机的 CONNECT 改为经这个 HTTP 代理再 CONNECT 一次，上游拒绝或连不上时向容器返回 502。白名单仍由容器里的代理先判定，上游代理是第二道。只接受 `http://主机:端口`。
+
+### agy 凭据
+
+`kibitz credentials install` 把一份 agy 登录复制进凭据存储（Docker 卷 `<prefix>-credentials`），只需一次；原文件或原卷不会被修改，之后 agy 刷新 token 写回的是这份副本：
+
+- `--from-volume <卷名>`：从另一个 Docker 卷复制，例如登录脚本留下的卷。卷里要有 `antigravity-oauth-token` 和 `credential-user-scope` 两个文件。
+- `--files <token 文件> <credential-user-scope 文件>`：从本机文件复制。
+
+`kibitz credentials status` 只显示存储里有没有登录，以及 token 文件 SHA-256 的前 12 位，用来对比两次安装或刷新前后是否同一份；不显示内容。存储为空时退出码为 1。
+
+重新登录后用同样的命令覆盖存储里的副本，不需要重启服务。
 
 `[runner] kind = "fake"` 使用工作流 fake runner，按 `script` 文件的顺序回放阶段结果，格式见 `kibitzbot.testing.runner_script`。它只用于受控的测试和冒烟，内容必须是合成的。
 
@@ -81,6 +105,11 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | `kibitz index sync <owner/name> [--full]` | 立即对账一个仓库的 issue 索引（第一次是回填），见 [issue 索引](#issue-索引) |
 | `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
 | `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
+| `kibitz credentials install (--from-volume <卷> \| --files <token> <scope>)` | 把 agy 登录复制进凭据存储，见 [agy 凭据](#agy-凭据) |
+| `kibitz credentials status` | 凭据存储里有没有登录及其指纹 |
+| `kibitz webhook set-url <https URL>` | 把 App 的 webhook 指向这个地址，secret 取自 `[github] webhook_secret_file`（不显示），格式为 JSON，校验 TLS |
+| `kibitz webhook deliveries [--limit <n>]` | App webhook 最近的投递：编号、时间、事件和 HTTP 状态码 |
+| `kibitz webhook redeliver <投递编号>` | 请 GitHub 重新投递一次 |
 
 `retry` 先把任务写进队列。如果没有别的进程持有运行锁（例如 `serve` 没在运行），它自己执行队列，结束时打印 issue 的状态和 Draft 位置；否则只打印任务编号，由正在运行的 `serve` 在下一次检查队列时执行。`failed` 的 issue 用 `retry` 重跑。
 
@@ -204,9 +233,13 @@ f − R × (t_reset ÷ T) ≥ c
 
 登录失效和额度耗尽都会暂停队列：已收到的事件留在库里，排队的任务不运行，恢复后自动继续，并用已有会话续跑。进入暂停时立即推送一次 down，不等下一次心跳；恢复后，下一次心跳推送 up。
 
-重新登录：在 `[quota]` 的 HOME 和阶段运行使用的凭据存储里换上有效的凭据，不需要重启服务。`kibitz status` 显示当前是否暂停、原因和开始时间。
+重新登录：用 `kibitz credentials install` 换上有效的凭据（`[quota] reader = "host"` 时还要换 `agy_home` 里的那份），不需要重启服务。`kibitz status` 显示当前是否暂停、原因和开始时间。
 
 Kuma push 地址是秘密：只放在 `kuma_push_url_file` 指向的文件里（权限 600），不写进配置、日志和告警。推送失败时日志只记录错误类型或 HTTP 状态码。down 的原因文字在发出前经过写前秘密扫描，命中的内容被替换成 `[redacted <模式名>]`。
+
+## 并发与资源上限
+
+运行队列只有一个 worker，同一时间最多一个阶段在跑，所以不需要在 kibitzbot 里再限制并发的容器数。单个容器的内存、CPU 和进程数上限由 Docker 设置。在 gVisor（`runsc`）下，容器的 cgroup 限制不一定按 runc 的方式生效，部署时把 Docker daemon 放进一个有内存、CPU 和任务数上限的 systemd slice，由它兜底：哪个容器失控，被杀的也只是这个 slice 里的进程，主机上的其他服务不受影响。部署步骤见[安装](install.md)。
 
 ## Shadow mode
 

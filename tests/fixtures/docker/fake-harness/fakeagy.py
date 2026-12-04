@@ -45,7 +45,19 @@ def emit(event):
 
 def main(args):
     if args[:1] == ["usage"]:
-        emit({"command": {"data": {"groups": []}}})
+        # Like agy: without a login it asks to sign in; with one it reports the pools.
+        if not (CLI / "antigravity-oauth-token").is_file():
+            sys.stderr.write(
+                "Error: Please sign in to view account usage. "
+                "Launch the CLI without arguments to sign in.\n"
+            )
+            return 1
+        bucket = {
+            "id": "gemini-5h",
+            "remaining_fraction": 0.5,
+            "reset_time": "2030-01-01T00:00:00Z",
+        }
+        emit({"command": {"data": {"groups": [{"buckets": [bucket]}]}}})
         return 0
     log = option(args, "--log-file")
     Path(log).write_text("fake agy log\n")

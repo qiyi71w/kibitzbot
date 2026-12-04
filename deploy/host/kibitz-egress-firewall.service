@@ -1,0 +1,14 @@
+[Unit]
+Description=kibitzbot: uid egress filter for kibitz-run and kibitz-proxy
+# Re-apply after anything that restores whole rule sets at boot.
+After=network-pre.target ufw.service netfilter-persistent.service
+Before=kibitz-egress-proxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/kibitz-egress-firewall apply
+ExecStop=/usr/local/sbin/kibitz-egress-firewall remove
+
+[Install]
+WantedBy=multi-user.target

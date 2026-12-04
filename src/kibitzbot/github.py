@@ -361,6 +361,23 @@ class GitHubApp:
             json={"state": "closed", "state_reason": state_reason},
         )
 
+    # The App's own webhook (operator setup: ``kibitz webhook``) ----------------------
+
+    def set_webhook(self, url: str, secret: str) -> dict[str, Any]:
+        """Point the App's webhook at ``url`` with ``secret`` (JSON payloads, TLS checked);
+        returns GitHub's view of the configuration, which never contains the secret."""
+        body = {"url": url, "content_type": "json", "secret": secret, "insecure_ssl": "0"}
+        return self._request("PATCH", "/app/hook/config", auth=self._app_auth(), json=body)
+
+    def webhook_deliveries(self, limit: int = 20) -> list[dict[str, Any]]:
+        """The most recent deliveries of the App's webhook, newest first."""
+        return self._request(
+            "GET", "/app/hook/deliveries", auth=self._app_auth(), params={"per_page": limit}
+        )
+
+    def redeliver(self, delivery_id: int) -> None:
+        self._request("POST", f"/app/hook/deliveries/{delivery_id}/attempts", auth=self._app_auth())
+
 
 def _time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))

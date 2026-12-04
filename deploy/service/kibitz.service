@@ -1,0 +1,37 @@
+[Unit]
+Description=kibitzbot: webhook server, run queue and heartbeat
+# Installation: docs/install.md in the kibitzbot repository.
+# The run user's manager runs the rootless dockerd the runs use; it only runs while the
+# uid egress filter is up (user@<run-uid>.service.d/50-kibitz-egress.conf).
+Wants=network-online.target user@<run-uid>.service
+After=network-online.target user@<run-uid>.service
+
+[Service]
+User=kibitz
+Group=kibitz
+SupplementaryGroups=kibitz-run
+# The run area is shared with the run user's group ([runner] shared_group = true).
+UMask=0007
+Environment=KIBITZ_CONFIG=/etc/kibitz/kibitz.toml
+Environment=DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock
+Environment=DOCKER_CONFIG=/etc/kibitz/docker
+ExecStart=/opt/kibitzbot/current/.venv/bin/kibitz serve
+Restart=on-failure
+RestartSec=10
+StateDirectory=kibitz
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/kibitz-run/state /srv/kibitz-run/clones /tmp
+# No PrivateTmp=: each run's MCP socket directory is created under /tmp and bind-mounted by
+# the rootless dockerd, which must see the same /tmp as this service.
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

@@ -118,6 +118,10 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 所有容器以 uid 10001 运行，根文件系统只读，丢弃全部 capability，设置 `no-new-privileges`，并限制内存、CPU 和进程数；哪个容器都拿不到 Docker socket。OCI 运行时可配置（`RuntimeConfig.container_runtime`，例如部署主机上的 `runsc`），本机开发可以用默认的 runc。只有两个代理同时接在默认 bridge 上，它们只放行 HTTPS CONNECT 到白名单主机，不解密、不转发明文 HTTP，每个请求的主机名和结论记进运行记录。
 
+**服务和 Docker daemon 分属两个用户**（`[runner] shared_group = true`，部署主机上的形态）：daemon 是 rootless Docker，跑在专用的运行用户下，其中容器的 uid 10001 映射到这个用户的子 uid，碰不到服务用户的文件。状态目录归服务用户、属组是运行用户的组（setgid，2770），服务进程 umask 007。需要读写状态目录的容器（Harness、Exec、MCP 中继、内部辅助容器）额外加入组 0，它在 rootless daemon 里对应运行用户的组，所以容器经组权限读写挂进来的目录，不需要把文件改给容器用户；两个出网代理不挂任何主机目录，也不加入。每个容器能看到的仍只是挂进去的那几个目录：Exec 只有 worktree 和共享缓存，凭据存储只挂进 Harness。
+
+**两级出网代理**（`[runner] upstream_proxy`）：主机对 rootless daemon 的出网另有一层防火墙和代理时，容器里的代理先按本次运行的白名单判定，放行的 CONNECT 再经主机代理连目标；主机代理有自己的白名单（所有运行用到的主机的并集），容器绕开第一层也出不去。上游拒绝或不可达时，容器看到 502。
+
 ### Harness container
 
 - **镜像**（`src/kibitzbot/runtime/images/harness/`）：未修改的 agy，版本、各架构的版本化下载地址和 SHA-512 都写死在镜像定义里，构建时校验；安装目录归 root 所有、权限 0555，再设 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（agy 只认这个字符串），所以自动更新和 `agy update` 都改不了二进制。
@@ -133,7 +137,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 - **镜像**：profile 的 `exec_image` 指向 `profiles/images/` 下的一个目录时，从该目录构建（标签带定义内容的哈希），目录里的 `egress.txt` 列出 Exec container 可以经代理访问的主机；否则把它当作镜像引用直接使用，不开放任何出网。第一个镜像是 `profiles/images/lizzieyzy-next/`（Java 21、Maven、Xvfb、CJK 字体，可多架构构建），Maven 经 `egress-proxy:3128` 解析依赖，本地仓库放在共享缓存里。镜像需要提供 `bash` 和 coreutils 的 `timeout`，uid 10001 的 HOME 要可写（运行时设为 `/tmp`）。
 - **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs。没有凭据、没有 Harness 的 HOME。
-- **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在固定的 `/tmp` 下一个只有 Orchestrator 用户可进入的目录里，只把放 socket 的那一层挂进中继容器；运行结束即删除。父目录固定且很短，不随状态目录或 `TMPDIR` 变化，所以两者再长，socket 地址也不会超过 `AF_UNIX` 的长度上限；万一完整路径超限，启动 MCP 服务时就明确报错）；运行记录仍写在状态目录里。Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
+- **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在固定的 `/tmp` 下一个只有 Orchestrator 用户可进入的目录里，`shared_group` 时改为状态目录的组、权限 0710，只有中继容器经组进入；只把放 socket 的那一层挂进中继容器；运行结束即删除。父目录固定且很短，不随状态目录或 `TMPDIR` 变化，所以两者再长，socket 地址也不会超过 `AF_UNIX` 的长度上限；万一完整路径超限，启动 MCP 服务时就明确报错）；运行记录仍写在状态目录里。Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
 - **返回给 agent 的输出有上限，执行记录完整保存**：MCP 服务对每个工具返回给 agent 的结果统一设上限，按 UTF-8 计 4000 字节；超出时只返回开头和结尾，中间注明省略的字节数，`structuredContent` 放不下时不返回。返回的内容从工具自己保存的文本（对 `exec_command` 就是执行记录里的那份）截取，agent 看到的每一行都在执行记录里，复现核查因此不受影响。原因：agy 1.5.23 会把过长的工具结果换成预览，再让 agent 去读 agy HOME 里的完整输出文件，而 settings 禁止读那个目录，这次读取会让整个阶段按 Soft denial 作废。实测约 6.6 KB 的结果原样到达、约 16 KB 的被换成预览；agy 按字符、字节还是 token 计数未确认，4000 字节在多字节文字下也留有余量。

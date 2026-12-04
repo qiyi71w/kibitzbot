@@ -98,6 +98,8 @@ class FakeGitHub:
         self._tokens: dict[str, int] = {}
         self.revoked: list[int] = []
         """Installations whose tokens were revoked (``DELETE /installation/token``)."""
+        self.hook: dict[str, Any] = {}
+        """The App's webhook configuration as last set (secret included)."""
         self.rate_remaining: dict[str, int] | None = None
         """When set: remaining requests per rate-limit resource (``core``, ``graphql``),
         sent in ``X-RateLimit-*`` headers and counted down per request; the reset is a
@@ -263,6 +265,12 @@ class FakeGitHub:
                 return _status(401)
             self.revoked.append(installation)
             return httpx.Response(204)
+        if path == "/app/hook/config" and method == "PATCH" and body is not None:
+            if not self._valid_jwt(auth):
+                return _status(401)
+            self.hook.update(body)
+            shown = {k: v for k, v in self.hook.items() if k != "secret"}
+            return httpx.Response(200, json={**shown, "secret": "********"})
         if path == "/graphql" and method == "POST" and body is not None:
             return self._graphql(auth, body)
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)?", path)
