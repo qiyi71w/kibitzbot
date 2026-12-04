@@ -34,6 +34,8 @@ testpaths = ["tests"]
 addopts = ["--strict-markers", "-ra"]
 markers = [
     "real_harness: drives the real agy binary; skipped unless KIBITZ_REAL_AGY=1",
+    "docker: needs a Docker daemon; skipped unless KIBITZ_DOCKER=1",
+    "real_runtime: real agy in the container run environment; skipped unless KIBITZ_REAL_RUNTIME=1",
 ]
 
 [tool.ruff]

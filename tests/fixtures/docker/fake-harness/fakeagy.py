@@ -1,0 +1,117 @@
+"""Stand-in for agy inside a test Harness image (no model, no Google hosts).
+
+Does what the run environment has to support: reads the generated HOME, completes the
+MCP handshake through the relay, runs one command with ``exec_command``, rewrites the
+credential file in place (as agy does after a refresh), adds a turn to the conversation
+files and prints a stream-json result with a Classification Verdict.
+"""
+
+import json
+import os
+import sys
+import urllib.request
+import uuid
+from pathlib import Path
+
+HOME = Path(os.environ["HOME"])
+CLI = HOME / ".gemini" / "antigravity-cli"
+COMMAND = "cat calc.py && id -u && (test -e /home/agy && echo home-visible || echo no-home)"
+
+
+def option(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def rpc(url, token, method, params, mid):
+    body = json.dumps({"jsonrpc": "2.0", "id": mid, "method": method, "params": params}).encode()
+    request = urllib.request.Request(  # noqa: S310 - the run's MCP endpoint, always http
+        url,
+        data=body,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+        return json.loads(response.read())
+
+
+def emit(event):
+    sys.stdout.write(json.dumps(event) + "\n")
+
+
+def main(args):
+    if args[:1] == ["usage"]:
+        emit({"command": {"data": {"groups": []}}})
+        return 0
+    log = option(args, "--log-file")
+    Path(log).write_text("fake agy log\n")
+    agent = option(args, "--agent")
+    assert (HOME / ".gemini/config/agents" / f"{agent}.md").is_file(), "agent file missing"
+    assert (CLI / "settings.json").is_file(), "settings missing"
+    server = json.loads((HOME / ".gemini/config/mcp_config.json").read_text())["mcpServers"]
+    url = server["kibitz"]["serverUrl"]
+    token = server["kibitz"]["headers"]["Authorization"].removeprefix("Bearer ")
+
+    conversation = option(args, "--conversation")
+    if conversation and not (CLI / "conversations" / f"{conversation}.db").exists():
+        emit(
+            {"status": "ERROR", "conversation_id": conversation, "error": "conversation not found"}
+        )
+        return 1
+    conversation = conversation or str(uuid.uuid4())
+
+    rpc(url, token, "initialize", {"protocolVersion": "2025-11-25"}, 1)
+    result = rpc(
+        url, token, "tools/call", {"name": "exec_command", "arguments": {"command": COMMAND}}, 2
+    )
+    output = result["result"]["content"][0]["text"]
+
+    with (CLI / "antigravity-oauth-token").open("r+b") as f:
+        f.seek(0)
+        f.write(b"refreshed-credential\n")
+        f.truncate()
+    db = CLI / "conversations" / f"{conversation}.db"
+    with db.open("a") as f:
+        f.write("turn\n")
+    (CLI / "brain" / conversation).mkdir(exist_ok=True)
+    turns = len(db.read_text().splitlines())
+
+    emit({"event": "init", "conversation_id": conversation, "init": {}})
+    step = {"step_index": 2, "step_type": "tool", "tool_name": "mcp_kibitz_exec_command"}
+    info = {"name": "mcp_kibitz_exec_command", "parameters": {"command": COMMAND}}
+    emit({"event": "step_update", "step_update": {**step, "state": "ACTIVE", "tool_info": info}})
+    emit(
+        {
+            "event": "step_update",
+            "step_update": {**step, "state": "DONE", "tool_info": {**info, "output": output}},
+        }
+    )
+    verdict = {
+        "primary": "bug",
+        "rationale": "mean() divides by len - 1.",
+        "duplicate_of": 0,
+        "fixed_in": "",
+        "priority": "p2",
+        "needs_reproduction": False,
+        "reproduction_plan": "",
+        "reply_language": "en",
+        "code_refs": ["calc.py:2"],
+        "explanation": "This is a bug.",
+        "static_findings": "",
+    }
+    emit(
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": conversation,
+                "status": "SUCCESS",
+                "structured_output": verdict,
+                "usage": {"input_tokens": 5 * turns, "total_tokens": 6 * turns},
+                "duration_seconds": 1.0 * turns,
+                "num_turns": turns,
+            },
+        }
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
