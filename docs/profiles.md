@@ -198,7 +198,7 @@ $K replay report <owner/name>
    install -o root -g kibitz -m 0640 "$S/<owner>/<name>.yaml" "$D/<owner>/"'
    ```
 
-   profile 有自己的镜像目录时，再把整个目录原样复制过去。服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录，复制后再统一设属主和权限。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
+   profile 有自己的镜像目录时，再把整个目录原样复制过去。服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录，复制后再统一设属主和权限：目录 0750，普通文件 0640，工作区里可执行的文件（例如 Dockerfile 里 `COPY` 进去再 `RUN` 的脚本）是 0750，保留可执行位，只是 other 没有任何权限。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
 
    ```bash
    sudo sh -c 'set -e
@@ -207,11 +207,16 @@ $K replay report <owner/name>
    test ! -e "$D/images/$I" || { echo "$D/images/$I already exists" >&2; exit 1; }
    cp -rT "$S/images/$I" "$D/images/$I"
    chown -R root:kibitz "$D/images/$I"
-   find "$D/images/$I" -type d -exec chmod 0750 {} + -o -type f -exec chmod 0640 {} +
-   diff -r "$S/images/$I" "$D/images/$I"'
+   find "$D/images/$I" -type d -exec chmod 0750 {} +
+   find "$D/images/$I" -type f -perm /111 -exec chmod 0750 {} +
+   find "$D/images/$I" -type f ! -perm /111 -exec chmod 0640 {} +
+   diff -r "$S/images/$I" "$D/images/$I"
+   executables() { find "$1" -type f -perm /111 -printf "%P\n" | sort; }
+   [ "$(executables "$S/images/$I")" = "$(executables "$D/images/$I")" ] \
+     || { echo "executable files differ" >&2; exit 1; }'
    ```
 
-   最后的 `diff -r` 没有输出，说明部署目录和工作区的构建输入一致。然后启动服务（服务已经在运行时，改用 `restart`）：
+   命令正常结束、没有输出，说明部署目录和工作区的构建输入一致：`diff -r` 核对内容，最后一步核对哪些文件可执行（`diff -r` 看不出权限位，镜像标签也不算权限位）。然后启动服务（服务已经在运行时，改用 `restart`）：
 
    ```bash
    sudo systemctl start kibitz.service
