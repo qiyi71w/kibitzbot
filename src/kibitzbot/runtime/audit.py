@@ -9,10 +9,11 @@ looked at in this run, before the worktree is removed:
 1. ``static_findings`` is not empty and ``code_refs`` has at least one entry;
 2. every code ref names a file that exists in the run's worktree;
 3. every such file was read in this phase: by a successful ``read_file`` step of the
-   Harness, or by a command in the MCP execution record that names it in a part of the
-   command (pipeline or list element) that shows file content. Commands that only list
-   files or report on them (``LISTING_COMMANDS``, e.g. ``ls`` or ``stat``) name a file
-   without reading it.
+   Harness, or by a command in the MCP execution record that succeeded, printed output
+   and names the file in a part of the command (pipeline or list element) that shows
+   file content. Commands that only list files or report on them (``LISTING_COMMANDS``,
+   e.g. ``ls`` or ``stat``) name a file without reading it; of ``git``, only the forms
+   that print content count (see ``_git_shows_content``).
 
 **Reproduction audit**, in two steps:
 
@@ -105,10 +106,21 @@ LISTING_COMMANDS = frozenset(
 )
 """Commands that list files or report on them (names, type, size, counts, checksums)
 without showing their content: naming a file in one of them is no evidence of reading it.
-Every other command naming a file (``cat``, ``sed -n``, ``head``, ``grep``, ``git show``,
-…) counts as reading it. ``find -exec`` is counted with ``find``, as a listing."""
-GIT_LISTING_COMMANDS = frozenset({"ls-files", "ls-tree", "status"})
-"""``git`` subcommands that only list files."""
+Every other command naming a file (``cat``, ``sed -n``, ``head``, ``grep``, …) counts as
+reading it, except ``git``, which counts only in the forms that print content.
+``find -exec`` is counted with ``find``, as a listing."""
+_GIT_PATCH = ("-p", "-u", "--patch", "-L")
+"""``git log``/``git diff``/``git show`` options that print patches (file content)."""
+_GIT_NO_PATCH = (
+    *("--name-only", "--name-status", "--stat", "--numstat", "--shortstat", "--dirstat"),
+    *("--raw", "--no-patch", "-s", "--quiet"),
+)
+"""``git diff``/``git show`` options that print names or statistics instead of patches."""
+_GIT_GREP_NAMES = (
+    *("-l", "-L", "-c", "-q", "--name-only", "--files-with-matches"),
+    *("--files-without-match", "--count", "--quiet"),
+)
+"""``git grep`` options that print file names or counts instead of matching lines."""
 
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")"})
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
@@ -137,28 +149,59 @@ def _segments(command: str) -> list[list[str]]:
     return [s for s in segments if s]
 
 
-def _lists_only(words: Sequence[str]) -> bool:
-    """Whether a simple command is one of the listing commands."""
+def _given(options: Sequence[str], flags: Sequence[str]) -> bool:
+    """Whether one of ``flags`` is among ``options``, alone or with its value attached."""
+    return any(
+        option == flag or option.startswith(flag + "=" if flag.startswith("--") else flag)
+        for option in options
+        for flag in flags
+    )
+
+
+def _git_shows_content(args: Sequence[str]) -> bool:
+    """Whether ``git <args>`` prints file content: ``show``, ``blame``, ``grep`` and
+    ``cat-file -p``, unless asked for names or statistics only; ``diff`` and ``log`` only
+    when they print patches (``log`` needs ``-p``/``--patch``/``-L``; ``diff`` prints them
+    unless asked for names or statistics). Every other subcommand only lists or queries."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in ("-C", "-c") else 1
+    if i >= len(args):
+        return False
+    command, options = args[i], list(args[i + 1 :])
+    if "--" in options:
+        options = options[: options.index("--")]
+    if command == "cat-file":
+        return "-p" in options
+    if command == "blame":
+        return True
+    if command == "grep":
+        return not _given(options, _GIT_GREP_NAMES)
+    if command == "log":
+        return _given(options, _GIT_PATCH)
+    if command in ("show", "diff"):
+        return _given(options, _GIT_PATCH) or not _given(options, _GIT_NO_PATCH)
+    return False
+
+
+def _shows_content(words: Sequence[str]) -> bool:
+    """Whether a simple command can show the content of the files it names."""
     rest = list(words)
     while rest and (_ASSIGNMENT.match(rest[0]) or rest[0] in _WRAPPERS):
         rest.pop(0)
     if not rest:
-        return True
+        return False
     name = posixpath.basename(rest[0])
     if name == "git":
-        args = iter(rest[1:])
-        for arg in args:
-            if arg in ("-C", "-c"):
-                next(args, None)
-            elif not arg.startswith("-"):
-                return arg in GIT_LISTING_COMMANDS
-        return True
-    return name in LISTING_COMMANDS
+        return _git_shows_content(rest[1:])
+    return name not in LISTING_COMMANDS
 
 
 def _read_by(record: ExecRecord, path: str) -> bool:
-    """Whether a part of the command that can show file content names ``path`` as a whole
-    word (not a longer path or name)."""
+    """Whether the record succeeded, printed output, and a part of its command that shows
+    file content names ``path`` as a whole word (not a longer path or name)."""
+    if record.exit_code != 0 or record.timed_out or not record.stdout.strip():
+        return False
     names = {path, f"{WORKDIR}/{path}"}
     if record.cwd not in (".", ""):
         names.add(posixpath.relpath(path, record.cwd))
@@ -166,7 +209,7 @@ def _read_by(record: ExecRecord, path: str) -> bool:
     return any(
         any(p.search(" ".join(words)) for p in patterns)
         for words in _segments(record.command)
-        if not _lists_only(words)
+        if _shows_content(words)
     )
 
 

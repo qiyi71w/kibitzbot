@@ -144,7 +144,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 - 建 worktree、构建镜像、启动容器或 MCP 服务失败，记为 `runtime_error`；关闭运行环境或删除运行目录失败（例如 Docker 中途不可用）也不会让 runner 抛出异常：失败写进运行摘要（`run.json` 的 `cleanup_errors`，删不掉的运行目录记在 `left_behind`，留待以后清理），阶段本来没有失败时记为 `runtime_error`，服务继续处理下一个任务；agy 自身的失败照 `PhaseResult.error_kind`；MCP 执行工具不可用记为 `harness_error`。
 - Soft denial 判定在四条依据之外还有两条：任何运行出现子代理步骤（`step_type=subagent`），或者 Replay 运行出现 `search_web` 步骤，该阶段都按 `soft_denied` 作废。第 4 条“命令类步骤 `DONE` 但没有 output”同样适用于 MCP 执行工具（`mcp_<server>_exec_command`）。live 运行的 `search_web` 查询记进运行记录。
-- **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者被执行记录里某条能显示文件内容的命令读过（如 `cat`、`sed -n`、`head`、`grep`、`git show`）。命令按管道和命令列表拆开逐段判断；只列举或查看元数据的命令（`ls`、`find`、`stat`、`test`、`file`、`wc` 等，清单见 `kibitzbot.runtime.audit.LISTING_COMMANDS`）提到这个文件不算读过。结论写进 `PhaseOutcome.audit`。
+- **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者被执行记录里某条能显示文件内容的命令读过（如 `cat`、`sed -n`、`head`、`grep`、`git show`）。执行记录只有成功（退出码 0、没有超时）且有标准输出时才算数。命令按管道和命令列表拆开逐段判断；只列举或查看元数据的命令（`ls`、`find`、`stat`、`test`、`file`、`wc` 等，清单见 `kibitzbot.runtime.audit.LISTING_COMMANDS`）提到这个文件不算读过。`git` 只认能输出内容的形式：`show`、`blame`、`grep`、`cat-file -p`；`log` 要带 `-p`／`--patch`／`-L`，`diff` 不能只要文件名或统计（`--name-only`、`--name-status`、`--stat`、`--numstat`、`--shortstat` 等）。`git log -- <文件>`、`git diff --name-only` 这类只查名称或历史的命令不算读过。结论写进 `PhaseOutcome.audit`。
 
 ### 复现核查
 

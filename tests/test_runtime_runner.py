@@ -381,7 +381,7 @@ STATIC = classification_verdict(
             (Platform.WINDOWS,),
             STATIC,
             [],
-            [ExecRecord("cat calc.py", ".", 0, False, "", "", 0.1, "t")],
+            [ExecRecord("cat calc.py", ".", 0, False, "def mean(v):\n", "", 0.1, "t")],
             AuditStatus.PASSED,
         ),
         ((Platform.WINDOWS,), STATIC, [], [], AuditStatus.FAILED),
