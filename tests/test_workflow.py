@@ -1,0 +1,369 @@
+"""Issue state machine branches, phase failures, re-queueing, crash recovery and the queue.
+
+Each test drives the service from a signed webhook (or ``retry``), replays scripted phase
+outcomes and asserts the resulting issue state, Drafts and GitHub writes.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from conftest import DESKTOP, SHADOW, TARGET, Env
+from kibitzbot.context import RunContext
+from kibitzbot.issue import Issue
+from kibitzbot.phases import AuditStatus, ErrorKind, Phase
+from kibitzbot.profile import ProjectProfile
+from kibitzbot.runner import PhaseOutcome, SessionRef
+from kibitzbot.store import JobKind, JobStatus, Lane
+from kibitzbot.testing.fake_runner import (
+    FAKE_CONVERSATION_ID,
+    FakePhaseRunner,
+    audit_failed,
+    classification_verdict,
+    failed,
+    reproduction_verdict,
+    succeeded,
+)
+from kibitzbot.verdict import Primary, ReproductionOutcome
+
+NEEDS_REPRO = classification_verdict()
+NO_REPRO = classification_verdict(needs_reproduction=False)
+
+
+def pending_writes(body: str) -> dict[str, Any]:
+    """The comment report and the list of operations a Draft post proposes."""
+    ops = re.findall(r"^\d+\. (.+?) \(stage", body, re.MULTILINE)
+    comment = re.search(r"report \(stage [^\n]*:\n\n`{3,}json\n(.*?)\n`{3,}", body, re.DOTALL)
+    return {"ops": ops, "comment": json.loads(comment.group(1)) if comment else None}
+
+
+def draft_body(env: Env, number: int = 1) -> str:
+    return env.drafts()[number]["body"]
+
+
+def run_issue(env: Env, script: list, *, repo: str = TARGET, number: int = 1) -> None:
+    env.start(script)
+    env.open_issue(number, repo=repo)
+    env.step()
+
+
+def assert_no_target_writes(env: Env) -> None:
+    assert env.target_writes() == []
+
+
+def test_no_reproduction_needed_reports(env: Env) -> None:
+    run_issue(env, [(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+
+    assert env.state(TARGET, 1) == "reported"
+    writes = pending_writes(draft_body(env))
+    assert writes["ops"] == [
+        "Add reaction `eyes` to the issue",
+        "Add labels `bug`",
+        "Comment with the `classification` report",
+    ]
+    assert writes["comment"]["primary"] == "bug"
+    assert_no_target_writes(env)
+
+
+def test_duplicate_is_closed_with_a_pointer(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=12, fixed_in="#40", needs_reproduction=False
+    )
+    run_issue(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert env.state(TARGET, 1) == "closed-duplicate"
+    writes = pending_writes(draft_body(env))
+    assert writes["ops"][1:] == [
+        "Add labels `duplicate`",
+        "Comment with the `duplicate` report",
+        "Close the issue as `duplicate`",
+    ]
+    assert writes["comment"]["duplicate_of"] == 12
+    assert writes["comment"]["fixed_in"] == "#40"
+    assert_no_target_writes(env)
+
+
+def test_reproduction_continues_the_conversation_and_reports(env: Env) -> None:
+    run_issue(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)),
+            (Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED)),
+        ],
+    )
+
+    assert env.state(TARGET, 1) == "reported"
+    assert env.runner.calls[1].session_ref.conversation_id == FAKE_CONVERSATION_ID
+    comment = pending_writes(draft_body(env))["comment"]
+    assert (comment["kind"], comment["outcome"], comment["audit"]) == (
+        "reproduction",
+        "reproduced",
+        "passed",
+    )
+    assert "### Verdicts" in draft_body(env)
+    assert "#### reproduction (audit: passed)" in draft_body(env)
+
+
+def test_failed_reproduction_audit_still_reports_not_reproduced(env: Env) -> None:
+    run_issue(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)),
+            (Phase.REPRODUCTION, audit_failed(reproduction_verdict())),
+        ],
+    )
+
+    assert env.state(TARGET, 1) == "reported"
+    comment = pending_writes(draft_body(env))["comment"]
+    assert (comment["outcome"], comment["audit"]) == ("not_reproduced", "failed")
+    runs = env.store.runs_for(TARGET, 1)
+    assert [r.audit for r in runs] == [AuditStatus.NOT_APPLICABLE, AuditStatus.FAILED]
+
+
+def test_reproduction_missing_information_needs_info(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NEEDS_INFO, missing_info=("OS version", "sample file")
+    )
+    run_issue(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)), (Phase.REPRODUCTION, succeeded(verdict))],
+    )
+
+    assert env.state(TARGET, 1) == "needs-info"
+    writes = pending_writes(draft_body(env))
+    assert writes["ops"][1] == "Add labels `bug`, `needs-info`"
+    assert writes["comment"]["missing_info"] == ["OS version", "sample file"]
+
+
+def test_agent_judged_other_platform_reports_platform_unavailable(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.PLATFORM_UNAVAILABLE,
+        required_platform="windows",
+        static_findings="The path handling only differs on Windows.",
+    )
+    run_issue(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)), (Phase.REPRODUCTION, succeeded(verdict))],
+    )
+
+    assert env.state(TARGET, 1) == "reported"
+    comment = pending_writes(draft_body(env))["comment"]
+    assert (comment["kind"], comment["source"]) == ("platform_unavailable", "reproduction")
+    assert comment["required_platforms"] == ["windows"]
+
+
+def test_no_executable_platform_reports_from_audited_static_evidence(env: Env) -> None:
+    verdict = classification_verdict(static_findings="Checked the registry key lookup.")
+    run_issue(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(verdict, audit=AuditStatus.PASSED))],
+        repo=DESKTOP,
+    )
+
+    assert env.state(DESKTOP, 1) == "reported"
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION]
+    comment = pending_writes(draft_body(env))["comment"]
+    assert comment["kind"] == "platform_unavailable"
+    assert comment["source"] == "classification"
+    assert comment["required_platforms"] == ["windows", "macos"]
+    assert comment["static_findings"] == "Checked the registry key lookup."
+    assert comment["code_refs"] == ["src/parser.py:parse"]
+
+
+def test_no_executable_platform_with_failed_audit_fails_without_writes(env: Env) -> None:
+    verdict = classification_verdict(static_findings="Made-up evidence.")
+    unaudited = PhaseOutcome(succeeded(verdict).result, AuditStatus.FAILED, None, None)
+    run_issue(env, [(Phase.CLASSIFICATION, unaudited)], repo=DESKTOP)
+
+    record = env.store.get_issue(DESKTOP, 1)
+    assert record is not None
+    assert record.state.value == "failed"
+    assert "static evidence audit" in (record.last_error or "")
+    assert env.drafts() == {}
+    assert env.github.writes == []
+
+    # retry runs the issue again.
+    env.start([(Phase.CLASSIFICATION, succeeded(verdict, audit=AuditStatus.PASSED))])
+    env.orchestrator.retry(DESKTOP, 1)
+    env.step()
+    assert env.state(DESKTOP, 1) == "reported"
+
+
+FAILING_KINDS = [
+    ErrorKind.TIMEOUT,
+    ErrorKind.SCHEMA_INVALID,
+    ErrorKind.SOFT_DENIED,
+    ErrorKind.HARNESS_ERROR,
+    ErrorKind.RUNTIME_ERROR,
+]
+
+
+@pytest.mark.parametrize("error_kind", FAILING_KINDS)
+def test_failed_classification_fails_the_issue_without_writes(
+    env: Env, error_kind: ErrorKind
+) -> None:
+    run_issue(env, [(Phase.CLASSIFICATION, failed(error_kind))])
+
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert record.state.value == "failed"
+    assert record.last_error == f"classification: {error_kind.value}"
+    assert env.github.writes == []
+    assert env.store.jobs(JobStatus.QUEUED) == []
+
+
+@pytest.mark.parametrize("error_kind", FAILING_KINDS)
+def test_failed_reproduction_discards_the_classification_writes(
+    env: Env, error_kind: ErrorKind
+) -> None:
+    run_issue(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)), (Phase.REPRODUCTION, failed(error_kind))],
+    )
+
+    assert env.state(TARGET, 1) == "failed"
+    assert env.github.writes == []
+    assert env.store.writes_for(TARGET, 1) == []
+
+
+def test_verdict_failing_the_schema_is_a_failure(env: Env) -> None:
+    # A Reproduction Verdict where the Classification Verdict belongs.
+    run_issue(env, [(Phase.CLASSIFICATION, succeeded(reproduction_verdict()))])
+
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert (record.state.value, record.last_error) == (
+        "failed",
+        "classification: schema_invalid",
+    )
+    assert env.github.writes == []
+
+
+@pytest.mark.parametrize("error_kind", [ErrorKind.AUTH_FAILED, ErrorKind.QUOTA_EXHAUSTED])
+def test_auth_and_quota_failures_requeue_and_keep_the_session(
+    env: Env, error_kind: ErrorKind
+) -> None:
+    run_issue(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)), (Phase.REPRODUCTION, failed(error_kind))],
+    )
+
+    assert env.state(TARGET, 1) == "queued"
+    [job] = env.store.jobs(JobStatus.QUEUED)
+    assert job.result == f"reproduction: {error_kind.value}"
+    assert env.github.writes == []
+
+    # Later (same process or after a restart) the run resumes at Reproduction.
+    env.start([(Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED))])
+    env.step()
+
+    assert env.state(TARGET, 1) == "reported"
+    assert [c.phase for c in env.runner.calls] == [Phase.REPRODUCTION]
+    assert env.runner.calls[0].session_ref.conversation_id == FAKE_CONVERSATION_ID
+    assert len(env.drafts()) == 1
+
+
+class ProcessDied(BaseException):
+    """Stands in for the service process being killed mid-run."""
+
+
+class DyingRunner:
+    def __init__(self, inner: FakePhaseRunner) -> None:
+        self._inner = inner
+
+    def run(
+        self,
+        ctx: RunContext,
+        issue: Issue,
+        phase: Phase,
+        profile: ProjectProfile,
+        session_ref: SessionRef,
+    ) -> PhaseOutcome:
+        if phase is Phase.REPRODUCTION:
+            raise ProcessDied
+        return self._inner.run(ctx, issue, phase, profile, session_ref)
+
+
+def test_restart_resumes_the_interrupted_run_with_its_conversation(env: Env) -> None:
+    env.start(runner=DyingRunner(FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO))])))
+    env.open_issue(1)
+    with pytest.raises(ProcessDied):
+        env.step()
+    assert env.state(TARGET, 1) == "reproducing"
+
+    orchestrator = env.start(
+        [(Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED))]
+    )
+    assert orchestrator.recover() == 1
+    env.step()
+
+    assert env.state(TARGET, 1) == "reported"
+    assert [c.phase for c in env.runner.calls] == [Phase.REPRODUCTION]
+    assert env.runner.calls[0].session_ref.conversation_id == FAKE_CONVERSATION_ID
+    assert "#### classification" in draft_body(env)
+
+
+def test_later_runs_append_to_the_same_draft(env: Env) -> None:
+    run_issue(env, [(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.orchestrator.retry(TARGET, 1)
+    env.step()
+
+    assert list(env.drafts()) == [1]
+    [comment] = env.github.comments_of(SHADOW, 1)
+    assert "Comment with the `classification` report" in comment["body"]
+    assert env.store.drafts()[0].posts == 2
+
+
+class SerialCheckingRunner:
+    """Records phase calls and checks no other job can start while one runs."""
+
+    def __init__(self, env: Env, script: list) -> None:
+        self._env = env
+        self._inner = FakePhaseRunner(script)
+        self.issues: list[int] = []
+
+    def run(
+        self,
+        ctx: RunContext,
+        issue: Issue,
+        phase: Phase,
+        profile: ProjectProfile,
+        session_ref: SessionRef,
+    ) -> PhaseOutcome:
+        assert self._env.store.claim() is None
+        self.issues.append(issue.number)
+        return self._inner.run(ctx, issue, phase, profile, session_ref)
+
+
+def test_runs_are_serial_and_live_jobs_go_before_replay(env: Env) -> None:
+    runner = SerialCheckingRunner(env, [(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 3)
+    env.start(runner=runner)
+    for number in (1, 2, 3):
+        env.github.add_issue(TARGET, number, title="t", body="b", author=f"user{number}")
+    now = datetime.now(UTC)
+    env.store.enqueue(Lane.REPLAY, JobKind.TRIAGE, TARGET, 1, "replay", now)
+    env.store.enqueue(Lane.LIVE, JobKind.TRIAGE, TARGET, 2, "live", now)
+    env.store.enqueue(Lane.LIVE, JobKind.TRIAGE, TARGET, 3, "live", now)
+
+    env.step()
+
+    assert runner.issues == [2, 3, 1]
+    assert env.store.jobs(JobStatus.QUEUED) == []
+
+
+def test_issue_closed_before_its_run_is_not_triaged(env: Env) -> None:
+    env.start([])
+    env.open_issue(1)
+    env.github.issues_of(TARGET)[1]["state"] = "closed"
+    env.step()
+
+    assert env.runner.calls == []
+    assert env.github.writes == []
+    assert env.state(TARGET, 1) == "skipped"
+    assert env.drafts() == {}

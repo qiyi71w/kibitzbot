@@ -1,0 +1,480 @@
+"""The Orchestrator service: webhook intake, event routing, the run queue and ``serve``.
+
+Flow: ``WebhookReceiver`` verifies and stores each delivery, then acknowledges it.
+``Orchestrator.step`` routes stored events (installations, Draft reviews, trigger policy)
+and runs queued jobs one at a time. Only the process holding the run lock executes jobs,
+so runs stay globally serial even when ``retry`` and ``serve`` run side by side.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import hmac
+import json
+import logging
+import os
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from kibitzbot.config import Config
+from kibitzbot.drafts import DraftPublisher, parse_review
+from kibitzbot.github import GitHubApp, GitHubError
+from kibitzbot.profile import ProjectProfile
+from kibitzbot.profiles import load_profiles, missing_labels
+from kibitzbot.runner import PhaseRunner
+from kibitzbot.store import JobKind, Lane, ReviewDecision, Store
+from kibitzbot.trigger import (
+    AUTHOR_RATE_WINDOW,
+    Action,
+    EventKind,
+    RateCounters,
+    TriggerEvent,
+    TriggerInput,
+    decide,
+)
+from kibitzbot.workflow import TriageWorkflow
+from kibitzbot.workflow_state import ACTIVE_STATES, IssueState
+
+log = logging.getLogger(__name__)
+
+WEBHOOK_PATH = "/webhook/github"
+MAX_PAYLOAD_BYTES = 25 * 1024 * 1024
+"""GitHub caps webhook payloads at 25 MB."""
+
+Clock = Callable[[], datetime]
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+# Webhook intake -----------------------------------------------------------------------
+
+
+def signature(secret: bytes, body: bytes) -> str:
+    """The ``X-Hub-Signature-256`` value GitHub sends for ``body``."""
+    return "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+
+
+class WebhookReceiver:
+    """Verifies a delivery and stores it before it is acknowledged."""
+
+    def __init__(
+        self, store: Store, secret: bytes, clock: Clock, on_event: Callable[[], None]
+    ) -> None:
+        self._store = store
+        self._secret = secret
+        self._clock = clock
+        self._on_event = on_event
+
+    def receive(self, headers: Mapping[str, str], body: bytes) -> tuple[int, str]:
+        lower = {k.lower(): v for k, v in headers.items()}
+        given = lower.get("x-hub-signature-256", "")
+        if not hmac.compare_digest(given.encode(), signature(self._secret, body).encode()):
+            return 401, "bad signature"
+        event = lower.get("x-github-event")
+        delivery = lower.get("x-github-delivery")
+        if not event or not delivery:
+            return 400, "missing event or delivery header"
+        try:
+            text = body.decode("utf-8")
+            json.loads(text)
+        except ValueError:
+            return 400, "body is not UTF-8 JSON"
+        if not self._store.insert_event(delivery, event, text, self._clock()):
+            return 200, "duplicate delivery"
+        self._on_event()
+        return 202, "accepted"
+
+
+def make_server(receiver: WebhookReceiver, port: int) -> ThreadingHTTPServer:
+    """HTTP server on 127.0.0.1 that only answers ``POST /webhook/github``."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path != WEBHOOK_PATH:
+                self._reply(404, "not found")
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_PAYLOAD_BYTES:
+                self._reply(413, "payload too large")
+                return
+            body = self.rfile.read(length)
+            status, message = receiver.receive(dict(self.headers.items()), body)
+            self._reply(status, message)
+
+        def do_GET(self) -> None:
+            self._reply(404 if self.path != WEBHOOK_PATH else 405, "not found")
+
+        def _reply(self, status: int, message: str) -> None:
+            data = message.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            log.info("webhook %s", format % args)
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+# Project profiles ---------------------------------------------------------------------
+
+
+class ProjectRegistry:
+    """Profiles by repository, each checked against the repository's labels before use.
+
+    A profile whose mapped labels are missing pauses its project (fail closed) and the check
+    is repeated on the next use until it passes. Failing to read the labels raises, so the
+    caller keeps the event or job for later instead of dropping it.
+    """
+
+    def __init__(self, profiles_dir: Path, github: GitHubApp) -> None:
+        loaded = load_profiles(profiles_dir)
+        self._profiles = dict(loaded.profiles)
+        self.load_errors = loaded.errors
+        for error in loaded.errors:
+            log.error("profile rejected: %s", error)
+        self._github = github
+        self._checked: set[str] = set()
+
+    def has_profile(self, repo: str) -> bool:
+        return repo.casefold() in self._profiles
+
+    def active(self, repo: str) -> tuple[ProjectProfile | None, str | None]:
+        """The repository's profile when usable, else ``None`` and why the project is paused."""
+        key = repo.casefold()
+        profile = self._profiles.get(key)
+        if profile is None:
+            return None, "no profile"
+        if key in self._checked:
+            return profile, None
+        missing = missing_labels(profile, self._github.labels(profile.repo))
+        if missing:
+            return None, "project paused: labels missing from repository: " + ", ".join(missing)
+        self._checked.add(key)
+        return profile, None
+
+
+# Orchestrator -------------------------------------------------------------------------
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        store: Store,
+        github: GitHubApp,
+        registry: ProjectRegistry,
+        runner: PhaseRunner,
+        *,
+        shadow_repo: str,
+        operator: str,
+        app_slug: str,
+        clone_pool: Path,
+        clock: Clock = utc_now,
+    ) -> None:
+        self.store = store
+        self._github = github
+        self._registry = registry
+        self._shadow_repo = shadow_repo
+        self._operator = operator
+        self._bot_login = f"{app_slug}[bot]"
+        self._mention = f"@{app_slug}"
+        self._clock = clock
+        self._workflow = TriageWorkflow(
+            store, github, runner, DraftPublisher(github, shadow_repo), clone_pool, clock
+        )
+
+    # Entry points ---------------------------------------------------------------------
+
+    def step(self) -> None:
+        """Route every stored event, then run queued jobs until the queue is idle."""
+        self.process_events()
+        self.run_queue()
+
+    def recover(self) -> int:
+        """Call once when taking the run lock: runs cut off by a crash go back to the queue."""
+        return self.store.recover()
+
+    def retry(self, repo: str, number: int) -> int:
+        """Operator trigger: queue a triage run for the issue, bypassing the trigger policy."""
+        profile, problem = self._registry.active(repo)
+        if profile is None:
+            raise ValueError(f"{repo}: {problem}")
+        now = self._clock()
+        with self.store.transaction():
+            record = self.store.get_issue(profile.repo, number)
+            if record is None or record.state not in ACTIVE_STATES:
+                self.store.set_state(profile.repo, number, IssueState.QUEUED, now)
+            return self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, profile.repo, number, "retry", now)
+
+    # Events ---------------------------------------------------------------------------
+
+    def process_events(self) -> None:
+        for event in self.store.pending_events():
+            try:
+                outcome = self._route(event.delivery_id, event.event, event.payload)
+            except (GitHubError, httpx.HTTPError) as exc:
+                log.warning("event %s left pending: %s", event.delivery_id, exc)
+                return
+            log.info("event %s (%s): %s", event.delivery_id, event.event, outcome)
+
+    def _route(self, delivery: str, name: str, payload: dict[str, Any]) -> str:
+        if name in ("installation", "installation_repositories"):
+            return self._finish(delivery, self._installation(name, payload))
+        repo = (payload.get("repository") or {}).get("full_name")
+        if not repo:
+            return self._finish(delivery, f"ignored: {name} event without a repository")
+        if repo.casefold() == self._shadow_repo.casefold():
+            return self._finish(delivery, self._review(name, payload))
+        if name not in ("issues", "issue_comment"):
+            return self._finish(delivery, f"ignored: {name} event")
+        if not self._registry.has_profile(repo):
+            return self._finish(delivery, "ignored: no profile")
+        profile, problem = self._registry.active(repo)
+        if profile is None:
+            return self._finish(delivery, f"ignored: {problem}")
+        event = self._trigger_event(name, payload)
+        if event is None:
+            return self._finish(delivery, f"ignored: {name}.{payload.get('action')}")
+        return self._apply_trigger(delivery, profile, payload["issue"]["number"], event)
+
+    def _finish(self, delivery: str, outcome: str) -> str:
+        self.store.finish_event(delivery, outcome, self._clock())
+        return outcome
+
+    def _installation(self, name: str, payload: dict[str, Any]) -> str:
+        installation = payload["installation"]
+        installation_id = int(installation["id"])
+        account = (installation.get("account") or {}).get("login", "")
+        action = payload.get("action")
+        with self.store.transaction():
+            if name == "installation" and action in ("deleted", "suspend"):
+                self.store.remove_installation(installation_id)
+                return f"installation {installation_id} removed"
+            if name == "installation":
+                repos = payload.get("repositories") or []
+                removed = []
+            else:
+                repos = payload.get("repositories_added") or []
+                removed = payload.get("repositories_removed") or []
+            for repo in repos:
+                self.store.set_installation(repo["full_name"], installation_id, account)
+            for repo in removed:
+                self.store.remove_installation_repo(repo["full_name"])
+        return f"installation {installation_id}: +{len(repos)} -{len(removed)} repositories"
+
+    def _review(self, name: str, payload: dict[str, Any]) -> str:
+        if name != "issue_comment" or payload.get("action") != "created":
+            return "ignored: shadow repository only takes Draft reviews"
+        comment = payload["comment"]
+        login = comment["user"]["login"]
+        if login.casefold() != self._operator.casefold() or comment["user"].get("type") != "User":
+            return "ignored: comment not by the operator"
+        approve = parse_review(comment.get("body") or "")
+        if approve is None:
+            return "ignored: not a review command"
+        target = self.store.draft_by_shadow(self._shadow_repo, payload["issue"]["number"])
+        if target is None:
+            return "ignored: not a Draft"
+        decision = ReviewDecision.APPROVE if approve else ReviewDecision.WITHDRAW
+        self.store.record_review(comment["id"], *target, login, decision, self._clock())
+        return f"review: {decision.value} for {target[0]} issue {target[1]}"
+
+    def _trigger_event(self, name: str, payload: dict[str, Any]) -> TriggerEvent | None:
+        action = payload.get("action")
+        issue = payload["issue"]
+        if name == "issues":
+            kind = {
+                "opened": EventKind.ISSUE_OPENED,
+                "reopened": EventKind.ISSUE_REOPENED,
+                "closed": EventKind.ISSUE_CLOSED,
+                "edited": EventKind.ISSUE_EDITED,
+            }.get(action or "")
+            user = payload.get("sender") or issue["user"]
+            association = issue.get("author_association", "NONE")
+            if kind is EventKind.ISSUE_EDITED:
+                association = _association_of(user["login"], issue)
+            body = issue.get("body") or ""
+        else:
+            kind = {
+                "created": EventKind.COMMENT_CREATED,
+                "edited": EventKind.COMMENT_EDITED,
+            }.get(action or "")
+            comment = payload["comment"]
+            user = comment["user"]
+            association = comment.get("author_association", "NONE")
+            body = comment.get("body") or ""
+        if kind is None:
+            return None
+        return TriggerEvent(
+            kind=kind,
+            actor=user["login"],
+            actor_association=association,
+            actor_is_bot=user.get("type") == "Bot" or user["login"] == self._bot_login,
+            issue_author=issue["user"]["login"],
+            issue_author_association=issue.get("author_association", "NONE"),
+            issue_open=issue.get("state") == "open",
+            is_pull_request="pull_request" in issue,
+            body=body,
+        )
+
+    def _apply_trigger(
+        self, delivery: str, profile: ProjectProfile, number: int, event: TriggerEvent
+    ) -> str:
+        repo = profile.repo
+        now = self._clock()
+        with self.store.transaction():
+            record = self.store.get_issue(repo, number)
+            counters = RateCounters(
+                self.store.count_triggers(repo, event.actor, now - AUTHOR_RATE_WINDOW)
+            )
+            decision = decide(
+                TriggerInput(
+                    event=event,
+                    issue_state=record.state if record else None,
+                    counters=counters,
+                    profile=profile,
+                    mention=self._mention,
+                )
+            )
+            if decision.action is Action.SKIP:
+                self.store.set_state(repo, number, IssueState.SKIPPED, now)
+            elif decision.action is Action.TRIAGE:
+                self.store.set_state(repo, number, IssueState.QUEUED, now)
+                self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, repo, number, delivery, now)
+                if decision.counts_toward_limit:
+                    self.store.log_trigger(repo, event.actor, now, accepted=True)
+            elif decision.action is Action.THROTTLED:
+                self.store.log_trigger(repo, event.actor, now, accepted=False)
+            return self._finish(delivery, f"{decision.action.value}: {decision.reason}")
+
+    # Queue ----------------------------------------------------------------------------
+
+    def run_queue(self) -> None:
+        """Run jobs one at a time; stop early when a job had to go back to the queue."""
+        while (job := self.store.claim()) is not None:
+            try:
+                profile, problem = self._registry.active(job.repo)
+                if profile is None:
+                    now = self._clock()
+                    with self.store.transaction():
+                        self.store.set_state(
+                            job.repo, job.number, IssueState.FAILED, now, last_error=problem
+                        )
+                        self.store.finish_job(job.id, f"failed: {problem}", now)
+                    log.warning("job %s failed: %s", job.id, problem)
+                    continue
+                outcome = self._workflow.run(job, profile)
+            except (GitHubError, httpx.HTTPError) as exc:
+                self.store.requeue_job(job.id, f"GitHub unavailable: {exc}")
+                log.warning("job %s back in queue: %s", job.id, exc)
+                return
+            log.info("job %s %s#%s: %s", job.id, job.repo, job.number, outcome.result)
+            if outcome.requeued:
+                return
+
+
+def _association_of(login: str, issue: dict[str, Any]) -> str:
+    """Association of an issue editor: known only when the editor is the Reporter."""
+    return issue.get("author_association", "NONE") if login == issue["user"]["login"] else "NONE"
+
+
+# Wiring -------------------------------------------------------------------------------
+
+
+def _fake_runner(options: Mapping[str, Any]) -> PhaseRunner:
+    from kibitzbot.testing.fake_runner import FakePhaseRunner
+    from kibitzbot.testing.runner_script import load_runner_script
+
+    return FakePhaseRunner(load_runner_script(Path(options["script"])))
+
+
+RUNNER_FACTORIES: dict[str, Callable[[Mapping[str, Any]], PhaseRunner]] = {
+    "fake": _fake_runner,
+}
+"""Phase runner implementations selectable with ``[runner] kind`` in the config."""
+
+
+def build_orchestrator(
+    config: Config,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    clock: Clock = utc_now,
+) -> Orchestrator:
+    factory = RUNNER_FACTORIES.get(config.runner.kind)
+    if factory is None:
+        raise ValueError(f"unknown runner kind {config.runner.kind!r}")
+    store = Store(config.database)
+    github = GitHubApp(
+        config.github.app_id,
+        config.github.private_key_file.read_text(encoding="utf-8"),
+        api_url=config.github.api_url,
+        transport=transport,
+        clock=clock,
+        installation_lookup=store.installation_for,
+    )
+    return Orchestrator(
+        store,
+        github,
+        ProjectRegistry(config.profiles_dir, github),
+        factory(config.runner.options),
+        shadow_repo=config.shadow.repo,
+        operator=config.shadow.operator,
+        app_slug=config.github.app_slug,
+        clone_pool=config.clone_pool,
+        clock=clock,
+    )
+
+
+class RunLockBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def run_lock(path: Path, *, wait: bool) -> Iterator[None]:
+    """Exclusive lock held by the one process allowed to execute runs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as exc:
+            raise RunLockBusy(str(path)) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def serve(config: Config) -> None:
+    """Run the webhook server and the worker until the process is interrupted."""
+    with run_lock(config.lock_file, wait=False):
+        orchestrator = build_orchestrator(config)
+        recovered = orchestrator.recover()
+        if recovered:
+            log.info("re-queued %d interrupted job(s)", recovered)
+        wake = threading.Event()
+        secret = config.github.webhook_secret_file.read_bytes().strip()
+        receiver = WebhookReceiver(orchestrator.store, secret, utc_now, wake.set)
+        server = make_server(receiver, config.port)
+        http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        http_thread.start()
+        log.info("listening on 127.0.0.1:%d%s", config.port, WEBHOOK_PATH)
+        try:
+            while True:
+                orchestrator.step()
+                wake.wait(config.poll_seconds)
+                wake.clear()
+        finally:
+            server.shutdown()
+            server.server_close()

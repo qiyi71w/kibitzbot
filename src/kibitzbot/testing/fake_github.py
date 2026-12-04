@@ -1,0 +1,289 @@
+"""Fake GitHub REST API for tests: an in-memory App installation with repositories.
+
+``FakeGitHub.transport()`` plugs into ``GitHubApp(transport=...)``; ``serve_http`` exposes
+the same fake over local HTTP for code that only takes a base URL. App JWTs are verified
+against the App's public key and repository calls need an installation token covering
+that repository. Every non-GET repository request is recorded in ``writes``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import httpx
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+DEFAULT_LABELS = (
+    "bug",
+    "documentation",
+    "duplicate",
+    "enhancement",
+    "good first issue",
+    "help wanted",
+    "invalid",
+    "question",
+    "wontfix",
+)
+"""Labels GitHub creates in a new repository."""
+
+
+def generate_app_key() -> tuple[str, str]:
+    """A fresh RSA key pair as PEM strings: ``(private, public)``."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    public = (
+        key.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode()
+    )
+    return private, public
+
+
+@dataclass
+class FakeRepo:
+    full_name: str
+    installation_id: int
+    labels: list[str]
+    head_sha: str
+    issues: dict[int, dict[str, Any]] = field(default_factory=dict)
+    comments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RecordedWrite:
+    method: str
+    path: str
+    body: dict[str, Any] | None
+
+
+class FakeGitHub:
+    def __init__(self, app_id: str, public_key: str) -> None:
+        self.app_id = app_id
+        self._public_key = public_key
+        self.repos: dict[str, FakeRepo] = {}
+        self.writes: list[RecordedWrite] = []
+        self.requests: list[tuple[str, str]] = []
+        self._tokens: dict[str, int] = {}
+        self._ids = iter(range(1000, 10**9))
+        self._lock = threading.Lock()
+
+    # Setup ----------------------------------------------------------------------------
+
+    def add_repo(
+        self,
+        full_name: str,
+        installation_id: int,
+        *,
+        labels: tuple[str, ...] = DEFAULT_LABELS,
+        head_sha: str = "c0ffee" * 10 + "c0ff",
+    ) -> FakeRepo:
+        repo = FakeRepo(full_name, installation_id, list(labels), head_sha)
+        self.repos[full_name.casefold()] = repo
+        return repo
+
+    def add_issue(
+        self,
+        repo: str,
+        number: int,
+        *,
+        title: str,
+        body: str,
+        author: str,
+        association: str = "NONE",
+        state: str = "open",
+    ) -> dict[str, Any]:
+        issue = {
+            "number": number,
+            "title": title,
+            "body": body,
+            "state": state,
+            "user": {"login": author, "type": "User"},
+            "author_association": association,
+            "created_at": "2026-11-30T08:00:00Z",
+        }
+        self.repos[repo.casefold()].issues[number] = issue
+        self.repos[repo.casefold()].comments.setdefault(number, [])
+        return issue
+
+    def add_comment(
+        self, repo: str, number: int, *, author: str, body: str, association: str = "NONE"
+    ) -> dict[str, Any]:
+        comment = {
+            "id": next(self._ids),
+            "user": {"login": author, "type": "User"},
+            "author_association": association,
+            "body": body,
+            "created_at": "2026-11-30T09:00:00Z",
+        }
+        self.repos[repo.casefold()].comments[number].append(comment)
+        return comment
+
+    # Inspection -----------------------------------------------------------------------
+
+    def writes_to(self, repo: str) -> list[RecordedWrite]:
+        prefix = f"/repos/{repo}/".casefold()
+        return [w for w in self.writes if w.path.casefold().startswith(prefix)]
+
+    def issues_of(self, repo: str) -> dict[int, dict[str, Any]]:
+        return self.repos[repo.casefold()].issues
+
+    def comments_of(self, repo: str, number: int) -> list[dict[str, Any]]:
+        return self.repos[repo.casefold()].comments[number]
+
+    # HTTP -----------------------------------------------------------------------------
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        with self._lock:
+            return self._handle(request)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        method, path = request.method, request.url.path
+        self.requests.append((method, path))
+        body = json.loads(request.content) if request.content else None
+        if method != "GET" and path.startswith("/repos/"):
+            self.writes.append(RecordedWrite(method, path, body))
+        auth = request.headers.get("Authorization", "")
+
+        if m := re.fullmatch(r"/app/installations/(\d+)/access_tokens", path):
+            if method != "POST" or not self._valid_jwt(auth):
+                return _status(401)
+            token = f"ghs_fake{next(self._ids)}"
+            self._tokens[token] = int(m.group(1))
+            expires = datetime.now(UTC) + timedelta(hours=1)
+            return httpx.Response(
+                201, json={"token": token, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            )
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)?", path)
+        if not m or m.group(1).casefold() not in self.repos:
+            return _status(404)
+        repo = self.repos[m.group(1).casefold()]
+        rest = m.group(2) or ""
+        if rest == "/installation":
+            if not self._valid_jwt(auth):
+                return _status(401)
+            return httpx.Response(200, json={"id": repo.installation_id})
+        if self._tokens.get(auth.removeprefix("token "), -1) != repo.installation_id:
+            return _status(401)
+        return self._repo_call(repo, method, rest, body, request)
+
+    def _repo_call(
+        self,
+        repo: FakeRepo,
+        method: str,
+        rest: str,
+        body: dict[str, Any] | None,
+        request: httpx.Request,
+    ) -> httpx.Response:
+        if method == "GET" and rest == "":
+            return httpx.Response(200, json={"full_name": repo.full_name, "default_branch": "main"})
+        if method == "GET" and rest == "/commits/main":
+            return httpx.Response(200, json={"sha": repo.head_sha})
+        if method == "GET" and rest == "/labels":
+            return _page(request, [{"name": name} for name in repo.labels])
+        if method == "POST" and rest == "/issues" and body is not None:
+            number = max(repo.issues, default=0) + 1
+            issue = {
+                "number": number,
+                "title": body["title"],
+                "body": body.get("body", ""),
+                "state": "open",
+                "user": {"login": "kibitzbot[bot]", "type": "Bot"},
+                "author_association": "NONE",
+                "created_at": "2026-12-01T00:00:00Z",
+            }
+            repo.issues[number] = issue
+            repo.comments[number] = []
+            return httpx.Response(201, json=issue)
+        if m := re.fullmatch(r"/issues/(\d+)", rest):
+            issue = repo.issues.get(int(m.group(1)))
+            if method == "GET" and issue is not None:
+                return httpx.Response(200, json=issue)
+            return _status(404)
+        if m := re.fullmatch(r"/issues/(\d+)/comments", rest):
+            number = int(m.group(1))
+            if number not in repo.issues:
+                return _status(404)
+            if method == "GET":
+                return _page(request, repo.comments[number])
+            if method == "POST" and body is not None:
+                comment = {
+                    "id": next(self._ids),
+                    "user": {"login": "kibitzbot[bot]", "type": "Bot"},
+                    "author_association": "NONE",
+                    "body": body["body"],
+                    "created_at": "2026-12-01T00:00:00Z",
+                }
+                repo.comments[number].append(comment)
+                return httpx.Response(201, json=comment)
+        return _status(404)
+
+    def _valid_jwt(self, auth: str) -> bool:
+        try:
+            claims = jwt.decode(
+                auth.removeprefix("Bearer "), self._public_key, algorithms=["RS256"]
+            )
+        except jwt.PyJWTError:
+            return False
+        return str(claims.get("iss")) == self.app_id
+
+
+def _status(code: int) -> httpx.Response:
+    return httpx.Response(code, json={"message": "fake GitHub"})
+
+
+def _page(request: httpx.Request, items: list[dict[str, Any]]) -> httpx.Response:
+    per_page = int(request.url.params.get("per_page", 30))
+    page = int(request.url.params.get("page", 1))
+    return httpx.Response(200, json=items[(page - 1) * per_page : page * per_page])
+
+
+@contextmanager
+def serve_http(fake: FakeGitHub) -> Iterator[str]:
+    """Serve ``fake`` on an ephemeral local port; yields its base URL."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def _forward(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            request = httpx.Request(
+                self.command,
+                f"http://fake{self.path}",
+                headers=dict(self.headers.items()),
+                content=self.rfile.read(length),
+            )
+            response = fake.handle(request)
+            self.send_response(response.status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+
+        do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _forward
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()

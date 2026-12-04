@@ -1,0 +1,688 @@
+"""SQLite state: events, installations, issue states, the run queue, runs, writes, Drafts.
+
+Every public method runs in its own transaction unless called inside ``transaction()``,
+which groups several calls into one atomic unit. Connections are per thread, so the
+webhook threads and the worker thread can share one ``Store``.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from kibitzbot.harness import SessionUsage, TokenUsage
+from kibitzbot.phases import AuditStatus, ErrorKind, Phase
+from kibitzbot.workflow_state import IssueState
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    delivery_id TEXT PRIMARY KEY,
+    event TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    handled_at TEXT,
+    outcome TEXT
+);
+CREATE TABLE IF NOT EXISTS installations (
+    repo TEXT PRIMARY KEY COLLATE NOCASE,
+    installation_id INTEGER NOT NULL,
+    account TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issues (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    conversation_id TEXT,
+    cumulative TEXT,
+    no_close INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    lane TEXT NOT NULL,
+    lane_rank INTEGER NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    enqueued_at TEXT NOT NULL,
+    finished_at TEXT,
+    result TEXT
+);
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    model TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    error_kind TEXT,
+    audit TEXT,
+    verdict TEXT,
+    conversation_id TEXT,
+    usage_delta TEXT,
+    exec_log_ref TEXT,
+    note TEXT
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    shadow_repo TEXT NOT NULL COLLATE NOCASE,
+    shadow_number INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number),
+    UNIQUE (shadow_repo, shadow_number)
+);
+CREATE TABLE IF NOT EXISTS draft_posts (
+    id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    job_id INTEGER NOT NULL,
+    shadow_comment_id INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS writes (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    op TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    draft_post_id INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    comment_id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    draft_post_id INTEGER NOT NULL,
+    reviewer TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trigger_log (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    actor TEXT NOT NULL COLLATE NOCASE,
+    at TEXT NOT NULL,
+    accepted INTEGER NOT NULL
+);
+"""
+
+
+class Lane(StrEnum):
+    """Queue lanes; every queued live job runs before any Replay job."""
+
+    LIVE = "live"
+    REPLAY = "replay"
+
+    @property
+    def rank(self) -> int:
+        return 0 if self is Lane.LIVE else 1
+
+
+class JobKind(StrEnum):
+    TRIAGE = "triage"
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+
+
+class ReviewDecision(StrEnum):
+    APPROVE = "approve"
+    WITHDRAW = "withdraw"
+
+
+@dataclass(frozen=True, slots=True)
+class EventRow:
+    delivery_id: str
+    event: str
+    payload: dict[str, Any]
+    received_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IssueRecord:
+    repo: str
+    number: int
+    state: IssueState
+    conversation_id: str | None
+    cumulative: SessionUsage | None
+    no_close: bool
+    last_error: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Job:
+    id: int
+    lane: Lane
+    kind: JobKind
+    repo: str
+    number: int
+    source: str
+    status: JobStatus
+    attempts: int
+    enqueued_at: datetime
+    result: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RunRow:
+    id: int
+    job_id: int
+    phase: Phase
+    error_kind: ErrorKind | None
+    audit: AuditStatus | None
+    verdict: dict[str, Any] | None
+    note: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class DraftRow:
+    repo: str
+    number: int
+    shadow_repo: str
+    shadow_number: int
+    posts: int
+    review: ReviewDecision | None
+    """Latest review of the latest post, ``None`` when it has none."""
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._local = threading.local()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn().executescript(_SCHEMA)
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self._path, isolation_level=None, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._local.conn = conn
+            self._local.depth = 0
+        return conn
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        conn = self._conn()
+        if self._local.depth:
+            self._local.depth += 1
+            try:
+                yield
+            finally:
+                self._local.depth -= 1
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        self._local.depth = 1
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        else:
+            conn.execute("COMMIT")
+        finally:
+            self._local.depth = 0
+
+    def _exec(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
+        with self.transaction():
+            return self._conn().execute(sql, params)
+
+    def _rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        return self._conn().execute(sql, params).fetchall()
+
+    # Events -------------------------------------------------------------------------
+
+    def insert_event(self, delivery_id: str, event: str, payload: str, now: datetime) -> bool:
+        """Persist a delivery; ``False`` when that delivery id was already stored."""
+        cur = self._exec(
+            "INSERT OR IGNORE INTO events (delivery_id, event, payload, received_at)"
+            " VALUES (?, ?, ?, ?)",
+            (delivery_id, event, payload, _ts(now)),
+        )
+        return cur.rowcount == 1
+
+    def pending_events(self) -> list[EventRow]:
+        return [
+            EventRow(r["delivery_id"], r["event"], json.loads(r["payload"]), _dt(r["received_at"]))
+            for r in self._rows(
+                "SELECT * FROM events WHERE handled_at IS NULL ORDER BY received_at, rowid"
+            )
+        ]
+
+    def finish_event(self, delivery_id: str, outcome: str, now: datetime) -> None:
+        self._exec(
+            "UPDATE events SET handled_at = ?, outcome = ? WHERE delivery_id = ?",
+            (_ts(now), outcome, delivery_id),
+        )
+
+    def event_outcome(self, delivery_id: str) -> str | None:
+        rows = self._rows("SELECT outcome FROM events WHERE delivery_id = ?", (delivery_id,))
+        return rows[0]["outcome"] if rows else None
+
+    # Installations ------------------------------------------------------------------
+
+    def set_installation(self, repo: str, installation_id: int, account: str) -> None:
+        self._exec(
+            "INSERT INTO installations (repo, installation_id, account) VALUES (?, ?, ?)"
+            " ON CONFLICT (repo) DO UPDATE SET installation_id = excluded.installation_id,"
+            " account = excluded.account",
+            (repo, installation_id, account),
+        )
+
+    def remove_installation_repo(self, repo: str) -> None:
+        self._exec("DELETE FROM installations WHERE repo = ?", (repo,))
+
+    def remove_installation(self, installation_id: int) -> None:
+        self._exec("DELETE FROM installations WHERE installation_id = ?", (installation_id,))
+
+    def installation_for(self, repo: str) -> int | None:
+        rows = self._rows("SELECT installation_id FROM installations WHERE repo = ?", (repo,))
+        return rows[0]["installation_id"] if rows else None
+
+    def installations(self) -> dict[str, int]:
+        return {
+            r["repo"]: r["installation_id"]
+            for r in self._rows("SELECT * FROM installations ORDER BY repo")
+        }
+
+    # Issues -------------------------------------------------------------------------
+
+    def get_issue(self, repo: str, number: int) -> IssueRecord | None:
+        rows = self._rows("SELECT * FROM issues WHERE repo = ? AND number = ?", (repo, number))
+        return _issue(rows[0]) if rows else None
+
+    def issues(self) -> list[IssueRecord]:
+        return [_issue(r) for r in self._rows("SELECT * FROM issues ORDER BY repo, number")]
+
+    def set_state(
+        self,
+        repo: str,
+        number: int,
+        state: IssueState,
+        now: datetime,
+        *,
+        last_error: str | None = None,
+    ) -> None:
+        self._exec(
+            "INSERT INTO issues (repo, number, state, last_error, updated_at)"
+            " VALUES (?, ?, ?, ?, ?) ON CONFLICT (repo, number) DO UPDATE SET"
+            " state = excluded.state, last_error = excluded.last_error,"
+            " updated_at = excluded.updated_at",
+            (repo, number, state.value, last_error, _ts(now)),
+        )
+
+    def save_session(
+        self, repo: str, number: int, conversation_id: str, cumulative: SessionUsage | None
+    ) -> None:
+        self._exec(
+            "UPDATE issues SET conversation_id = ?, cumulative = ? WHERE repo = ? AND number = ?",
+            (conversation_id, _json(cumulative), repo, number),
+        )
+
+    # Queue --------------------------------------------------------------------------
+
+    def enqueue(
+        self,
+        lane: Lane,
+        kind: JobKind,
+        repo: str,
+        number: int,
+        source: str,
+        now: datetime,
+        *,
+        priority: int = 0,
+    ) -> int:
+        """Queue a job; an unfinished job of the same kind for the issue is reused."""
+        with self.transaction():
+            existing = self._rows(
+                "SELECT id FROM jobs WHERE kind = ? AND repo = ? AND number = ? AND lane = ?"
+                " AND status != ?",
+                (kind.value, repo, number, lane.value, JobStatus.DONE.value),
+            )
+            if existing:
+                return existing[0]["id"]
+            cur = self._conn().execute(
+                "INSERT INTO jobs (lane, lane_rank, priority, kind, repo, number, source,"
+                " status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    lane.value,
+                    lane.rank,
+                    priority,
+                    kind.value,
+                    repo,
+                    number,
+                    source,
+                    JobStatus.QUEUED.value,
+                    _ts(now),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def claim(self) -> Job | None:
+        """Mark the next job running; ``None`` while another job runs or none is queued.
+
+        The queue runs one job at a time across all projects: live before Replay, then
+        lower ``priority`` first, then oldest first.
+        """
+        with self.transaction():
+            if self._rows("SELECT 1 FROM jobs WHERE status = ?", (JobStatus.RUNNING.value,)):
+                return None
+            rows = self._rows(
+                "SELECT * FROM jobs WHERE status = ? ORDER BY lane_rank, priority, id LIMIT 1",
+                (JobStatus.QUEUED.value,),
+            )
+            if not rows:
+                return None
+            job_id = rows[0]["id"]
+            self._conn().execute(
+                "UPDATE jobs SET status = ?, attempts = attempts + 1 WHERE id = ?",
+                (JobStatus.RUNNING.value, job_id),
+            )
+            return self.job(job_id)
+
+    def job(self, job_id: int) -> Job:
+        return _job(self._rows("SELECT * FROM jobs WHERE id = ?", (job_id,))[0])
+
+    def jobs(self, status: JobStatus) -> list[Job]:
+        return [
+            _job(r)
+            for r in self._rows(
+                "SELECT * FROM jobs WHERE status = ? ORDER BY lane_rank, priority, id",
+                (status.value,),
+            )
+        ]
+
+    def finish_job(self, job_id: int, result: str, now: datetime) -> None:
+        self._exec(
+            "UPDATE jobs SET status = ?, result = ?, finished_at = ? WHERE id = ?",
+            (JobStatus.DONE.value, result, _ts(now), job_id),
+        )
+
+    def requeue_job(self, job_id: int, reason: str) -> None:
+        self._exec(
+            "UPDATE jobs SET status = ?, result = ? WHERE id = ?",
+            (JobStatus.QUEUED.value, reason, job_id),
+        )
+
+    def recover(self) -> int:
+        """After a restart: jobs left running go back to the queue. Returns their count."""
+        return self._exec(
+            "UPDATE jobs SET status = ? WHERE status = ?",
+            (JobStatus.QUEUED.value, JobStatus.RUNNING.value),
+        ).rowcount
+
+    # Runs ---------------------------------------------------------------------------
+
+    def start_run(
+        self, job: Job, phase: Phase, model: str | None, conversation_id: str | None, now: datetime
+    ) -> int:
+        cur = self._exec(
+            "INSERT INTO runs (job_id, repo, number, phase, model, conversation_id, started_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (job.id, job.repo, job.number, phase.value, model, conversation_id, _ts(now)),
+        )
+        return int(cur.lastrowid or 0)
+
+    def finish_run(
+        self,
+        run_id: int,
+        now: datetime,
+        *,
+        error_kind: ErrorKind | None,
+        audit: AuditStatus | None,
+        verdict: dict[str, Any] | None,
+        conversation_id: str | None,
+        usage_delta: SessionUsage | None,
+        exec_log_ref: str | None,
+        note: str | None = None,
+    ) -> None:
+        self._exec(
+            "UPDATE runs SET finished_at = ?, error_kind = ?, audit = ?, verdict = ?,"
+            " conversation_id = COALESCE(?, conversation_id), usage_delta = ?,"
+            " exec_log_ref = ?, note = ? WHERE id = ?",
+            (
+                _ts(now),
+                error_kind.value if error_kind else None,
+                audit.value if audit else None,
+                json.dumps(verdict) if verdict is not None else None,
+                conversation_id,
+                _json(usage_delta),
+                exec_log_ref,
+                note,
+                run_id,
+            ),
+        )
+
+    def completed_runs(self, job_id: int) -> dict[Phase, RunRow]:
+        """Phases of the job that already produced a usable Verdict, latest per phase."""
+        rows = self._rows(
+            "SELECT * FROM runs WHERE job_id = ? AND finished_at IS NOT NULL"
+            " AND error_kind IS NULL AND verdict IS NOT NULL ORDER BY id",
+            (job_id,),
+        )
+        return {Phase(r["phase"]): _run(r) for r in rows}
+
+    def runs_for(self, repo: str, number: int) -> list[RunRow]:
+        return [
+            _run(r)
+            for r in self._rows(
+                "SELECT * FROM runs WHERE repo = ? AND number = ? ORDER BY id", (repo, number)
+            )
+        ]
+
+    # Drafts and writes --------------------------------------------------------------
+
+    def draft_for(self, repo: str, number: int) -> tuple[str, int] | None:
+        rows = self._rows(
+            "SELECT shadow_repo, shadow_number FROM drafts WHERE repo = ? AND number = ?",
+            (repo, number),
+        )
+        return (rows[0]["shadow_repo"], rows[0]["shadow_number"]) if rows else None
+
+    def draft_by_shadow(self, shadow_repo: str, shadow_number: int) -> tuple[str, int] | None:
+        rows = self._rows(
+            "SELECT repo, number FROM drafts WHERE shadow_repo = ? AND shadow_number = ?",
+            (shadow_repo, shadow_number),
+        )
+        return (rows[0]["repo"], rows[0]["number"]) if rows else None
+
+    def record_draft_post(
+        self,
+        job: Job,
+        shadow: tuple[str, int],
+        shadow_comment_id: int | None,
+        writes: list[tuple[str, dict[str, Any]]],
+        now: datetime,
+    ) -> int:
+        """Record a Draft post and its drafted writes; the first post creates the Draft."""
+        with self.transaction():
+            self._conn().execute(
+                "INSERT OR IGNORE INTO drafts (repo, number, shadow_repo, shadow_number,"
+                " created_at) VALUES (?, ?, ?, ?, ?)",
+                (job.repo, job.number, shadow[0], shadow[1], _ts(now)),
+            )
+            post_id = int(
+                self._conn()
+                .execute(
+                    "INSERT INTO draft_posts (repo, number, job_id, shadow_comment_id,"
+                    " created_at) VALUES (?, ?, ?, ?, ?)",
+                    (job.repo, job.number, job.id, shadow_comment_id, _ts(now)),
+                )
+                .lastrowid
+                or 0
+            )
+            for op, payload in writes:
+                self._conn().execute(
+                    "INSERT INTO writes (job_id, repo, number, op, payload, disposition,"
+                    " draft_post_id, created_at) VALUES (?, ?, ?, ?, ?, 'drafted', ?, ?)",
+                    (job.id, job.repo, job.number, op, json.dumps(payload), post_id, _ts(now)),
+                )
+            return post_id
+
+    def writes_for(self, repo: str, number: int) -> list[tuple[str, dict[str, Any], str]]:
+        return [
+            (r["op"], json.loads(r["payload"]), r["disposition"])
+            for r in self._rows(
+                "SELECT * FROM writes WHERE repo = ? AND number = ? ORDER BY id", (repo, number)
+            )
+        ]
+
+    def record_review(
+        self,
+        comment_id: int,
+        repo: str,
+        number: int,
+        reviewer: str,
+        decision: ReviewDecision,
+        now: datetime,
+    ) -> bool:
+        """Attach a review to the Draft's latest post; ``False`` if already recorded."""
+        with self.transaction():
+            post = self._rows(
+                "SELECT id FROM draft_posts WHERE repo = ? AND number = ? ORDER BY id DESC LIMIT 1",
+                (repo, number),
+            )
+            if not post:
+                return False
+            cur = self._conn().execute(
+                "INSERT OR IGNORE INTO reviews (comment_id, repo, number, draft_post_id,"
+                " reviewer, decision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (comment_id, repo, number, post[0]["id"], reviewer, decision.value, _ts(now)),
+            )
+            return cur.rowcount == 1
+
+    def drafts(self) -> list[DraftRow]:
+        result = []
+        for r in self._rows("SELECT * FROM drafts ORDER BY created_at, repo, number"):
+            posts = self._rows(
+                "SELECT id FROM draft_posts WHERE repo = ? AND number = ? ORDER BY id",
+                (r["repo"], r["number"]),
+            )
+            review = self._rows(
+                "SELECT decision FROM reviews WHERE draft_post_id = ? ORDER BY created_at DESC,"
+                " comment_id DESC LIMIT 1",
+                (posts[-1]["id"],),
+            )
+            result.append(
+                DraftRow(
+                    r["repo"],
+                    r["number"],
+                    r["shadow_repo"],
+                    r["shadow_number"],
+                    len(posts),
+                    ReviewDecision(review[0]["decision"]) if review else None,
+                )
+            )
+        return result
+
+    # Rate counters ------------------------------------------------------------------
+
+    def count_triggers(self, repo: str, actor: str, since: datetime) -> int:
+        rows = self._rows(
+            "SELECT COUNT(*) AS n FROM trigger_log WHERE repo = ? AND actor = ? AND at > ?"
+            " AND accepted = 1",
+            (repo, actor, _ts(since)),
+        )
+        return int(rows[0]["n"])
+
+    def log_trigger(self, repo: str, actor: str, at: datetime, *, accepted: bool) -> None:
+        self._exec(
+            "INSERT INTO trigger_log (repo, actor, at, accepted) VALUES (?, ?, ?, ?)",
+            (repo, actor, _ts(at), int(accepted)),
+        )
+
+
+def _ts(value: datetime) -> str:
+    if value.tzinfo is None:
+        raise ValueError("timestamps must be timezone-aware")
+    return value.isoformat()
+
+
+def _dt(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _json(usage: SessionUsage | None) -> str | None:
+    return None if usage is None else json.dumps(dataclasses.asdict(usage))
+
+
+def _usage(text: str | None) -> SessionUsage | None:
+    if text is None:
+        return None
+    data = json.loads(text)
+    return SessionUsage(
+        usage=TokenUsage(**data["usage"]),
+        duration_seconds=data["duration_seconds"],
+        num_turns=data["num_turns"],
+    )
+
+
+def _issue(r: sqlite3.Row) -> IssueRecord:
+    return IssueRecord(
+        repo=r["repo"],
+        number=r["number"],
+        state=IssueState(r["state"]),
+        conversation_id=r["conversation_id"],
+        cumulative=_usage(r["cumulative"]),
+        no_close=bool(r["no_close"]),
+        last_error=r["last_error"],
+        updated_at=_dt(r["updated_at"]),
+    )
+
+
+def _job(r: sqlite3.Row) -> Job:
+    return Job(
+        id=r["id"],
+        lane=Lane(r["lane"]),
+        kind=JobKind(r["kind"]),
+        repo=r["repo"],
+        number=r["number"],
+        source=r["source"],
+        status=JobStatus(r["status"]),
+        attempts=r["attempts"],
+        enqueued_at=_dt(r["enqueued_at"]),
+        result=r["result"],
+    )
+
+
+def _run(r: sqlite3.Row) -> RunRow:
+    return RunRow(
+        id=r["id"],
+        job_id=r["job_id"],
+        phase=Phase(r["phase"]),
+        error_kind=ErrorKind(r["error_kind"]) if r["error_kind"] else None,
+        audit=AuditStatus(r["audit"]) if r["audit"] else None,
+        verdict=json.loads(r["verdict"]) if r["verdict"] else None,
+        note=r["note"],
+    )

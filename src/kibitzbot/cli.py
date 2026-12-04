@@ -7,14 +7,44 @@ default: a callable taking the parsed arguments and returning the exit status.
 from __future__ import annotations
 
 import argparse
+import logging
+import os
+import re
+import signal
+import sys
 from collections.abc import Sequence
 from importlib.metadata import version
+from pathlib import Path
+from typing import NoReturn
+
+from kibitzbot.config import Config, ConfigError, load_config
+from kibitzbot.profiles import load_profiles
+from kibitzbot.store import JobStatus, Store
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kibitz", description="Self-hosted issue triage bot.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {version('kibitzbot')}")
-    parser.add_subparsers(dest="command", metavar="<command>")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path(os.environ.get("KIBITZ_CONFIG", "kibitz.toml")),
+        help="service config file (default: $KIBITZ_CONFIG or ./kibitz.toml)",
+    )
+    commands = parser.add_subparsers(dest="command", metavar="<command>")
+
+    serve = commands.add_parser("serve", help="run the webhook server and the run queue")
+    serve.set_defaults(handler=_serve)
+
+    status = commands.add_parser("status", help="show issue states, the queue and profiles")
+    status.set_defaults(handler=_status)
+
+    drafts = commands.add_parser("drafts", help="list Drafts and their review results")
+    drafts.set_defaults(handler=_drafts)
+
+    retry = commands.add_parser("retry", help="queue a triage run for an issue")
+    retry.add_argument("issue", metavar="<owner/name>#<number>")
+    retry.set_defaults(handler=_retry)
     return parser
 
 
@@ -25,4 +55,100 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 2
-    return handler(args)
+    try:
+        return handler(args)
+    except ConfigError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 2
+
+
+def _config(args: argparse.Namespace) -> Config:
+    return load_config(args.config)
+
+
+def _serve(args: argparse.Namespace) -> int:
+    from kibitzbot.service import RunLockBusy, serve
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    config = _config(args)
+    signal.signal(signal.SIGTERM, _interrupt)
+    try:
+        serve(config)
+    except RunLockBusy:
+        print("kibitz: another process is already running the queue", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def _interrupt(signum: int, frame: object) -> NoReturn:
+    raise KeyboardInterrupt
+
+
+def _retry(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+    from kibitzbot.service import RunLockBusy, build_orchestrator, run_lock
+
+    match = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", args.issue)
+    if match is None:
+        print("kibitz: expected <owner/name>#<number>", file=sys.stderr)
+        return 2
+    repo, number = match.group(1), int(match.group(2))
+    config = _config(args)
+    try:
+        orchestrator = build_orchestrator(config)
+        job_id = orchestrator.retry(repo, number)
+    except (ValueError, OSError, GitHubError) as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    try:
+        with run_lock(config.lock_file, wait=False):
+            orchestrator.recover()
+            orchestrator.step()
+    except RunLockBusy:
+        print(f"queued as job {job_id}; the running serve will execute it")
+        return 0
+    record = orchestrator.store.get_issue(repo, number)
+    state = record.state.value if record else "unknown"
+    detail = f" ({record.last_error})" if record and record.last_error else ""
+    print(f"{repo}#{number}: {state}{detail}")
+    draft = orchestrator.store.draft_for(repo, number)
+    if draft:
+        print(f"Draft: {draft[0]}#{draft[1]}")
+    return 0
+
+
+def _status(args: argparse.Namespace) -> int:
+    config = _config(args)
+    store = Store(config.database)
+    loaded = load_profiles(config.profiles_dir)
+    print(f"profiles: {', '.join(sorted(p.repo for p in loaded.profiles.values())) or 'none'}")
+    for error in loaded.errors:
+        print(f"  rejected: {error}")
+    for status in (JobStatus.RUNNING, JobStatus.QUEUED):
+        jobs = store.jobs(status)
+        print(f"{status.value}: {len(jobs)}")
+        for job in jobs:
+            note = f" - {job.result}" if job.result else ""
+            print(f"  job {job.id} {job.lane.value} {job.kind.value} {job.repo}#{job.number}{note}")
+    issues = store.issues()
+    print(f"issues: {len(issues)}")
+    for issue in issues:
+        note = f" - {issue.last_error}" if issue.last_error else ""
+        print(f"  {issue.repo}#{issue.number} {issue.state.value}{note}")
+    return 0
+
+
+def _drafts(args: argparse.Namespace) -> int:
+    store = Store(_config(args).database)
+    drafts = store.drafts()
+    if not drafts:
+        print("no Drafts")
+    for draft in drafts:
+        review = draft.review.value if draft.review else "unreviewed"
+        print(
+            f"{draft.repo}#{draft.number} -> {draft.shadow_repo}#{draft.shadow_number}"
+            f"  posts: {draft.posts}  latest review: {review}"
+        )
+    return 0

@@ -7,7 +7,10 @@ license = "MIT"
 license-files = ["LICENSE", "src/kibitzbot/prompts/ROBOMP-LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx>=0.29.0",
     "jsonschema>=4.26.0",
+    "pyjwt[crypto]>=2.15.1",
+    "pyyaml>=6.0.4",
 ]
 
 [project.scripts]

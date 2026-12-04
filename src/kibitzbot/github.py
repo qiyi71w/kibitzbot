@@ -1,0 +1,177 @@
+"""GitHub REST client acting as the kibitzbot App.
+
+Requests to a repository use that repository's installation token (one hour validity),
+exchanged with an App JWT signed by the App private key. The private key never leaves
+this process. Pass ``transport`` to substitute the network (tests use
+``kibitzbot.testing.fake_github``).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import jwt
+
+from kibitzbot.issue import Issue, IssueComment
+
+_TOKEN_MARGIN = timedelta(minutes=5)
+_PAGE = 100
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class IssueSnapshot:
+    """An issue as fetched for a run: the thread plus the fields the workflow checks."""
+
+    issue: Issue
+    open: bool
+    is_pull_request: bool
+
+
+class GitHubApp:
+    def __init__(
+        self,
+        app_id: str,
+        private_key: str,
+        *,
+        api_url: str = "https://api.github.com",
+        transport: httpx.BaseTransport | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        installation_lookup: Callable[[str], int | None] = lambda repo: None,
+    ) -> None:
+        self._app_id = app_id
+        self._private_key = private_key
+        self._clock = clock
+        self._installation_lookup = installation_lookup
+        self._http = httpx.Client(
+            base_url=api_url,
+            transport=transport,
+            timeout=30.0,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "kibitzbot",
+            },
+        )
+        self._tokens: dict[int, tuple[str, datetime]] = {}
+        self._installations: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        self._http.close()
+
+    # Authentication ----------------------------------------------------------------
+
+    def _app_jwt(self) -> str:
+        now = int(time.time())
+        claims = {"iat": now - 60, "exp": now + 9 * 60, "iss": self._app_id}
+        return jwt.encode(claims, self._private_key, algorithm="RS256")
+
+    def _installation_id(self, repo: str) -> int:
+        key = repo.casefold()
+        if key in self._installations:
+            return self._installations[key]
+        found = self._installation_lookup(repo)
+        if found is None:
+            data = self._request("GET", f"/repos/{repo}/installation", auth=self._app_auth())
+            found = int(data["id"])
+        self._installations[key] = found
+        return found
+
+    def _app_auth(self) -> str:
+        return f"Bearer {self._app_jwt()}"
+
+    def _token(self, repo: str) -> str:
+        installation = self._installation_id(repo)
+        with self._lock:
+            cached = self._tokens.get(installation)
+            if cached and cached[1] - _TOKEN_MARGIN > self._clock():
+                return cached[0]
+            data = self._request(
+                "POST",
+                f"/app/installations/{installation}/access_tokens",
+                auth=self._app_auth(),
+            )
+            expires = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
+            self._tokens[installation] = (data["token"], expires)
+            return data["token"]
+
+    def _request(self, method: str, path: str, *, auth: str, **kwargs: Any) -> Any:
+        response = self._http.request(method, path, headers={"Authorization": auth}, **kwargs)
+        if response.status_code >= 400:
+            raise GitHubError(f"{method} {path}: HTTP {response.status_code}")
+        return response.json() if response.content else None
+
+    def _repo(self, method: str, repo: str, path: str, **kwargs: Any) -> Any:
+        return self._request(
+            method, f"/repos/{repo}{path}", auth=f"token {self._token(repo)}", **kwargs
+        )
+
+    # Reads -------------------------------------------------------------------------
+
+    def labels(self, repo: str) -> list[str]:
+        return [label["name"] for label in self._pages(repo, "/labels")]
+
+    def default_branch_head(self, repo: str) -> str:
+        branch = self._repo("GET", repo, "")["default_branch"]
+        return self._repo("GET", repo, f"/commits/{branch}")["sha"]
+
+    def issue(self, repo: str, number: int) -> IssueSnapshot:
+        data = self._repo("GET", repo, f"/issues/{number}")
+        comments = tuple(
+            IssueComment(
+                id=c["id"],
+                author=c["user"]["login"],
+                author_association=c.get("author_association", "NONE"),
+                body=c.get("body") or "",
+                created_at=_time(c["created_at"]),
+            )
+            for c in self._pages(repo, f"/issues/{number}/comments")
+        )
+        return IssueSnapshot(
+            issue=Issue(
+                number=data["number"],
+                title=data["title"],
+                body=data.get("body") or "",
+                author=data["user"]["login"],
+                created_at=_time(data["created_at"]),
+                comments=comments,
+            ),
+            open=data["state"] == "open",
+            is_pull_request="pull_request" in data,
+        )
+
+    def _pages(self, repo: str, path: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = self._repo("GET", repo, path, params={"per_page": _PAGE, "page": page})
+            items.extend(batch)
+            if len(batch) < _PAGE:
+                return items
+            page += 1
+
+    # Writes (Drafts only go to the shadow repository) -------------------------------
+
+    def create_issue(self, repo: str, title: str, body: str) -> int:
+        return int(
+            self._repo("POST", repo, "/issues", json={"title": title, "body": body})["number"]
+        )
+
+    def create_comment(self, repo: str, number: int, body: str) -> int:
+        return int(
+            self._repo("POST", repo, f"/issues/{number}/comments", json={"body": body})["id"]
+        )
+
+
+def _time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
