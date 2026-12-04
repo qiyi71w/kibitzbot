@@ -13,7 +13,8 @@ import hashlib
 import json
 import re
 import threading
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -99,7 +100,14 @@ class FakeGitHub:
         """Installations whose tokens were revoked (``DELETE /installation/token``)."""
         self.rate_remaining: dict[str, int] | None = None
         """When set: remaining requests per rate-limit resource (``core``, ``graphql``),
-        sent in ``X-RateLimit-*`` headers and counted down per request."""
+        sent in ``X-RateLimit-*`` headers and counted down per request; the reset is a
+        minute after ``rate_clock`` (epoch seconds)."""
+        self.rate_clock: Callable[[], float] = time.time
+        self.graphql_page_size = 100
+        """Nodes per page of every GraphQL connection (GitHub serves at most 100)."""
+        self.graphql_unavailable: set[str] = set()
+        """GraphQL operations (``Thread``, ``ThreadComments``, ``ThreadTimeline``,
+        ``ThreadEdits``, ``CommentEdits``) answered with errors and no data."""
         self._ids = iter(range(1000, 10**9))
         self._lock = threading.Lock()
 
@@ -222,7 +230,7 @@ class FakeGitHub:
                 {
                     "x-ratelimit-resource": resource,
                     "x-ratelimit-remaining": str(self.rate_remaining[resource]),
-                    "x-ratelimit-reset": str(int(datetime.now(UTC).timestamp()) + 60),
+                    "x-ratelimit-reset": str(int(self.rate_clock()) + 60),
                 }
             )
         return response
@@ -276,13 +284,77 @@ class FakeGitHub:
         return installation == repo.installation_id or (repo.public and method == "GET")
 
     def _graphql(self, auth: str, body: dict[str, Any]) -> httpx.Response:
+        """The issue-index queries, told apart by operation name, with every connection
+        (comments, timeline items, edit histories) served ``graphql_page_size`` nodes per
+        page from the ``put_item`` object; cursors are node offsets."""
         variables = body.get("variables") or {}
+        named = re.match(r"\s*query\s+(\w+)", body.get("query") or "")
+        operation = named.group(1) if named else "Thread"
+        if operation in self.graphql_unavailable:
+            return httpx.Response(
+                200, json={"data": None, "errors": [{"message": f"{operation} unavailable"}]}
+            )
+        after = variables.get("after")
+        if operation == "CommentEdits":
+            found = self._comment_node(str(variables.get("id")))
+            if found is not None and not self._may_access(found[0], auth, "GET"):
+                return _status(401)
+            node = None if found is None else {"userContentEdits": self._page(found[1], after)}
+            return httpx.Response(200, json={"data": {"node": node}})
         key = f"{variables.get('owner')}/{variables.get('name')}".casefold()
         repo = self.repos.get(key)
         if repo is None or not self._may_access(repo, auth, "GET"):
             return _status(401)
         thread = repo.threads.get(variables.get("number"))
-        return httpx.Response(200, json={"data": {"repository": {"issueOrPullRequest": thread}}})
+        item: dict[str, Any] | None
+        if thread is None:
+            item = None
+        elif operation == "Thread":
+            item = {**thread}
+            for field_name in ("userContentEdits", "timelineItems"):
+                if field_name in thread:
+                    item[field_name] = self._page(thread[field_name], None)
+            if "comments" in thread:
+                item["comments"] = self._page(thread["comments"], None, self._first_comment_page)
+        elif operation == "ThreadComments":
+            item = {"comments": self._page(thread.get("comments"), after, self._first_comment_page)}
+        elif operation == "ThreadTimeline":
+            item = {"timelineItems": self._page(thread.get("timelineItems"), after)}
+        elif operation == "ThreadEdits":
+            item = {"userContentEdits": self._page(thread.get("userContentEdits"), after)}
+        else:
+            return _status(400)
+        return httpx.Response(200, json={"data": {"repository": {"issueOrPullRequest": item}}})
+
+    def _page(
+        self,
+        connection: dict[str, Any] | None,
+        after: str | None,
+        each: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        nodes = (connection or {}).get("nodes") or []
+        start = int(after) if after else 0
+        end = start + self.graphql_page_size
+        return {
+            "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)},
+            "nodes": [each(n) if each and n else n for n in nodes[start:end]],
+        }
+
+    def _first_comment_page(self, comment: dict[str, Any]) -> dict[str, Any]:
+        node = {**comment, "id": _comment_node_id(comment)}
+        if "userContentEdits" in comment:
+            node["userContentEdits"] = self._page(comment["userContentEdits"], None)
+        return node
+
+    def _comment_node(self, node_id: str) -> tuple[FakeRepo, dict[str, Any] | None] | None:
+        """The repository holding the comment with GraphQL ``id`` ``node_id`` and that
+        comment's edit history."""
+        for repo in self.repos.values():
+            for thread in repo.threads.values():
+                for comment in (thread.get("comments") or {}).get("nodes") or []:
+                    if comment and _comment_node_id(comment) == node_id:
+                        return repo, comment.get("userContentEdits")
+        return None
 
     def _repo_call(
         self,
@@ -442,6 +514,11 @@ def _blob_sha(text: str) -> str:
 
 def _status(code: int) -> httpx.Response:
     return httpx.Response(code, json={"message": "fake GitHub"})
+
+
+def _comment_node_id(comment: dict[str, Any]) -> str:
+    """A comment's GraphQL ``id``: as set in the ``put_item`` object, else derived."""
+    return comment.get("id") or f"IC_{comment['databaseId']}"
 
 
 def _page(request: httpx.Request, items: list[dict[str, Any]]) -> httpx.Response:

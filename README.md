@@ -4,7 +4,7 @@
 
 ## 状态
 
-开发中，尚无可部署的版本。目前已有项目骨架、模块之间的契约、agy 的 Harness adapter，以及服务主链路（webhook 接收、触发策略、运行队列、issue 状态机、评论渲染、按写入阶段执行或转成 Draft 的 GitHub 写入）；真实的运行环境还在实现，所有项目目前都停在 Shadow mode。
+开发中，尚未部署到生产环境。服务主链路已经实现：webhook 接收、触发策略、运行队列、issue 状态机、评论渲染、按写入阶段执行或转成 Draft 的 GitHub 写入，以及 agy 的 Harness adapter。真实的运行环境（本机 Docker 上的 Harness 和 Exec container，驱动真实的 agy）已经能在本机跑通“分类 → 复现 → 核查 → Draft”，首次运行的步骤见[本机端到端运行](docs/development.md#本机端到端运行)。所有项目目前都停在 Shadow mode。
 
 ## 文档
 

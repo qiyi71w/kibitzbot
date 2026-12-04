@@ -31,7 +31,7 @@ from kibitzbot.alerts import Alerter, RecordingAlerter
 from kibitzbot.clone_pool import ClonePool
 from kibitzbot.config import Config, ConfigError
 from kibitzbot.drafts import DraftPublisher, parse_review
-from kibitzbot.github import GitHubApp, GitHubError, NotInstalled
+from kibitzbot.github import GitHubApp, GitHubError, NotInstalled, RateLimited
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS, AgyHarness
 from kibitzbot.heartbeat import Health, KumaAlerter, KumaPush, load_push_url, queue_health
 from kibitzbot.index.query import IssueIndex
@@ -289,11 +289,15 @@ class Orchestrator:
         self._retention.sweep(self.store, now)
 
     def refresh_index(self) -> None:
-        """Fetch the items webhooks marked; on failure they stay marked for the next step."""
+        """Fetch the items webhooks marked; on failure they stay marked for the next step.
+        While the index's GitHub budget is below ``[index] rate_floor`` the refresh is
+        postponed rather than waited for, so queued runs are not held up."""
         if self.index is None:
             return
         try:
             self.index.refresh_marked()
+        except RateLimited as exc:
+            log.info("issue index refresh postponed: %s", exc)
         except (GitHubError, httpx.HTTPError) as exc:
             log.warning("issue index refresh postponed: %s", exc)
 
@@ -353,6 +357,14 @@ class Orchestrator:
         return outcome
 
     def _installation(self, name: str, payload: dict[str, Any]) -> str:
+        outcome = self._record_installation(name, payload)
+        # Both GitHub clients choose each repository's identity again from the new records.
+        self._github.forget_installations()
+        if self.index is not None:
+            self.index.reader.forget_installations()
+        return outcome
+
+    def _record_installation(self, name: str, payload: dict[str, Any]) -> str:
         installation = payload["installation"]
         installation_id = int(installation["id"])
         account = (installation.get("account") or {}).get("login", "")

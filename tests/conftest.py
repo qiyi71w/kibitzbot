@@ -145,6 +145,8 @@ class Env:
     alerter: RecordingAlerter = field(default_factory=RecordingAlerter)
     """Shared by every service ``start`` builds, so alerts survive a restart."""
     orchestrator: Orchestrator | None = None
+    app: GitHubApp | None = None
+    """The GitHub client of the service ``start`` built last."""
     receiver: WebhookReceiver | None = None
     quota: QuotaReader | None = None
     """Quota reader of every service ``start`` builds; ``None`` reads no quota."""
@@ -165,6 +167,7 @@ class Env:
         explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
         alerter: Alerter | None = None,
         retention: RetentionSweeper | None = None,
+        public_read_installation: int | None = None,
     ) -> Orchestrator:
         """A fresh service over the same database, its runner replaying ``script``."""
         store = Store(self.db)
@@ -174,7 +177,9 @@ class Env:
             transport=self.github.transport(),
             clock=self.clock,
             installation_lookup=store.installation_for,
+            public_read_installation=public_read_installation,
         )
+        self.app = app
         self.runner = FakePhaseRunner(script)
         self.orchestrator = Orchestrator(
             store,
