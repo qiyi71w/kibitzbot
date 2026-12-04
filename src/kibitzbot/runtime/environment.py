@@ -586,7 +586,10 @@ class RunEnvironment:
             os.chown(self.mcp_dir, -1, self.config.state_dir.stat().st_gid)
             self.mcp_dir.chmod(0o710)
         socket_dir = self.mcp_dir / "sock"
-        socket_dir.mkdir(mode=0o711)
+        socket_dir.mkdir()
+        # Explicitly: with a shared group the process umask (007) would drop the search bit
+        # the relay container needs.
+        socket_dir.chmod(0o711)
         token = secrets.token_urlsafe(32)
         tools = [
             exec_command_tool(self.exec.runner(), self.exec_record, self.config.exec_limits),

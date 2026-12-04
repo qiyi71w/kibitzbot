@@ -115,9 +115,10 @@ def backend(
     umask = os.umask(0o022)
     if request.param:
         # pytest creates its directories 0700; the daemon user reaches the state through
-        # them by the group, as it reaches the run area's state directory in a deployment.
-        for directory in (tmp_path.parent, tmp_path):
-            directory.chmod(directory.stat().st_mode | 0o050)
+        # them by the group, as it reaches the run area's state directory in a deployment,
+        # and removes the state from tmp_path at the end (Helper.remove).
+        tmp_path.parent.chmod(tmp_path.parent.stat().st_mode | 0o050)
+        tmp_path.chmod(tmp_path.stat().st_mode | 0o070)
         state.mkdir()
         state.chmod(0o2770)
     config = RuntimeConfig(
