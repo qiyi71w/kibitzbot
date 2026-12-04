@@ -185,11 +185,13 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 
 没有 Pull requests 权限时，issues 列表里不出现 pull request，所以对账时按编号逐个抓列表跳过的编号。
 
+GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，索引逐页读到最后一页。编辑历史读不全时，这段文字按“没有编辑历史”处理；关闭和关联事件读不全时，这次抓取失败、条目不写入，留待下一次刷新或对账，不会存一份少了关闭原因或关联的记录。
+
 ### 保持最新
 
-- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。抓取失败时标记保留，下一轮再试。
-- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。
-- 每个条目整体替换，查询不会看到更新到一半的条目。
+- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。抓取失败时标记保留，下一轮再试。索引的 GitHub 额度低于 `[index] rate_floor` 时，这次刷新直接推迟（标记保留），不等额度重置，队列里的运行照常开始。
+- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。对账在自己的线程（或命令行）里运行，额度低于 `rate_floor` 时在原地等到重置再继续，不影响处理队列的线程。
+- 每个条目整体替换，查询不会看到更新到一半的条目。每条记录带着它的 REST 数据读取的时间；读取更早（或 `updated_at` 更早）的记录不会覆盖已存的记录，所以对账用较早读出的 issues 列表时，不会盖掉 webhook 刷新写入的新内容。
 
 ### 截断时间点
 
@@ -217,7 +219,7 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 
 评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（只留对 Reporter 的 @、去掉图片和仓库外链接、截断到配置的长度）。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
 
-所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。App 没有安装的公开仓库（例如只做 Replay 的项目），用 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据，写操作在发请求前就被拒绝；没有配置时这类仓库读不了（fail closed）。服务、issue 索引和接入命令都经 `kibitzbot.github.GitHubApp` 这一个入口做这个选择，见[运维](operations.md#没有安装-app-的公开仓库)。
+所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。App 没有安装的公开仓库（例如只做 Replay 的项目），用 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据，写操作在发请求前就被拒绝；没有配置时这类仓库读不了（fail closed）。服务、issue 索引和接入命令都经 `kibitzbot.github.GitHubApp` 这一个入口做这个选择，见[运维](operations.md#没有安装-app-的公开仓库)。选择结果按仓库缓存；收到安装事件（`installation`、`installation_repositories`）后，服务的各个 GitHub client 都丢掉缓存，下一次读、写和 clone 认证按新的安装关系重新选择。
 
 ## 状态存储
 

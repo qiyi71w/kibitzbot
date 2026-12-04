@@ -89,7 +89,7 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 `serve` 为每个有 profile 的仓库维护一份 issue 索引：启动时对账一次（第一次是回填全部历史），之后每 `reconcile_hours` 一次；webhook 到达时单独刷新对应的 issue。原理见[架构](architecture.md#issue-索引)。
 
 - **回填**：也可以手动执行 `kibitz index sync <owner/name>`。输出抓取的条目数、用时和按额度类别（`core`、`graphql`）统计的请求数。每个条目大约需要一次 timeline 请求和一次 GraphQL 请求，App 看不到的 pull request 另加一次单条请求。`--full` 重新走一遍全部历史，顺带删除已删除或转走的条目。命令结束时撤销它用过的安装 token。
-- **额度**：索引读取与 App 的其他用途共用 GitHub 额度。任何一个响应报告的剩余额度（`core` 或 `graphql`）低于 `rate_floor`（默认 1000）时，读取暂停到该额度重置，日志有一条 `WARNING`。
+- **额度**：索引读取与 App 的其他用途共用 GitHub 额度。任何一个索引读取的响应报告的剩余额度（`core` 或 `graphql`）低于 `rate_floor`（默认 1000）时，该类额度重置之前索引不再发出这类请求，日志有一条 `WARNING`：webhook 触发的单条刷新推迟到重置之后（待刷新标记保留），对账和 `kibitz index sync` 等到重置再继续。分诊运行使用的 GitHub 请求不受这条下限限制，排队的运行照常开始。
 - **查看**：`kibitz index search` 和 `kibitz index show` 输出与 MCP 工具相同的内容。`--before <n>` 把截断设在第 n 号 issue 的创建时间，也就是它在 Replay 里看到的样子；`--as-of <时间>` 指定任意截断时间（带时区）。
 
 ## Project profile 的核对

@@ -1,7 +1,8 @@
 """SQLite storage of the issue index, in the Orchestrator's state database.
 
 Each item is one row holding its whole record (current values and history), replaced
-atomically when the item is fetched again, so a query never sees half an update. Besides
+atomically when the item is fetched again, so a query never sees half an update; a record
+read before the stored one (or with an earlier ``updated_at``) does not replace it. Besides
 the items: per-repository sync state (when the history was last backfilled and
 reconciled) and the items webhooks marked for a refresh.
 """
@@ -88,9 +89,21 @@ class IndexStore:
     # Items ------------------------------------------------------------------------------
 
     def put(self, record: ItemRecord) -> None:
-        """Store ``record``, replacing the item's previous record; clears its refresh mark
-        when the mark is older than this fetch."""
+        """Store ``record`` unless the stored record of the item is newer: read later, or
+        with a later ``updated_at``. Clears the item's refresh mark when the mark is older
+        than this fetch."""
         with self._transaction() as conn:
+            self._clear_mark(conn, record.repo, record.number, record.fetched_at)
+            row = conn.execute(
+                "SELECT fetched_at, json_extract(record, '$.updated_at') AS updated_at "
+                "FROM index_items WHERE repo = ? AND number = ?",
+                (record.repo, record.number),
+            ).fetchone()
+            if row is not None and (
+                datetime.fromisoformat(row["fetched_at"]) > record.fetched_at
+                or datetime.fromisoformat(row["updated_at"]) > record.updated_at
+            ):
+                return
             conn.execute(
                 "INSERT OR REPLACE INTO index_items VALUES (?, ?, ?, ?, ?)",
                 (
@@ -101,7 +114,6 @@ class IndexStore:
                     record.fetched_at.isoformat(),
                 ),
             )
-            self._clear_mark(conn, record.repo, record.number, record.fetched_at)
 
     def delete(self, repo: str, number: int, fetched_at: datetime) -> None:
         """The item no longer exists (deleted or transferred)."""
