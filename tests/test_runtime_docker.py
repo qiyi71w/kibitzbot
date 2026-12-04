@@ -28,10 +28,10 @@ from kibitzbot.phases import AuditStatus, Phase
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.runner import SessionRef
 from kibitzbot.runtime.docker import Docker
-from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig, session_key
+from kibitzbot.runtime.environment import DockerBackend, RunEnvironment, RuntimeConfig, session_key
 from kibitzbot.runtime.execution import read_records
 from kibitzbot.runtime.images import PREFIX_LABEL
-from kibitzbot.runtime.phase_runner import ContainerPhaseRunner
+from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RunSpec
 from kibitzbot.service import runtime_config
 from kibitzbot.store import Store
 from kibitzbot.testing import local_e2e
@@ -71,6 +71,13 @@ class FakeHarnessBackend(DockerBackend):
     def __init__(self, config: RuntimeConfig, harness_image: str) -> None:
         super().__init__(config)
         self._harness_image = harness_image
+        self.mcp_dirs: list[Path | None] = []
+        """Host directory of each opened run's MCP socket."""
+
+    def open(self, spec: RunSpec) -> RunEnvironment:
+        environment = super().open(spec)
+        self.mcp_dirs.append(environment.mcp_dir)
+        return environment
 
 
 def _remove_instance(backend: DockerBackend) -> None:
@@ -207,11 +214,23 @@ def test_fingerprint_of_an_empty_store_leaves_it_installable(
     assert stored == ["antigravity-oauth-token", "credential-user-scope"]
 
 
-def test_runs_under_a_state_directory_too_long_for_a_socket_path(
-    tmp_path: Path, source: tuple[Path, str], fake_harness_image: str
+@pytest.mark.parametrize("too_long", ["state_dir", "TMPDIR"])
+def test_runs_when_the_state_directory_or_tmpdir_is_too_long_for_a_socket_path(
+    tmp_path: Path,
+    source: tuple[Path, str],
+    fake_harness_image: str,
+    monkeypatch: pytest.MonkeyPatch,
+    too_long: str,
 ) -> None:
     repo, commit = source
-    state = tmp_path / ("state-" + "x" * 100)
+    long_name = "x" * 100
+    state = tmp_path / (f"state-{long_name}" if too_long == "state_dir" else "state")
+    if too_long == "TMPDIR":
+        tmpdir = tmp_path / f"tmp-{long_name}"
+        tmpdir.mkdir()
+        monkeypatch.setenv("TMPDIR", str(tmpdir))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        assert tempfile.gettempdir() == str(tmpdir)
     prefix = f"kbtest{secrets.token_hex(3)}"
     backend = FakeHarnessBackend(
         RuntimeConfig(state_dir=state, profiles_dir=tmp_path, prefix=prefix), fake_harness_image
@@ -227,13 +246,14 @@ def test_runs_under_a_state_directory_too_long_for_a_socket_path(
             print_timeouts=DEFAULT_PRINT_TIMEOUTS,
         )
         ctx = RunContext.replay(PROFILE.repo, commit, datetime.now(UTC), repo)
-        sockets = Path(tempfile.gettempdir())
-        before = set(sockets.glob("kibitz-mcp-*"))
 
         outcome = runner.run(ctx, ISSUE, Phase.CLASSIFICATION, PROFILE, SessionRef())
 
-        assert set(sockets.glob("kibitz-mcp-*")) <= before
         assert outcome.error_kind is None, outcome
+        # Only this run's own socket directory: other runs may share its parent.
+        [socket_dir] = backend.mcp_dirs
+        assert socket_dir is not None
+        assert not socket_dir.exists()
         assert outcome.exec_log_ref is not None
         record_dir = Path(outcome.exec_log_ref).parent
         assert record_dir.parent == backend.layout.records

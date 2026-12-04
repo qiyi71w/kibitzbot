@@ -20,7 +20,7 @@ from kibitzbot.config import ConfigError, RunnerConfig, load_config
 from kibitzbot.issue import ChangeKind
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.retention import RetentionSweeper
-from kibitzbot.service import container_runner, retention_sweeper
+from kibitzbot.service import container_runner, retention_sweeper, runtime_config
 from kibitzbot.store import FollowUpStatus, JobKind, JobStatus, Lane
 from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
 from kibitzbot.testing.fake_runner import (
@@ -657,3 +657,26 @@ def test_retention_sweeps_the_container_runners_state_directory(env: Env) -> Non
     assert retention_sweeper(config, env.runner) is None
     with pytest.raises(ConfigError, match="state_dir"):
         load_config(write_config(env, "http://127.0.0.1:9", extra='[retention]\nstate_dir = "x"\n'))
+
+
+def _container_config(env: Env, prefix: str | None) -> Path:
+    config = write_config(env, "http://127.0.0.1:9")
+    runner = 'kind = "container"\nstate_dir = "run-state"\n'
+    if prefix is not None:
+        runner += f'prefix = "{prefix}"\n'
+    text = config.read_text().replace('kind = "fake"\nscript = "script.yaml"\n', runner)
+    config.write_text(text)
+    return config
+
+
+@pytest.mark.parametrize("prefix", ["KibitzQA", "kibitz_QA", "-kb", "kb.", "kb..qa", "kb/qa", ""])
+def test_a_prefix_that_is_no_docker_image_name_is_refused_on_load(env: Env, prefix: str) -> None:
+    with pytest.raises(ConfigError, match="runner: 'prefix'"):
+        load_config(_container_config(env, prefix))
+
+
+@pytest.mark.parametrize(("prefix", "expected"), [(None, "kibitz"), ("kb-qa.2_x", "kb-qa.2_x")])
+def test_a_lowercase_prefix_loads(env: Env, prefix: str | None, expected: str) -> None:
+    config = load_config(_container_config(env, prefix))
+
+    assert runtime_config(config).prefix == expected

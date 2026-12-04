@@ -187,17 +187,14 @@ class DraftPublisher:
             return (self.shadow_repo, shadow_number), None
         return existing, self._github.create_comment(existing[0], existing[1], body)
 
-    def find(self, repo: str, number: int) -> tuple[tuple[str, int], str] | None:
-        """The issue's Draft issue as the shadow repository has it, found by its title, and
-        its body; the oldest one if there are several. For recovery when the Draft issue
-        may have been opened without kibitzbot recording it."""
+    def find(self, repo: str, number: int) -> tuple[str, int] | None:
+        """The issue's Draft issue as the shadow repository has it, found by its title; the
+        oldest one if there are several. For recovery when the Draft issue may have been
+        opened without kibitzbot recording it."""
         title = draft_title(repo, number)
         found = [
-            issue
+            int(issue["number"])
             for issue in read_pages(self._github, self.shadow_repo, "/issues", {"state": "all"})
             if issue["title"] == title and "pull_request" not in issue
         ]
-        if not found:
-            return None
-        first = min(found, key=lambda issue: issue["number"])
-        return (self.shadow_repo, int(first["number"])), first.get("body") or ""
+        return (self.shadow_repo, min(found)) if found else None

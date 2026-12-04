@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS draft_openings (
     started_at TEXT NOT NULL,
     PRIMARY KEY (repo, number)
 );
+CREATE TABLE IF NOT EXISTS close_attempts (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
 CREATE TABLE IF NOT EXISTS draft_posts (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL COLLATE NOCASE,
@@ -223,6 +229,11 @@ _JOB_COLUMNS = {
     "pinned_commit": "TEXT",
 }
 """Job columns added after the first release, added to older databases on open."""
+
+_RUN_COLUMNS = {
+    "discarded_at": "TEXT",
+}
+"""Run columns added after the first release, added to older databases on open."""
 
 _REPLAY_SAMPLE_COLUMNS = {"pr_commits": "TEXT"}
 """Replay sample columns added after the first release, added to older databases on open."""
@@ -460,6 +471,7 @@ class Store:
         for table, added in (
             ("jobs", _JOB_COLUMNS),
             ("issues", _ISSUE_COLUMNS),
+            ("runs", _RUN_COLUMNS),
             ("replay_samples", _REPLAY_SAMPLE_COLUMNS),
         ):
             columns = {r["name"] for r in self._conn().execute(f"PRAGMA table_info({table})")}
@@ -847,13 +859,23 @@ class Store:
         )
 
     def completed_runs(self, job_id: int) -> dict[Phase, RunRow]:
-        """Phases of the job that already produced a usable Verdict, latest per phase."""
+        """Phases of the job that already produced a usable Verdict, latest per phase;
+        runs ``discard_runs`` set aside do not count."""
         rows = self._rows(
             "SELECT * FROM runs WHERE job_id = ? AND finished_at IS NOT NULL"
-            " AND error_kind IS NULL AND verdict IS NOT NULL ORDER BY id",
+            " AND error_kind IS NULL AND verdict IS NOT NULL AND discarded_at IS NULL"
+            " ORDER BY id",
             (job_id,),
         )
         return {Phase(r["phase"]): _run(r) for r in rows}
+
+    def discard_runs(self, job_id: int, now: datetime) -> None:
+        """Set the job's runs so far aside: its next run starts again at the first phase.
+        They stay recorded."""
+        self._exec(
+            "UPDATE runs SET discarded_at = ? WHERE job_id = ? AND discarded_at IS NULL",
+            (_ts(now), job_id),
+        )
 
     def run_count(self, job_id: int) -> int:
         """Phase runs started for the job so far."""
@@ -976,13 +998,28 @@ class Store:
         )
         return {r["op"] for r in rows}
 
+    def start_close(self, repo: str, number: int, now: datetime) -> None:
+        """Note that kibitzbot is about to close the issue: until ``settle_close`` clears
+        the note, GitHub may have closed it without kibitzbot learning so."""
+        self._exec(
+            "INSERT OR IGNORE INTO close_attempts (repo, number, started_at) VALUES (?, ?, ?)",
+            (repo, number, _ts(now)),
+        )
+
+    def settle_close(self, repo: str, number: int) -> None:
+        """The close ``start_close`` noted has a known outcome: recorded as executed, or
+        refused by GitHub."""
+        self._exec("DELETE FROM close_attempts WHERE repo = ? AND number = ?", (repo, number))
+
     def bot_closed(self, repo: str, number: int) -> bool:
-        """Whether kibitzbot has ever closed the issue."""
+        """Whether kibitzbot has ever closed the issue, or may have: a close it sent with no
+        known outcome counts."""
         return bool(
             self._rows(
                 "SELECT 1 FROM writes WHERE repo = ? AND number = ? AND op = 'close'"
-                " AND disposition = ?",
-                (repo, number, WriteDisposition.EXECUTED.value),
+                " AND disposition = ?"
+                " UNION ALL SELECT 1 FROM close_attempts WHERE repo = ? AND number = ?",
+                (repo, number, WriteDisposition.EXECUTED.value, repo, number),
             )
         )
 

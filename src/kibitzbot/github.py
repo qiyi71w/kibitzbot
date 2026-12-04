@@ -181,6 +181,7 @@ class GitHubApp:
         found = self._installation_lookup(repo)
         read_only = False
         if found is None:
+            self._hold_back("core")  # the lookup is a core request
             try:
                 data = self._request("GET", f"/repos/{repo}/installation", auth=self._app_auth())
             except GitHubError as exc:
@@ -253,8 +254,8 @@ class GitHubApp:
             raise RateLimited(resource, wait)
 
     def _repo(self, method: str, repo: str, path: str, **kwargs: Any) -> Any:
-        access = self._access(repo)
-        self._hold_back("core")
+        access = self._access(repo)  # checks the floor before any installation lookup
+        self._hold_back("core")  # and again: the lookup's reply may have crossed it
         if method != "GET" and access.read_only:
             raise GitHubError(f"{method} /repos/{repo}{path}: {repo} is read-only for kibitzbot")
         token = self._token(access.installation)
@@ -277,8 +278,8 @@ class GitHubApp:
     ) -> Mapping[str, Any] | None:
         """A read-only GraphQL query with the token that reads ``repo``: the whole response,
         whose ``errors`` may accompany partial ``data``."""
-        access = self._access(repo)
         self._hold_back("graphql")
+        access = self._access(repo)
         return self._request(
             "POST",
             "/graphql",

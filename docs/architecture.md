@@ -94,7 +94,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 
 ## clone 池
 
-live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
+live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。由还不固定提交的旧版本开始、已有完成阶段却没有固定提交的任务，续跑时从头开始：已完成的阶段作废，会话清掉，重新 fetch 后在新会话里从第一个阶段跑起。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
 
 fetch 的远端由配置项 `clone_remote` 决定，默认 `https://github.com/{repo}.git`；测试和本机端到端运行把它指向本地的 bare repo。App 安装覆盖的仓库用安装 token 认证：token 只通过这一次 git 进程的环境变量（`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` 设置 `http.extraHeader`）交给 git，不写进 clone 的配置、remote URL、命令行参数或日志；App 未安装的公开仓库不带凭据读取。git 不读宿主的全局和系统配置。clone 池本身不挂进任何容器，容器只拿到从它 clone 出来、不带 remote 的 worktree，所以 token 和远端地址都不会进入运行环境。
 
@@ -133,7 +133,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 - **镜像**：profile 的 `exec_image` 指向 `profiles/images/` 下的一个目录时，从该目录构建（标签带定义内容的哈希），目录里的 `egress.txt` 列出 Exec container 可以经代理访问的主机；否则把它当作镜像引用直接使用，不开放任何出网。第一个镜像是 `profiles/images/lizzieyzy-next/`（Java 21、Maven、Xvfb、CJK 字体，可多架构构建），Maven 经 `egress-proxy:3128` 解析依赖，本地仓库放在共享缓存里。镜像需要提供 `bash` 和 coreutils 的 `timeout`，uid 10001 的 HOME 要可写（运行时设为 `/tmp`）。
 - **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs。没有凭据、没有 Harness 的 HOME。
-- **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在系统临时目录下一个只有 Orchestrator 用户可进入的短路径目录里，只把放 socket 的那一层挂进中继容器；运行结束即删除，这样状态目录再长，socket 地址也不会超过 `AF_UNIX` 的长度上限）；Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
+- **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在固定的 `/tmp` 下一个只有 Orchestrator 用户可进入的目录里，只把放 socket 的那一层挂进中继容器；运行结束即删除。父目录固定且很短，不随状态目录或 `TMPDIR` 变化，所以两者再长，socket 地址也不会超过 `AF_UNIX` 的长度上限；万一完整路径超限，启动 MCP 服务时就明确报错）；运行记录仍写在状态目录里。Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
 - **返回给 agent 的输出有上限，执行记录完整保存**：MCP 服务对每个工具返回给 agent 的结果统一设上限，按 UTF-8 计 4000 字节；超出时只返回开头和结尾，中间注明省略的字节数，`structuredContent` 放不下时不返回。返回的内容从工具自己保存的文本（对 `exec_command` 就是执行记录里的那份）截取，agent 看到的每一行都在执行记录里，复现核查因此不受影响。原因：agy 1.5.23 会把过长的工具结果换成预览，再让 agent 去读 agy HOME 里的完整输出文件，而 settings 禁止读那个目录，这次读取会让整个阶段按 Soft denial 作废。实测约 6.6 KB 的结果原样到达、约 16 KB 的被换成预览；agy 按字符、字节还是 token 计数未确认，4000 字节在多字节文字下也留有余量。
@@ -144,7 +144,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 - 建 worktree、构建镜像、启动容器或 MCP 服务失败，记为 `runtime_error`；关闭运行环境或删除运行目录失败（例如 Docker 中途不可用）也不会让 runner 抛出异常：失败写进运行摘要（`run.json` 的 `cleanup_errors`，删不掉的运行目录记在 `left_behind`，留待以后清理），阶段本来没有失败时记为 `runtime_error`，服务继续处理下一个任务；agy 自身的失败照 `PhaseResult.error_kind`；MCP 执行工具不可用记为 `harness_error`。
 - Soft denial 判定在四条依据之外还有两条：任何运行出现子代理步骤（`step_type=subagent`），或者 Replay 运行出现 `search_web` 步骤，该阶段都按 `soft_denied` 作废。第 4 条“命令类步骤 `DONE` 但没有 output”同样适用于 MCP 执行工具（`mcp_<server>_exec_command`）。live 运行的 `search_web` 查询记进运行记录。
-- **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者被执行记录里某条能显示文件内容的命令读过（如 `cat`、`sed -n`、`head`、`grep`、`git show`）。命令按管道和命令列表拆开逐段判断；只列举或查看元数据的命令（`ls`、`find`、`stat`、`test`、`file`、`wc` 等，清单见 `kibitzbot.runtime.audit.LISTING_COMMANDS`）提到这个文件不算读过。结论写进 `PhaseOutcome.audit`。
+- **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者被执行记录里某条能显示文件内容的命令读过（如 `cat`、`sed -n`、`head`、`grep`、`git show`）。执行记录只有成功（退出码 0、没有超时）且有标准输出时才算数。命令按管道和命令列表拆开逐段判断；只列举或查看元数据的命令（`ls`、`find`、`stat`、`test`、`file`、`wc` 等，清单见 `kibitzbot.runtime.audit.LISTING_COMMANDS`）提到这个文件不算读过。`git` 只认能输出内容的形式：`show`、`blame`、`grep`、`cat-file -p`；`log` 要带 `-p`／`--patch`／`-L`，`diff` 不能只要文件名或统计（`--name-only`、`--name-status`、`--stat`、`--numstat`、`--shortstat` 等）。`git log -- <文件>`、`git diff --name-only` 这类只查名称或历史的命令不算读过。结论写进 `PhaseOutcome.audit`。
 
 ### 复现核查
 
@@ -185,12 +185,12 @@ Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出�
 
 没有 Pull requests 权限时，issues 列表里不出现 pull request，所以对账时按编号逐个抓列表跳过的编号。
 
-GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，索引逐页读到最后一页。编辑历史读不全时，这段文字按“没有编辑历史”处理；关闭和关联事件读不全时，这次抓取失败、条目不写入，留待下一次刷新或对账，不会存一份少了关闭原因或关联的记录。
+GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，索引逐页读到最后一页。编辑历史读不全时，这段文字按“没有编辑历史”处理；关闭和关联事件读不全时，或者条目的第一个 GraphQL 查询只返回错误、没有数据时，这次抓取失败、条目不写入，已存的记录保持原样，留待下一次刷新或对账，不会存一份少了关闭原因或关联的记录。GraphQL 正常应答、只是没有这个条目的数据时，文字仍按“没有编辑历史”处理。
 
 ### 保持最新
 
-- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。抓取失败时标记保留，下一轮再试。索引的 GitHub 额度低于 `[index] rate_floor` 时，这次刷新直接推迟（标记保留），不等额度重置，队列里的运行照常开始。
-- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。对账在自己的线程（或命令行）里运行，额度低于 `rate_floor` 时在原地等到重置再继续，不影响处理队列的线程。
+- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。某个条目抓取失败时只保留它自己的标记，下一轮再试，其余条目照常刷新。索引的 GitHub 额度低于 `[index] rate_floor` 时，这一轮刷新整体推迟（标记保留），不等额度重置，也不再发出这类请求（包括查询仓库安装关系的请求），队列里的运行照常开始。
+- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。单个条目抓取失败时，对账记一条 `WARNING`、把它标记为待刷新，然后继续处理其他条目。对账在自己的线程（或命令行）里运行，额度低于 `rate_floor` 时在原地等到重置再继续，不影响处理队列的线程。
 - 每个条目整体替换，查询不会看到更新到一半的条目。每条记录带着它的 REST 数据读取的时间；读取更早（或 `updated_at` 更早）的记录不会覆盖已存的记录，所以对账用较早读出的 issues 列表时，不会盖掉 webhook 刷新写入的新内容。
 
 ### 截断时间点

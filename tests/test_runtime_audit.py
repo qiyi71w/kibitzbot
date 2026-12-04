@@ -30,8 +30,17 @@ def _read(path: str, state: str = "DONE") -> dict[str, Any]:
     }
 
 
-def _exec(command: str, cwd: str = ".") -> ExecRecord:
-    return ExecRecord(command, cwd, 0, False, "", "", 0.1, "2026-12-03T00:00:00+00:00")
+def _exec(
+    command: str,
+    cwd: str = ".",
+    *,
+    exit_code: int | None = 0,
+    stdout: str = "class WinRegistry {}\n",
+    stderr: str = "",
+) -> ExecRecord:
+    return ExecRecord(
+        command, cwd, exit_code, exit_code is None, stdout, stderr, 0.1, "2026-12-03T00:00:00+00:00"
+    )
 
 
 @pytest.fixture
@@ -60,6 +69,12 @@ def test_passes_when_every_ref_exists_and_was_read(worktree: Path) -> None:
         "grep -n write src/app/WinRegistry.java",
         "ls src/app && cat src/app/WinRegistry.java",
         "git show HEAD:src/app/WinRegistry.java | head -40",
+        "git -C . blame src/app/WinRegistry.java",
+        "git grep -n write -- src/app/WinRegistry.java",
+        "git cat-file -p HEAD:src/app/WinRegistry.java",
+        "git log -p -- src/app/WinRegistry.java",
+        "git log -L 1,5:src/app/WinRegistry.java",
+        "git diff HEAD~1 -- src/app/WinRegistry.java",
     ],
 )
 def test_a_command_reading_the_file_counts_as_reading_it(worktree: Path, command: str) -> None:
@@ -77,6 +92,13 @@ def test_a_command_reading_the_file_counts_as_reading_it(worktree: Path, command
         "stat src/app/WinRegistry.java",
         "test -f src/app/WinRegistry.java && echo present",
         "find src/app/WinRegistry.java -newer src/app/Store.java",
+        "git log -- src/app/WinRegistry.java",
+        "git log --oneline --stat -- src/app/WinRegistry.java",
+        "git diff --name-only -- src/app/WinRegistry.java",
+        "git diff --stat HEAD~1 -- src/app/WinRegistry.java",
+        "git cat-file -t HEAD:src/app/WinRegistry.java",
+        "git grep -l write -- src/app/WinRegistry.java",
+        "git rev-parse HEAD:src/app/WinRegistry.java",
         "wc -l src/app/WinRegistry.java",
     ],
 )
@@ -86,6 +108,26 @@ def test_listing_or_inspecting_the_file_does_not_count_as_reading_it(
     result = static_evidence_audit(
         VERDICT, worktree, [_read("/work/src/app/Store.java")], [_exec(command)]
     )
+
+    assert result.status is AuditStatus.FAILED
+    assert result.problems == (
+        "code ref 'src/app/WinRegistry.java#write' was not read in this phase",
+    )
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _exec("cat src/app/WinRegistry.java", exit_code=1, stdout="", stderr="cat: denied"),
+        _exec("cat src/app/WinRegistry.java | head", exit_code=None, stdout=""),
+        _exec("grep -n nothing src/app/WinRegistry.java", exit_code=1, stdout=""),
+        _exec("git diff -- src/app/WinRegistry.java", stdout=""),
+    ],
+)
+def test_a_record_that_failed_or_showed_nothing_does_not_count_as_reading(
+    worktree: Path, record: ExecRecord
+) -> None:
+    result = static_evidence_audit(VERDICT, worktree, [_read("/work/src/app/Store.java")], [record])
 
     assert result.status is AuditStatus.FAILED
     assert result.problems == (

@@ -48,6 +48,9 @@ Observed with agy 1.5.23 on ASCII output: a result agy rendered as 6,615 bytes r
 agent whole, results of 16,143 bytes were replaced by a 10,237-character preview. Whether
 agy counts characters, bytes or tokens is not known; 4,000 bytes stays under the observed
 limit even when every character takes three bytes or counts as a token of its own."""
+MAX_SOCKET_PATH = 107
+"""Bytes of a Unix socket path that fit its address (``sun_path`` holds 108 on Linux, with
+the terminating NUL)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +97,11 @@ class McpServer:
         tools: Sequence[McpTool],
         response_cap: int = RESPONSE_CAP,
     ) -> None:
+        if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH:
+            raise ValueError(
+                f"MCP socket path is too long for a Unix socket address "
+                f"({len(os.fsencode(socket_path))} > {MAX_SOCKET_PATH} bytes): {socket_path}"
+            )
         self._response_cap = response_cap
         self.run_id = run_id
         self.endpoint_path = f"/mcp/{run_id}"

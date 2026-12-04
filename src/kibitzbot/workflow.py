@@ -24,7 +24,9 @@ Verdict on it ends ``reported`` and its close is refused.
 A job's first run (triage or Follow-up) fetches the default branch into the repository's
 clone in the clone pool and pins the job to the fetched commit. A job resumed after a
 re-queue or a restart keeps that commit without fetching, so all of its phases look at the
-same code; if the commit is no longer in the clone the job fails like a failed fetch.
+same code; if the commit is no longer in the clone the job fails like a failed fetch. A
+job with finished phases but no pinned commit (begun by a release that did not pin) starts
+over in a new conversation, so no Verdict is paired with one from another commit.
 
 Follow-up (a job of kind ``follow_up``, released from a merge window on a ``reported`` or
 ``needs-info`` issue) continues the issue's conversation with the batch's changes and
@@ -178,6 +180,13 @@ class TriageWorkflow:
         self._watch = failure_watch
 
     def run(self, job: Job, profile: ProjectProfile) -> JobOutcome:
+        if job.pinned_commit is None and self._store.completed_runs(job.id):
+            # Begun by a release that did not pin commits: which commit its finished phases
+            # saw is unknown, so the job starts over, its phases and conversation set aside
+            # (a Follow-up then finds no conversation and turns into a new triage).
+            with self._store.transaction():
+                self._store.discard_runs(job.id, self._clock())
+                self._store.reset_session(job.repo, job.number)
         if job.kind is JobKind.FOLLOW_UP:
             return self._follow_up(job, profile)
         return self._triage(job, profile)

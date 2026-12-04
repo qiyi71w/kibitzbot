@@ -16,7 +16,10 @@
    during the publish is scanned too. A finding blocks all of the run's writes, Draft
    included: the caller marks the run ``failed`` and an alert naming only the pattern and
    place is raised;
-4. executes the operations, recording each as it completes, then posts the Draft.
+4. executes the operations, recording each as it completes, then posts the Draft. Before
+   a close the store notes the attempt: while the outcome is unknown (the response was
+   lost) kibitzbot counts the issue as closed by it (``Store.bot_closed``), so it is not
+   closed again and a reopen marks it never-close; a refusal by GitHub clears the note.
 
 The effective stage is ``min(profile stage, runtime override)`` read from the store before
 every write, so a changed override applies from the next write without a restart: writes
@@ -25,7 +28,8 @@ already executed stay, and each later one above the lowered stage joins the Draf
 The Draft issue is opened at most once per target issue. Before opening it the store notes
 the attempt; if that note is still there on a later publish (the process died, or the
 response was lost, after GitHub may have opened it), the shadow repository is searched for
-the Draft by its title first and a found one is recorded and used.
+the Draft by its title first, and a found one is taken as this run's opening post: it is
+recorded and nothing more is posted.
 
 ``acknowledge`` adds the 👀 reaction when an event starts a run, through the same stage
 gate. Below the ``labels`` stage it does nothing and the run's Draft shows the reaction.
@@ -197,16 +201,26 @@ class WritePublisher:
                 stage = current if current.rank < stage.rank else stage
                 drafted.append((position, op))
                 continue
-            self._execute(job.repo, job.number, op)
-            self._store.record_write(
-                job.id,
-                job.repo,
-                job.number,
-                op.kind.value,
-                op.payload,
-                WriteDisposition.EXECUTED,
-                self._clock(),
-            )
+            if op.kind is WriteKind.CLOSE:
+                self._store.start_close(job.repo, job.number, self._clock())
+            try:
+                self._execute(job.repo, job.number, op)
+            except GitHubError as exc:
+                if op.kind is WriteKind.CLOSE and exc.status is not None and exc.status < 500:
+                    self._store.settle_close(job.repo, job.number)
+                raise
+            with self._store.transaction():
+                self._store.record_write(
+                    job.id,
+                    job.repo,
+                    job.number,
+                    op.kind.value,
+                    op.payload,
+                    WriteDisposition.EXECUTED,
+                    self._clock(),
+                )
+                if op.kind is WriteKind.CLOSE:
+                    self._store.settle_close(job.repo, job.number)
             executed.append(op)
         if len(executed) < len(execute):
             draft = render(drafted, stage, executed)
@@ -230,14 +244,13 @@ class WritePublisher:
         return (record is not None and record.no_close) or self._store.bot_closed(repo, number)
 
     def _post_draft(self, job: Job, draft: str) -> tuple[tuple[str, int], int | None]:
-        """Post ``draft`` to the issue's Draft issue, opening it if it has none."""
+        """Post ``draft`` to the issue's Draft issue, opening it if it has none. A Draft
+        issue an interrupted opening left unrecorded is this run's opening post."""
         existing = self._store.draft_for(job.repo, job.number)
         if existing is None and self._store.draft_opening_started(job.repo, job.number):
             found = self._drafts.find(job.repo, job.number)
             if found is not None:
-                existing, body = found
-                if body == draft:
-                    return existing, None  # opened with this very post
+                return found, None
         if existing is None:
             self._store.start_draft_opening(job.repo, job.number, self._clock())
         return self._drafts.post(existing, job.repo, job.number, draft)

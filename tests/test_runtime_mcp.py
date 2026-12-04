@@ -266,3 +266,16 @@ def test_a_working_directory_outside_the_checkout_is_refused_without_running(
 
     assert result["isError"] is True
     assert read_records(record) == []
+
+
+def test_a_socket_path_too_long_for_a_unix_address_is_refused_up_front(tmp_path: Path) -> None:
+    socket_path = tmp_path / ("x" * 120) / "mcp.sock"
+
+    with pytest.raises(ValueError, match="too long for a Unix socket"):
+        McpServer(
+            run_id=RUN_ID,
+            token=TOKEN,
+            socket_path=socket_path,
+            journal=tmp_path / "mcp.jsonl",
+            tools=[],
+        )
