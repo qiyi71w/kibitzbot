@@ -2,9 +2,10 @@
 
 Flow: ``WebhookReceiver`` verifies and stores each delivery, then acknowledges it.
 ``Orchestrator.step`` routes stored events (installations, Draft reviews, trigger policy),
-refreshes the issue-index items the events touched, and runs queued jobs one at a time.
-Only the process holding the run lock executes jobs, so runs stay globally serial even
-when ``retry`` and ``serve`` run side by side. ``serve`` also reconciles the issue index
+refreshes the issue-index items the events touched, releases the Follow-up merge windows
+that have ended, runs queued jobs one at a time and applies the retention periods. Only
+the process holding the run lock executes jobs, so runs stay globally serial even when
+``retry`` and ``serve`` run side by side. ``serve`` also reconciles the issue index
 periodically in a thread of its own.
 """
 
@@ -39,25 +40,53 @@ from kibitzbot.index.sync import IndexSync
 from kibitzbot.phases import Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.profiles import load_profiles, missing_labels
-from kibitzbot.quota import QuotaReader
+from kibitzbot.quota import QuotaReader, RunType
 from kibitzbot.quota_guard import READ_INTERVAL, QuotaGuard
+from kibitzbot.quota_guard import decision as quota_decision
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
+from kibitzbot.retention import RetentionPolicy, RetentionSweeper
 from kibitzbot.runner import PhaseRunner
 from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner
-from kibitzbot.store import Job, JobKind, Lane, ReviewDecision, Store, TimedReading
+from kibitzbot.store import (
+    FollowUpStatus,
+    Job,
+    JobKind,
+    JobStatus,
+    Lane,
+    ReviewDecision,
+    Store,
+    TimedReading,
+)
 from kibitzbot.trigger import (
     AUTHOR_RATE_WINDOW,
+    ISSUE_FOLLOW_UP_WINDOW,
+    TRIAGED_STATES,
     Action,
+    BatchAction,
+    BatchEvent,
+    BatchInput,
     EventKind,
     RateCounters,
     TriggerEvent,
     TriggerInput,
     decide,
+    is_maintainer,
+    plan_batch,
 )
 from kibitzbot.workflow import TriageWorkflow
 from kibitzbot.workflow_state import ACTIVE_STATES, IssueState
 from kibitzbot.writes import WritePublisher
+
+SWEEP_INTERVAL = timedelta(hours=1)
+"""How often ``step`` applies the retention periods."""
+
+_CHANGE_KINDS = {
+    EventKind.COMMENT_CREATED: "comment",
+    EventKind.COMMENT_EDITED: "comment_edited",
+    EventKind.ISSUE_EDITED: "body_edited",
+}
+"""Follow-up event kinds (``kibitzbot.issue.ChangeKind`` values) by trigger event kind."""
 
 log = logging.getLogger(__name__)
 
@@ -211,6 +240,7 @@ class Orchestrator:
         explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
         quota: QuotaReader | None = None,
         quota_interval: timedelta = READ_INTERVAL,
+        retention: RetentionSweeper | None = None,
         index: IndexSync | None = None,
     ) -> None:
         self.store = store
@@ -229,6 +259,8 @@ class Orchestrator:
         self._workflow = TriageWorkflow(
             store, github, runner, self._writes, clones, clock, explanation_limit, self.quota
         )
+        self._retention = retention
+        self._swept_at: datetime | None = None
         self.index = index
 
     @property
@@ -238,11 +270,23 @@ class Orchestrator:
     # Entry points ---------------------------------------------------------------------
 
     def step(self) -> None:
-        """Route every stored event, refresh the index items they touched, then run queued
-        jobs until the queue is idle."""
+        """Route every stored event, refresh the index items they touched, release ended
+        merge windows, then run queued jobs until the queue is idle; at most once per
+        ``SWEEP_INTERVAL``, apply the retention periods."""
         self.process_events()
         self.refresh_index()
+        self.release_windows()
         self.run_queue()
+        self.sweep()
+
+    def sweep(self) -> None:
+        if self._retention is None:
+            return
+        now = self._clock()
+        if self._swept_at is not None and now - self._swept_at < SWEEP_INTERVAL:
+            return
+        self._swept_at = now
+        self._retention.sweep(self.store, now)
 
     def refresh_index(self) -> None:
         """Fetch the items webhooks marked; on failure they stay marked for the next step."""
@@ -301,7 +345,8 @@ class Orchestrator:
         event = self._trigger_event(name, payload)
         if event is None:
             return self._finish(delivery, f"ignored: {name}.{payload.get('action')}")
-        return self._apply_trigger(delivery, profile, payload["issue"]["number"], event)
+        comment_id = int((payload.get("comment") or {}).get("id") or 0)
+        return self._apply_trigger(delivery, profile, payload["issue"]["number"], event, comment_id)
 
     def _finish(self, delivery: str, outcome: str) -> str:
         self.store.finish_event(delivery, outcome, self._clock())
@@ -384,15 +429,27 @@ class Orchestrator:
         )
 
     def _apply_trigger(
-        self, delivery: str, profile: ProjectProfile, number: int, event: TriggerEvent
+        self,
+        delivery: str,
+        profile: ProjectProfile,
+        number: int,
+        event: TriggerEvent,
+        comment_id: int = 0,
     ) -> str:
         repo = profile.repo
         now = self._clock()
         job_id = None
         with self.store.transaction():
             record = self.store.get_issue(repo, number)
+            if record is not None and event.kind is EventKind.ISSUE_CLOSED:
+                self.store.set_closed(repo, number, now)
+            elif record is not None and event.kind is EventKind.ISSUE_REOPENED:
+                self.store.set_closed(repo, number, None)
             counters = RateCounters(
-                self.store.count_triggers(event.actor, now - AUTHOR_RATE_WINDOW)
+                self.store.count_triggers(event.actor, now - AUTHOR_RATE_WINDOW),
+                self.store.count_jobs(
+                    JobKind.FOLLOW_UP, repo, number, now - ISSUE_FOLLOW_UP_WINDOW
+                ),
             )
             decision = decide(
                 TriggerInput(
@@ -404,6 +461,7 @@ class Orchestrator:
                     closed_by_bot=record is not None
                     and not record.no_close
                     and self.store.bot_closed(repo, number),
+                    now=now,
                 )
             )
             if decision.marks_no_close:
@@ -416,12 +474,135 @@ class Orchestrator:
                 job_id = self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, repo, number, delivery, now)
                 if decision.counts_toward_limit:
                     self.store.log_trigger(repo, event.actor, now, accepted=True)
+            elif decision.action is Action.FOLLOW_UP and decision.run_at is not None:
+                self._add_follow_up_event(
+                    delivery, repo, number, event, comment_id, now, FollowUpStatus.PENDING
+                )
+                self.store.set_window(repo, number, decision.run_at)
             elif decision.action is Action.THROTTLED:
                 self.store.log_trigger(repo, event.actor, now, accepted=False)
+                if event.kind in _CHANGE_KINDS:
+                    self._add_follow_up_event(
+                        delivery,
+                        repo,
+                        number,
+                        event,
+                        comment_id,
+                        now,
+                        FollowUpStatus.THROTTLED,
+                        decision.reason,
+                    )
             outcome = self._finish(delivery, f"{decision.action.value}: {decision.reason}")
         if job_id is not None:
             self._writes.acknowledge(job_id, profile, number)
         return outcome
+
+    def _add_follow_up_event(
+        self,
+        delivery: str,
+        repo: str,
+        number: int,
+        event: TriggerEvent,
+        comment_id: int,
+        now: datetime,
+        status: FollowUpStatus,
+        note: str | None = None,
+    ) -> None:
+        self.store.add_follow_up_event(
+            repo,
+            number,
+            delivery,
+            _CHANGE_KINDS[event.kind],
+            event.actor,
+            event.actor_association,
+            event.issue_author,
+            comment_id,
+            event.body,
+            now,
+            status,
+            note,
+        )
+
+    # Merge windows --------------------------------------------------------------------
+
+    def release_windows(self) -> None:
+        """Turn every ended merge window into at most one queued Follow-up job."""
+        now = self._clock()
+        for repo, number in self.store.due_windows(now):
+            outcome = self._release(repo, number, now)
+            log.info("merge window %s#%s: %s", repo, number, outcome)
+
+    def _release(self, repo: str, number: int, now: datetime) -> str:
+        latest = self.quota.refresh()
+        third_party = quota_decision(self.store, RunType.THIRD_PARTY_FOLLOW_UP, latest, now)
+        with self.store.transaction():
+            record = self.store.get_issue(repo, number)
+            pending = self.store.follow_up_events(repo, number, FollowUpStatus.PENDING)
+            running = any(
+                job.kind is JobKind.FOLLOW_UP
+                and job.repo.casefold() == repo.casefold()
+                and job.number == number
+                for job in self.store.jobs(JobStatus.RUNNING)
+            )
+            if record is not None and record.closed_at is None:
+                if record.state in ACTIVE_STATES:
+                    return "waiting for the triage under way"
+                if running:
+                    return "waiting for the running Follow-up"
+            self.store.close_window(repo, number)
+            ids = [event.id for event in pending]
+            if record is None or record.closed_at is not None or record.state not in TRIAGED_STATES:
+                self.store.mark_follow_up_events(
+                    ids, FollowUpStatus.DROPPED, note="issue left the Follow-up states"
+                )
+                return "dropped: issue closed or no longer triaged"
+            authors = {e.actor.casefold() for e in pending if not is_maintainer(e.association)}
+            plan = plan_batch(
+                BatchInput(
+                    events=tuple(BatchEvent(e.id, e.actor, e.association) for e in pending),
+                    reporter=pending[0].reporter if pending else "",
+                    author_triggers_last_hour={
+                        author: self.store.count_triggers(author, now - AUTHOR_RATE_WINDOW)
+                        for author in authors
+                    },
+                    issue_follow_ups_last_day=self.store.count_jobs(
+                        JobKind.FOLLOW_UP, repo, number, now - ISSUE_FOLLOW_UP_WINDOW
+                    ),
+                    third_party_allowed=third_party.allowed,
+                )
+            )
+            actors = {event.id: event.actor for event in pending}
+            for event_id, reason in plan.throttled.items():
+                self.store.mark_follow_up_events([event_id], FollowUpStatus.THROTTLED, note=reason)
+                self.store.log_trigger(repo, actors[event_id], now, accepted=False)
+            if plan.action is BatchAction.DEGRADED:
+                self.store.mark_follow_up_events(
+                    list(plan.kept), FollowUpStatus.DEGRADED, note=plan.reason
+                )
+            elif plan.action is BatchAction.RUN and plan.run_type is not None:
+                for author in plan.charged:
+                    self.store.log_trigger(repo, author, now, accepted=True)
+                job_id = self.store.enqueue(
+                    Lane.LIVE,
+                    JobKind.FOLLOW_UP,
+                    repo,
+                    number,
+                    f"merge window ({plan.reason})",
+                    now,
+                    priority=plan.priority,
+                    run_type=plan.run_type,
+                )
+                job = self.store.job(job_id)
+                # A batch joining a Follow-up still queued for the issue: the job takes the
+                # higher category of the two.
+                run_type = plan.run_type
+                if RunType.FOLLOW_UP in (job.run_type, plan.run_type):
+                    run_type = RunType.FOLLOW_UP
+                self.store.set_job_class(job_id, run_type, min(job.priority, plan.priority))
+                self.store.mark_follow_up_events(
+                    list(plan.kept), FollowUpStatus.BATCHED, job_id=job_id
+                )
+            return f"{plan.action.value}: {plan.reason}"
 
     # Queue ----------------------------------------------------------------------------
 
@@ -588,6 +769,26 @@ def kuma_push(config: Config) -> KumaPush | None:
     return KumaPush(load_push_url(config.alerts.kuma_push_url_file))
 
 
+def retention_sweeper(config: Config, runner: PhaseRunner) -> RetentionSweeper | None:
+    """The sweeper over the container runner's state directory (its session store and run
+    records); ``None`` for a runner that keeps no such state.
+
+    Conversation files belong to the run containers' user, so they are deleted with the run
+    environment's own remover (a helper container on the same state directory).
+    """
+    if not isinstance(runner, ContainerPhaseRunner) or not isinstance(
+        runner.backend, DockerBackend
+    ):
+        return None
+    backend = runner.backend
+    return RetentionSweeper(
+        backend.layout.sessions,
+        backend.layout.records,
+        RetentionPolicy(config.retention.session_after_close, config.retention.agy_logs),
+        backend.remove,
+    )
+
+
 def build_orchestrator(
     config: Config,
     *,
@@ -618,6 +819,7 @@ def build_orchestrator(
         explanation_limit=config.explanation_limit,
         quota=quota_reader(config),
         quota_interval=config.quota.read_interval if config.quota else READ_INTERVAL,
+        retention=retention_sweeper(config, runner),
         index=index_sync(config, store, transport=transport, clock=clock),
     )
 

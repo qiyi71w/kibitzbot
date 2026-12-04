@@ -71,6 +71,17 @@ class AlertsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RetentionConfig:
+    """Retention periods. What is swept is the run environment's own state directory
+    (``[runner] state_dir`` of the container runner): its session store and run records."""
+
+    session_after_close: timedelta = timedelta(days=30)
+    """How long an issue's agy conversation files are kept after the issue was closed."""
+    agy_logs: timedelta = timedelta(days=14)
+    """How long agy logs (they hold the account e-mail) are kept in the run records."""
+
+
+@dataclass(frozen=True, slots=True)
 class IndexConfig:
     reconcile_interval: timedelta = timedelta(hours=6)
     """How often ``serve`` reconciles the issue index with GitHub."""
@@ -102,6 +113,7 @@ class Config:
     clone_remote: str = GITHUB_REMOTE
     """Where the clone pool fetches from: ``{repo}`` becomes ``<owner>/<name>``. A value
     without ``://`` is a local path (tests and local end-to-end runs)."""
+    retention: RetentionConfig = RetentionConfig()
     index: IndexConfig = IndexConfig()
 
     @property
@@ -161,6 +173,25 @@ def load_config(path: Path) -> Config:
         if "://" not in clone_remote:
             local = Path(clone_remote).expanduser()
             clone_remote = str(local if local.is_absolute() else base / local)
+    retention = RetentionConfig()
+    if "retention" in data:
+        table = _require(data, "retention", dict, "config")
+        if "state_dir" in table:
+            raise ConfigError(
+                "retention: 'state_dir' is not a setting; the run environment's state "
+                "directory ([runner] state_dir) is swept"
+            )
+        days = {}
+        for key in ("session_days", "agy_log_days"):
+            if key in table:
+                value = _require(table, key, (int, float), "retention")
+                if value <= 0:
+                    raise ConfigError(f"retention: {key!r} must be positive")
+                days[key] = timedelta(days=value)
+        retention = RetentionConfig(
+            session_after_close=days.get("session_days", retention.session_after_close),
+            agy_logs=days.get("agy_log_days", retention.agy_logs),
+        )
     index = _index_config(data.get("index", {}))
     return Config(
         database=file(data, "database", "config"),
@@ -186,6 +217,7 @@ def load_config(path: Path) -> Config:
         alerts=alerts,
         heartbeat_seconds=float(data.get("heartbeat_seconds", 300.0)),
         clone_remote=clone_remote,
+        retention=retention,
         index=index,
     )
 

@@ -87,6 +87,50 @@ def issue_reopened(
     }
 
 
+def issue_closed(
+    repo: str, number: int, sender: str, *, issue_author: str = "reporter"
+) -> dict[str, Any]:
+    return {
+        "action": "closed",
+        "issue": _issue(
+            number,
+            issue_author,
+            "NONE",
+            title="Synthetic issue",
+            body="Synthetic body.",
+            state="closed",
+        ),
+        "repository": {"full_name": repo},
+        "sender": _user(sender),
+    }
+
+
+def issue_edited(
+    repo: str,
+    number: int,
+    editor: str,
+    body: str,
+    *,
+    issue_author: str = "reporter",
+    issue_association: str = "NONE",
+) -> dict[str, Any]:
+    """The issue body edited by ``editor``; ``body`` is the new body."""
+    return {
+        "action": "edited",
+        "issue": _issue(
+            number,
+            issue_author,
+            issue_association,
+            title="Synthetic issue",
+            body=body,
+            state="open",
+        ),
+        "changes": {"body": {"from": "Synthetic body."}},
+        "repository": {"full_name": repo},
+        "sender": _user(editor),
+    }
+
+
 def issue_comment(
     repo: str,
     number: int,

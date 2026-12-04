@@ -3,7 +3,9 @@
 ``WritePublisher.publish`` takes the ``WriteOp`` values one run planned and:
 
 1. resolves label names against the labels the repository has now, dropping any it does
-   not have, so no label is ever created;
+   not have, so no label is ever created; keeps in a removal only labels kibitzbot itself
+   added according to its write record (see ``_own_labels``), so a label someone else
+   added is never removed;
 2. sorts each operation: already executed for this run (skipped), refused (closing an
    issue marked never-close), executed (needs a stage at or below the project's effective
    write stage) or drafted (needs a higher stage);
@@ -122,6 +124,10 @@ class WritePublisher:
                 op = self._existing_labels(profile.repo, op)
                 if not op.payload["labels"]:
                     continue
+            if op.kind is WriteKind.UNLABEL:
+                op = self._own_labels(job, op, stage)
+                if not op.payload["labels"]:
+                    continue
             if op.kind.value in done:
                 continue
             if op.kind is WriteKind.CLOSE and no_close:
@@ -201,11 +207,40 @@ class WritePublisher:
             log.warning("%s: labels missing from the repository, not written: %s", repo, dropped)
         return WriteOp(WriteKind.LABELS, {"labels": kept})
 
+    def _own_labels(self, job: Job, op: WriteOp, stage: WriteStage) -> WriteOp:
+        """The labels of a removal that kibitzbot added to the issue and has not removed.
+
+        A label counts when the write record shows kibitzbot executed its addition. One it
+        only drafted counts only while the removal is drafted too, so the Draft shows the
+        whole change; executing that removal could take away a label someone else added.
+        """
+        executed: set[str] = set()
+        drafted: set[str] = set()
+        for name, payload, disposition in self._store.writes_for(job.repo, job.number):
+            labels = {label.casefold() for label in payload.get("labels", ())}
+            if name == WriteKind.LABELS.value:
+                if disposition == WriteDisposition.EXECUTED.value:
+                    executed |= labels
+                elif disposition == WriteDisposition.DRAFTED.value:
+                    drafted |= labels
+            elif name == WriteKind.UNLABEL.value:
+                if disposition == WriteDisposition.EXECUTED.value:
+                    executed -= labels
+                drafted -= labels
+        allowed = executed
+        if WriteKind.UNLABEL.required_stage.rank > stage.rank:
+            allowed = executed | drafted
+        kept = [label for label in op.payload["labels"] if label.casefold() in allowed]
+        return WriteOp(WriteKind.UNLABEL, {"labels": kept})
+
     def _execute(self, repo: str, number: int, op: WriteOp) -> None:
         if op.kind is WriteKind.REACTION:
             self._github.add_reaction(repo, number, op.payload["content"])
         elif op.kind is WriteKind.LABELS:
             self._github.add_labels(repo, number, op.payload["labels"])
+        elif op.kind is WriteKind.UNLABEL:
+            for label in op.payload["labels"]:
+                self._github.remove_label(repo, number, label)
         elif op.kind is WriteKind.COMMENT:
             self._github.create_comment(repo, number, op.payload["body"])
         else:

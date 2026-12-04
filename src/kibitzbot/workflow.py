@@ -1,4 +1,5 @@
-"""Issue workflow: drives one triage job through its phases and the issue state machine.
+"""Issue workflow: drives one triage or Follow-up job through its phases and the issue
+state machine.
 
 New issue lifecycle::
 
@@ -19,8 +20,22 @@ New issue lifecycle::
 An issue marked never-close (reopened after kibitzbot closed it) is never closed again: a
 duplicate Verdict on it ends ``reported`` and its close is refused.
 
-Each run starts by fetching the default branch into the repository's clone in the clone
-pool; the run is pinned to the fetched commit.
+Every run (triage or Follow-up) starts by fetching the default branch into the
+repository's clone in the clone pool; the run is pinned to the fetched commit.
+
+Follow-up (a job of kind ``follow_up``, released from a merge window on a ``reported`` or
+``needs-info`` issue) continues the issue's conversation with the batch's changes and
+applies the Follow-up Verdict (rules in ``kibitzbot.followup``):
+
+    verified Maintainer stop -> stopped        (relabel to wontfix / invalid, one
+                                                 confirmation quoting the Maintainer)
+    otherwise: Classification change (relabel), then a new Reproduction (-> reported or
+    needs-info), then the reply; without a Reproduction the state stays as it was.
+
+A failed Follow-up phase, or a failed clone pool fetch before it, leaves the issue in the
+state it had (with ``last_error``) instead of ``failed``: its triage result stays valid and
+later comments still trigger Follow-ups. An issue whose conversation no longer exists
+(session files past retention) is triaged again from scratch instead.
 
 Each phase's Verdict is stored as it completes, so a job that is re-queued or interrupted
 by a restart resumes at the first phase without a Verdict, continuing the issue's stored
@@ -43,6 +58,13 @@ from typing import Any, Protocol, cast
 from kibitzbot.clone_pool import CloneError, ClonePool
 from kibitzbot.context import RunContext
 from kibitzbot.drafts import PhaseRecord, WriteKind, WriteOp
+from kibitzbot.followup import (
+    STOP_PRIMARY,
+    batch_changes,
+    follow_up_language,
+    relabel,
+    verify_stop,
+)
 from kibitzbot.github import GitHubApp
 from kibitzbot.harness.agy import QuotaReading
 from kibitzbot.issue import Issue
@@ -51,7 +73,8 @@ from kibitzbot.profile import NEEDS_INFO, ProjectProfile
 from kibitzbot.quota import exhausted
 from kibitzbot.render import CommentStyle, render_comment, reply_language
 from kibitzbot.runner import PhaseRunner, SessionRef
-from kibitzbot.store import Job, RunRow, Store
+from kibitzbot.store import Job, JobKind, Lane, RunRow, Store
+from kibitzbot.trigger import TRIAGED_STATES
 from kibitzbot.verdict import (
     ClassificationVerdict,
     FollowUpVerdict,
@@ -150,6 +173,11 @@ class TriageWorkflow:
         self._watch = failure_watch
 
     def run(self, job: Job, profile: ProjectProfile) -> JobOutcome:
+        if job.kind is JobKind.FOLLOW_UP:
+            return self._follow_up(job, profile)
+        return self._triage(job, profile)
+
+    def _triage(self, job: Job, profile: ProjectProfile) -> JobOutcome:
         snapshot = self._github.issue(job.repo, job.number)
         if not snapshot.open or snapshot.is_pull_request:
             with self._store.transaction():
@@ -227,7 +255,129 @@ class TriageWorkflow:
         )
         if classification.primary is Primary.DUPLICATE and classification.duplicate_of > 0:
             writes.append(WriteOp(WriteKind.CLOSE, {"state_reason": "duplicate"}))
-        return self._publish(job, profile, issue, final, records, writes)
+        return self._publish(
+            job, profile, issue, final, records, writes, primary=classification.primary.value
+        )
+
+    def _follow_up(self, job: Job, profile: ProjectProfile) -> JobOutcome:
+        record = self._store.get_issue(job.repo, job.number)
+        if record is None or record.state not in TRIAGED_STATES:
+            state = record.state.value if record else "unknown"
+            return self._finish(job, f"no Follow-up: issue is {state}")
+        snapshot = self._github.issue(job.repo, job.number)
+        if not snapshot.open or snapshot.is_pull_request:
+            return self._finish(job, "issue closed before the Follow-up")
+        if record.conversation_id is None:
+            now = self._clock()
+            with self._store.transaction():
+                self._store.set_state(job.repo, job.number, IssueState.QUEUED, now)
+                self._store.enqueue(
+                    Lane.LIVE, JobKind.TRIAGE, job.repo, job.number, f"follow-up {job.id}", now
+                )
+                self._store.finish_job(job.id, "no conversation to continue: triage again", now)
+            return JobOutcome(False, "no conversation to continue: triage again")
+        prior = record.state
+        changes = batch_changes(self._store.follow_up_batch(job.id))
+        issue = dataclasses.replace(snapshot.issue, changes=changes)
+        try:
+            source, commit = self._clones.sync(job.repo, self._github.default_branch(job.repo))
+        except CloneError as exc:
+            return self._fail(job, f"clone pool: {exc}", prior)
+        ctx = RunContext.live(job.repo, commit, source)
+        done = self._store.completed_runs(job.id)
+        step = self._phase(job, ctx, issue, Phase.FOLLOW_UP, profile, done, keep_state=prior)
+        if isinstance(step, _Stopped):
+            return step.outcome
+        verdict = cast(FollowUpVerdict, step.verdict)
+        records = [_record(Phase.FOLLOW_UP, step)]
+        style = CommentStyle(
+            language=reply_language(profile.reply_language, follow_up_language(snapshot.issue)),
+            reporter=issue.author,
+            repo=job.repo,
+            explanation_limit=self._explanation_limit,
+        )
+        check = verify_stop(verdict, changes)
+        if check.rejected is not None:
+            log.warning("job %s: stop signal not accepted: %s", job.id, check.rejected)
+            self._store.note_run(job.id, Phase.FOLLOW_UP, f"stop not accepted: {check.rejected}")
+
+        if check.stop is not None:
+            primary = STOP_PRIMARY[check.stop]
+            report: dict[str, Any] = {
+                "kind": "stopped",
+                "primary": primary.value,
+                "stop": check.stop.value,
+                "stop_quote": verdict.stop_quote.strip(),
+            }
+            writes = relabel(profile, record.classification, primary)
+            writes.append(_comment(report, style))
+            return self._publish(
+                job,
+                profile,
+                issue,
+                IssueState.STOPPED,
+                records,
+                writes,
+                primary=primary.value,
+                context=verdict.recorded_context,
+                keep_state=prior,
+            )
+
+        final = prior
+        primary_value = record.classification
+        report = {"kind": "follow_up", "explanation": verdict.explanation}
+        writes = []
+        added: list[str] = []
+        change = verdict.classification_change
+        if change is not None:
+            primary_value = change.primary.value
+            for op in relabel(profile, record.classification, change.primary):
+                if op.kind is WriteKind.LABELS:
+                    added += op.payload["labels"]
+                else:
+                    writes.append(op)
+            report.update(
+                primary=change.primary.value,
+                priority=change.priority.value,
+                duplicate_of=change.duplicate_of,
+                fixed_in=change.fixed_in,
+            )
+        reproduced = False
+        if verdict.rerun_reproduction and not profile.has_executable_platform:
+            self._store.note_run(
+                job.id, Phase.FOLLOW_UP, "rerun_reproduction ignored: no executable platform"
+            )
+        elif verdict.rerun_reproduction:
+            step = self._phase(job, ctx, issue, Phase.REPRODUCTION, profile, done, keep_state=prior)
+            if isinstance(step, _Stopped):
+                return step.outcome
+            records.append(_record(Phase.REPRODUCTION, step))
+            final, report = _reproduction_report(
+                report, cast(ReproductionVerdict, step.verdict), step.audit
+            )
+            needs_info = profile.label_for(NEEDS_INFO)
+            if final is IssueState.NEEDS_INFO and prior is not IssueState.NEEDS_INFO and needs_info:
+                added.append(needs_info)
+            reproduced = True
+        if added:
+            writes.append(WriteOp(WriteKind.LABELS, {"labels": added}))
+        if verdict.reply_needed or reproduced:
+            writes.append(_comment(report, style))
+        return self._publish(
+            job,
+            profile,
+            issue,
+            final,
+            records,
+            writes,
+            primary=primary_value,
+            context=verdict.recorded_context,
+            keep_state=prior,
+        )
+
+    def _finish(self, job: Job, result: str) -> JobOutcome:
+        self._store.finish_job(job.id, result, self._clock())
+        return JobOutcome(False, result)
 
     def _phase(
         self,
@@ -237,12 +387,20 @@ class TriageWorkflow:
         phase: Phase,
         profile: ProjectProfile,
         done: dict[Phase, RunRow],
+        *,
+        keep_state: IssueState | None = None,
     ) -> _Done | _Stopped:
+        """Run ``phase`` unless the job already has its Verdict. A triage marks the issue
+        ``classifying``/``reproducing`` meanwhile; a Follow-up passes ``keep_state``, the
+        issue's state, which it keeps through the run and after a failure."""
         if phase in done:
             row = done[phase]
             return _Done(parse_verdict(phase, row.verdict), row.audit)
-        state = IssueState.CLASSIFYING if phase is Phase.CLASSIFICATION else IssueState.REPRODUCING
-        self._store.set_state(job.repo, job.number, state, self._clock())
+        if keep_state is None:
+            state = (
+                IssueState.CLASSIFYING if phase is Phase.CLASSIFICATION else IssueState.REPRODUCING
+            )
+            self._store.set_state(job.repo, job.number, state, self._clock())
         record = self._store.get_issue(job.repo, job.number)
         session = SessionRef(record.conversation_id, record.cumulative) if record else SessionRef()
         run_id = self._store.start_run(
@@ -300,7 +458,7 @@ class TriageWorkflow:
             note=note,
         )
         if error_kind is not None:
-            return _Stopped(self._settle(job, phase, error_kind, disposition, cause))
+            return _Stopped(self._settle(job, phase, error_kind, disposition, cause, keep_state))
         return _Done(cast(Verdict, verdict), outcome.audit)
 
     def _settle(
@@ -310,6 +468,7 @@ class TriageWorkflow:
         error_kind: ErrorKind,
         disposition: Disposition,
         cause: str | None,
+        keep_state: IssueState | None,
     ) -> JobOutcome:
         reason = f"{phase.value}: {error_kind.value}"
         if cause is not None:
@@ -317,16 +476,24 @@ class TriageWorkflow:
         if disposition is Disposition.REQUEUE:
             with self._store.transaction():
                 self._store.set_state(
-                    job.repo, job.number, IssueState.QUEUED, self._clock(), last_error=reason
+                    job.repo,
+                    job.number,
+                    keep_state or IssueState.QUEUED,
+                    self._clock(),
+                    last_error=reason,
                 )
                 self._store.requeue_job(job.id, reason)
             return JobOutcome(True, reason)
-        return self._fail(job, reason)
+        return self._fail(job, reason, keep_state)
 
-    def _fail(self, job: Job, reason: str) -> JobOutcome:
+    def _fail(self, job: Job, reason: str, keep_state: IssueState | None = None) -> JobOutcome:
         with self._store.transaction():
             self._store.set_state(
-                job.repo, job.number, IssueState.FAILED, self._clock(), last_error=reason
+                job.repo,
+                job.number,
+                keep_state or IssueState.FAILED,
+                self._clock(),
+                last_error=reason,
             )
             self._store.finish_job(job.id, f"failed: {reason}", self._clock())
         return JobOutcome(False, f"failed: {reason}")
@@ -339,23 +506,38 @@ class TriageWorkflow:
         final: IssueState,
         records: list[PhaseRecord],
         writes: list[WriteOp],
+        *,
+        primary: str | None,
+        context: tuple[str, ...] = (),
+        keep_state: IssueState | None = None,
     ) -> JobOutcome:
+        kind = "follow-up" if job.kind is JobKind.FOLLOW_UP else "triage"
         result = self._writes.publish(
             job,
             profile,
             issue.title,
-            f"triage run (job {job.id})",
+            f"{kind} run (job {job.id})",
             final.value,
             records,
             writes,
         )
         if result.blocked is not None:
-            return self._fail(job, result.blocked)
+            return self._fail(job, result.blocked, keep_state)
         now = self._clock()
         with self._store.transaction():
             self._store.set_state(job.repo, job.number, final, now)
+            if primary is not None:
+                self._store.set_classification(job.repo, job.number, primary)
+            if context:
+                self._store.add_recorded_context(job.repo, job.number, list(context))
             self._store.finish_job(job.id, final.value, now)
         return JobOutcome(False, final.value)
+
+
+def _comment(report: dict[str, Any], style: CommentStyle) -> WriteOp:
+    return WriteOp(
+        WriteKind.COMMENT, {"kind": report["kind"], "body": render_comment(report, style)}
+    )
 
 
 def _record(phase: Phase, step: _Done) -> PhaseRecord:
