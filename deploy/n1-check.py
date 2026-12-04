@@ -11,9 +11,11 @@ when every check passed. ``--allow`` lists hosts the Exec image declares (its pr
 open a tunnel to them); ``--deny`` takes the host-specific targets (private, VPN and
 public addresses of the host, ports bound to 0.0.0.0); the fixed ones (IMDS, RFC 1918,
 CGNAT, a public address) are always tried. ``--memory`` adds the memory check: the Exec
-container fills its memory limit and must be killed by it, and a new one must start
-afterwards. Only bash and coreutils are needed in the Exec image; a check whose probe cannot
-run there fails instead of passing.
+container fills memory until the run user's memory limit makes the kernel kill for it,
+while the run user's rootless Docker daemon keeps running, and a new container must start
+afterwards. ``KIBITZ_RUN_USER`` names the run user (default ``kibitz-run``). Only bash and
+coreutils are needed in the Exec image; a check whose probe cannot run there fails instead
+of passing.
 """
 
 from __future__ import annotations
@@ -21,8 +23,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pwd
 import secrets
 import sys
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from kibitzbot.config import load_config
@@ -69,12 +73,12 @@ STANDARD_MOUNTS = ("/", "/tmp", "/etc/hosts", "/etc/hostname", "/etc/resolv.conf
 """Mount points every container gets from the runtime (``/tmp`` is the run's tmpfs)."""
 PSEUDO_ROOTS = ("/proc", "/sys", "/dev")
 PSEUDO_TYPES = frozenset(
-    {"proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "mqueue", "cgroup", "cgroup2"}
+    {"proc", "sysfs", "tmpfs", "devtmpfs", "dev", "devpts", "mqueue", "cgroup", "cgroup2"}
 )
 """The runtime mounts kernel filesystems under ``PSEUDO_ROOTS`` (and masks paths there with
-tmpfs); anything else mounted there, or anywhere else, is an extra mount."""
+tmpfs; gVisor reports its ``/dev`` as ``dev``); anything else mounted there, or anywhere
+else, is an extra mount."""
 MEMORY_HOG = "head -c 16G /dev/zero | tail > /dev/null && echo survived"
-SIGKILL_STATUS = 137
 PIN_CHECK = (
     f"for d in {' '.join(WORKSPACE_CUSTOMIZATION_DIRS)}; do "
     "rmdir $d 2>/dev/null && echo $d:removed; "
@@ -151,21 +155,83 @@ def running(backend: DockerBackend, container: str) -> bool | None:
     return state == b"true"
 
 
-def memory_killed(r: Captured, running_before: bool | None, running_after: bool | None) -> bool:
-    """The hog was killed by the memory limit: it got SIGKILL inside a container seen
-    running before and after, or the whole container (a gVisor sandbox goes down with it,
-    and then the exit status of ``docker exec`` is not reliable) is seen stopped after it
-    ran. A timeout, a missing command or any other failure leaves another status and the
-    container running; a container state the daemon could not report proves nothing."""
-    if r.timed_out or "survived" in r.stdout or running_before is not True:
+@dataclass(frozen=True)
+class HostMemory:
+    oom_kill: int
+    """``oom_kill`` of the run user's slice, counting the kills in its sub-cgroups."""
+    dockerd: str
+    """The rootless dockerd as ``<pid>:<start time>``: it changes when the daemon restarts."""
+
+
+@dataclass(frozen=True)
+class RunHost:
+    """Where the host shows the run user's memory kills and rootless Docker daemon. Under
+    gVisor a container's own memory limit is not enforced (``runsc --ignore-cgroups``); the
+    limit is the run user's systemd slice (``deploy/host/user-slice-limits.conf``). Every
+    file read here is readable by any user on the host."""
+
+    user: str
+    cgroup: Path = Path("/sys/fs/cgroup")
+    proc: Path = Path("/proc")
+
+    def memory(self) -> HostMemory | str:
+        """The current state, or why it could not be read."""
+        try:
+            uid = pwd.getpwnam(self.user).pw_uid
+        except KeyError:
+            return f"no user {self.user}"
+        user_slice = self.cgroup / "user.slice" / f"user-{uid}.slice"
+        service = user_slice / f"user@{uid}.service" / "app.slice" / "docker.service"
+        try:
+            return HostMemory(oom_kills(user_slice / "memory.events"), self._dockerd(service))
+        except (OSError, ValueError) as e:
+            return str(e)
+
+    def _dockerd(self, service: Path) -> str:
+        pids = [p for p in (service / "cgroup.procs").read_text().split() if self._is_dockerd(p)]
+        if len(pids) != 1:
+            raise ValueError(f"{len(pids)} dockerd processes in {service}")
+        stat = (self.proc / pids[0] / "stat").read_text()
+        return f"{pids[0]}:{stat.rpartition(')')[2].split()[19]}"
+
+    def _is_dockerd(self, pid: str) -> bool:
+        try:
+            return (self.proc / pid / "comm").read_text().strip() == "dockerd"
+        except FileNotFoundError:  # exited meanwhile
+            return False
+
+
+def oom_kills(events: Path) -> int:
+    for line in events.read_text().splitlines():
+        key, _, value = line.partition(" ")
+        if key == "oom_kill":
+            return int(value)
+    raise ValueError(f"no oom_kill in {events}")
+
+
+def memory_killed(r: Captured, before: HostMemory | str, after: HostMemory | str) -> bool:
+    """The hog hit the run user's memory limit and the daemon lived through it: the kernel
+    killed for that limit while the hog ran (the slice's ``oom_kill`` count rose) and the
+    same dockerd runs before and after. Which process the kernel killed, and so the exit
+    status of ``docker exec`` and the container state, are not reliable under gVisor. A
+    timeout, a hog that finished, or a state that could not be read proves nothing."""
+    if r.timed_out or "survived" in r.stdout:
         return False
-    if running_after is None:
+    if not isinstance(before, HostMemory) or not isinstance(after, HostMemory):
         return False
-    return r.exit_code == SIGKILL_STATUS or not running_after
+    return after.oom_kill > before.oom_kill and after.dockerd == before.dockerd
+
+
+def _state(memory: HostMemory | str) -> dict[str, object]:
+    return asdict(memory) if isinstance(memory, HostMemory) else {"error": memory}
 
 
 def exec_checks(
-    backend: DockerBackend, image: str, allow: list[str], deny: list[str], memory: bool
+    backend: DockerBackend,
+    image: str,
+    allow: list[str],
+    deny: list[str],
+    memory: RunHost | None,
 ) -> list[dict]:
     results: list[dict] = []
     profile = ProjectProfile(
@@ -233,16 +299,19 @@ def exec_checks(
             )
             if memory:
                 container = sandbox.names["exec"]
-                before = running(backend, container)
+                running_before, before = running(backend, container), memory.memory()
                 r = sandbox.run(MEMORY_HOG, ".")
-                after = running(backend, container)
+                after, running_after = memory.memory(), running(backend, container)
                 report(
                     results,
                     "exec-memory-killed",
                     memory_killed(r, before, after),
                     exit_code=r.exit_code,
                     timed_out=r.timed_out,
-                    container_running_after=after,
+                    container_running_before=running_before,
+                    container_running_after=running_after,
+                    host_before=_state(before),
+                    host_after=_state(after),
                 )
         finally:
             sandbox.close()
@@ -337,7 +406,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     config = load_config(Path(os.environ.get("KIBITZ_CONFIG", "kibitz.toml")))
     backend = DockerBackend(runtime_config(config))
-    results = exec_checks(backend, args.exec_image, args.allow, args.deny, args.memory)
+    run_host = RunHost(os.environ.get("KIBITZ_RUN_USER", "kibitz-run")) if args.memory else None
+    results = exec_checks(backend, args.exec_image, args.allow, args.deny, run_host)
     results += harness_checks(backend)
     failed = [r for r in results if not r["ok"]]
     print(json.dumps({"summary": {"checks": len(results), "failed": len(failed)}}))

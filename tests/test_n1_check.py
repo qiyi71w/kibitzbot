@@ -8,6 +8,8 @@ positive evidence, never because a probe failed to run.
 from __future__ import annotations
 
 import importlib.util
+import os
+import pwd
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +29,7 @@ def load_script():
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up there
     spec.loader.exec_module(module)
     return module
 
@@ -54,6 +57,61 @@ STANDARD_MOUNTS = [
     *((p, "tmpfs") for p in PINNED),
     (CACHE_MOUNT, "ext4"),
 ]
+GVISOR_MOUNTS = [
+    ("/", "overlay"),
+    ("/dev", "dev"),
+    ("/dev/pts", "devpts"),
+    ("/dev/shm", "tmpfs"),  # noqa: S108
+    ("/proc", "proc"),
+    ("/sys", "sysfs"),
+    ("/sys/fs/cgroup", "tmpfs"),
+    *((f"/sys/fs/cgroup/{c}", "cgroup") for c in ("cpu", "cpuacct", "cpuset", "memory", "pids")),
+    ("/tmp", "tmpfs"),  # noqa: S108
+    ("/etc/resolv.conf", "ext4"),
+    ("/etc/hostname", "ext4"),
+    ("/etc/hosts", "ext4"),
+    (WORKDIR, "ext4"),
+    *((p, "tmpfs") for p in PINNED),
+    (CACHE_MOUNT, "ext4"),
+]
+
+
+class FakeHost:
+    """The run user's slice and rootless Docker daemon as the host shows them."""
+
+    def __init__(self, root: Path) -> None:
+        uid = os.getuid()
+        self.run_host = n1.RunHost(
+            pwd.getpwuid(uid).pw_name, cgroup=root / "cgroup", proc=root / "proc"
+        )
+        self.slice = root / "cgroup" / "user.slice" / f"user-{uid}.slice"
+        self.service = self.slice / f"user@{uid}.service" / "app.slice" / "docker.service"
+        self.service.mkdir(parents=True)
+        self.oom_kill = 4
+        self._events()
+        self._process(100, "rootlesskit", 5000)
+        self._process(120, "dockerd", 5100)
+        (self.service / "cgroup.procs").write_text("100\n120\n")
+
+    def _events(self) -> None:
+        (self.slice / "memory.events").write_text(
+            f"low 0\nhigh 0\nmax 7218\noom {self.oom_kill}\noom_kill {self.oom_kill}\n"
+        )
+
+    def _process(self, pid: int, comm: str, start: int) -> None:
+        proc = self.run_host.proc / str(pid)
+        proc.mkdir(parents=True)
+        (proc / "comm").write_text(f"{comm}\n")
+        fields = ["S", "1", *(["0"] * 17), str(start), "0", "0"]
+        (proc / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+
+    def oom_kills(self, n: int) -> None:
+        self.oom_kill += n
+        self._events()
+
+    def restart_dockerd(self) -> None:
+        self._process(140, "dockerd", 9100)
+        (self.service / "cgroup.procs").write_text("100\n140\n")
 
 
 def ok(exit_code: int | None = 0, stdout: str = "", stderr: str = "") -> Captured:
@@ -61,18 +119,20 @@ def ok(exit_code: int | None = 0, stdout: str = "", stderr: str = "") -> Capture
 
 
 class FakeSandbox:
-    def __init__(self, container: dict, answers: dict[str, Captured]) -> None:
+    def __init__(self, container: dict, answers: dict, host: FakeHost) -> None:
         self.container = container
         self.answers = answers
+        self.host = host
         self.names = {"exec": "exec-1", "xproxy": "xproxy-1"}
 
     def run(self, command: str, cwd: str) -> Captured:
         if "/dev/zero" in command:
-            answer = self.answers["hog"]
+            self.host.oom_kills(self.answers.get("oom kills", 1))
+            if self.answers.get("dockerd restarts"):
+                self.host.restart_dockerd()
             if self.answers.get("hog kills the container"):
                 self.container["running"] = False
-            self.container["inspect"] = self.answers.get("inspect after the hog", "ok")
-            return answer
+            return self.answers["hog"]
         if "mountinfo" in command:
             return self.answers["mounts"]
         if "antigravity-oauth-token" in command:
@@ -88,40 +148,41 @@ class FakeSandbox:
 
 
 class FakeBackend:
-    def __init__(self, root: Path, answers: dict[str, Captured]) -> None:
+    def __init__(self, root: Path, answers: dict, host: FakeHost) -> None:
         self.layout = SimpleNamespace(root=root, runs=root)
         self.answers = answers
+        self.host = host
         self.containers: dict[str, dict] = {}
         self.config = SimpleNamespace(docker=self.docker)
 
     def open_exec(self, spec) -> FakeSandbox:
-        container = {"running": True, "inspect": self.answers.get("inspect before the hog", "ok")}
+        container = {"running": True}
         self.containers["exec-1"] = container
-        return FakeSandbox(container, self.answers)
+        return FakeSandbox(container, self.answers, self.host)
 
     def docker(self, *args: str, check: bool = True, **_: object):
         assert args[:3] == ("inspect", "--format", "{{.State.Running}}")
-        container = self.containers[args[3]]
-        if container["inspect"] == "fails":
-            return subprocess.CompletedProcess(args, 1, b"", b"Cannot connect to the daemon")
-        if container["inspect"] == "unknown":
-            return subprocess.CompletedProcess(args, 0, b"\n", b"")
-        running = container["running"]
+        running = self.containers[args[3]]["running"]
         return subprocess.CompletedProcess(args, 0, b"true\n" if running else b"false\n", b"")
 
     def remove(self, path: Path) -> None:
         pass
 
 
-def verdicts(tmp_path: Path, **answers: Captured | bool) -> dict[str, bool]:
-    defaults: dict[str, Captured | bool] = {
-        "hog": ok(137),
+def results(tmp_path: Path, host: FakeHost | None = None, **answers: object) -> dict[str, dict]:
+    defaults: dict[str, object] = {
+        "hog": ok(128),
         "mounts": ok(stdout="".join(f"{p} {t}\n" for p, t in STANDARD_MOUNTS)),
         "scan": ok(),
     }
-    backend = FakeBackend(tmp_path, {**defaults, **answers})
-    results = n1.exec_checks(backend, "image", [], [], memory=True)
-    return {r["check"]: r["ok"] for r in results if r["check"] != "exec-direct-denied"}
+    host = host or FakeHost(tmp_path / "host")
+    backend = FakeBackend(tmp_path / "runs", {**defaults, **answers}, host)
+    found = n1.exec_checks(backend, "image", [], [], memory=host.run_host)
+    return {r["check"]: r for r in found if r["check"] != "exec-direct-denied"}
+
+
+def verdicts(tmp_path: Path, **answers: object) -> dict[str, bool]:
+    return {name: r["ok"] for name, r in results(tmp_path, **answers).items()}
 
 
 def test_a_clean_exec_container_passes_every_check(tmp_path):
@@ -135,9 +196,9 @@ def test_a_clean_exec_container_passes_every_check(tmp_path):
 @pytest.mark.parametrize(
     ("hog", "kills_container"),
     [
+        pytest.param(ok(128), False, id="exec lost, container still up"),
         pytest.param(ok(137), False, id="the hog gets SIGKILL in the container"),
         pytest.param(ok(128), True, id="the gVisor sandbox is killed with the hog"),
-        pytest.param(ok(137), True, id="the container is killed with SIGKILL"),
     ],
 )
 def test_a_memory_kill_passes(tmp_path, hog, kills_container):
@@ -145,50 +206,57 @@ def test_a_memory_kill_passes(tmp_path, hog, kills_container):
     assert got["exec-memory-killed"]
 
 
+def test_the_memory_check_reports_what_it_concluded_from(tmp_path):
+    got = results(tmp_path)["exec-memory-killed"]
+    assert got["ok"]
+    assert (got["host_before"]["oom_kill"], got["host_after"]["oom_kill"]) == (4, 5)
+    assert got["host_before"]["dockerd"] == got["host_after"]["dockerd"]
+
+
 @pytest.mark.parametrize(
     "hog",
     [
-        pytest.param(ok(None), id="timeout"),
+        pytest.param(ok(128), id="exec lost"),
+        pytest.param(ok(137), id="SIGKILL"),
         pytest.param(ok(127, stderr="bash: line 1: head: command not found"), id="no command"),
         pytest.param(ok(1, stderr="tail: write error"), id="ordinary failure"),
         pytest.param(ok(126, stderr="OCI runtime exec failed"), id="exec did not start"),
-        pytest.param(ok(0, stdout="survived\n"), id="survived"),
     ],
 )
-def test_no_memory_kill_is_concluded_without_one(tmp_path, hog):
+def test_no_memory_kill_is_concluded_without_a_kernel_oom_kill(tmp_path, hog):
+    assert not verdicts(tmp_path, hog=hog, **{"oom kills": 0})["exec-memory-killed"]
+
+
+@pytest.mark.parametrize(
+    "hog",
+    [pytest.param(ok(None), id="timeout"), pytest.param(ok(0, stdout="survived\n"), id="survived")],
+)
+def test_a_hog_that_was_not_stopped_is_no_memory_kill(tmp_path, hog):
     assert not verdicts(tmp_path, hog=hog)["exec-memory-killed"]
 
 
-def test_a_failed_probe_that_left_the_container_down_is_no_memory_kill(tmp_path):
-    got = verdicts(tmp_path, hog=ok(None), **{"hog kills the container": True})
-    assert not got["exec-memory-killed"]
+def test_a_restarted_docker_daemon_fails_the_memory_check(tmp_path):
+    assert not verdicts(tmp_path, **{"dockerd restarts": True})["exec-memory-killed"]
 
 
-@pytest.mark.parametrize("inspect", ["fails", "unknown"])
 @pytest.mark.parametrize(
-    ("hog", "kills_container"),
+    "break_host",
     [
-        pytest.param(ok(128), False, id="exec lost, container still up"),
-        pytest.param(ok(1, stderr="error"), False, id="ordinary failure"),
-        pytest.param(ok(137), False, id="SIGKILL"),
-        pytest.param(ok(128), True, id="container gone"),
+        pytest.param(lambda h: (h.slice / "memory.events").unlink(), id="no memory.events"),
+        pytest.param(lambda h: (h.slice / "memory.events").write_text("oom 1\n"), id="no count"),
+        pytest.param(lambda h: (h.service / "cgroup.procs").unlink(), id="no docker.service"),
+        pytest.param(lambda h: (h.service / "cgroup.procs").write_text("100\n"), id="no dockerd"),
+        pytest.param(
+            lambda h: setattr(h, "run_host", n1.RunHost("no-such-user-n1")), id="no run user"
+        ),
     ],
 )
-def test_no_memory_kill_is_concluded_while_the_container_state_is_unknown(
-    tmp_path, inspect, hog, kills_container
-):
-    got = verdicts(
-        tmp_path,
-        hog=hog,
-        **{"hog kills the container": kills_container, "inspect after the hog": inspect},
-    )
-    assert not got["exec-memory-killed"]
-
-
-@pytest.mark.parametrize("inspect", ["fails", "unknown"])
-def test_no_memory_kill_is_concluded_when_the_container_was_not_seen_running(tmp_path, inspect):
-    got = verdicts(tmp_path, **{"inspect before the hog": inspect, "inspect after the hog": "ok"})
-    assert not got["exec-memory-killed"]
+def test_unreadable_host_evidence_fails_the_memory_check_with_a_reason(tmp_path, break_host):
+    host = FakeHost(tmp_path / "host")
+    break_host(host)
+    got = results(tmp_path, host=host)["exec-memory-killed"]
+    assert not got["ok"]
+    assert got["host_before"]["error"]
 
 
 def test_a_found_credential_fails(tmp_path):
@@ -216,6 +284,8 @@ def test_an_incomplete_credential_scan_fails(tmp_path, scan):
         pytest.param(("/opt/cache", "tmpfs"), id="a second tmpfs"),
         pytest.param((f"{WORKDIR}/extra", "ext4"), id="under the worktree"),
         pytest.param(("/dev/disk", "ext4"), id="a disk under /dev"),
+        pytest.param(("/dev/data", "overlay"), id="an overlay under /dev"),
+        pytest.param(("/opt/dev", "dev"), id="a dev filesystem elsewhere"),
     ],
 )
 def test_an_extra_mount_fails(tmp_path, extra):
@@ -228,6 +298,14 @@ def test_a_missing_expected_mount_fails(tmp_path):
     mounts = [m for m in STANDARD_MOUNTS if m[0] != CACHE_MOUNT]
     got = verdicts(tmp_path, mounts=ok(stdout="".join(f"{p} {t}\n" for p, t in mounts)))
     assert not got["exec-mounts-only-worktree-and-cache"]
+
+
+@pytest.mark.parametrize(
+    "mounts", [pytest.param(STANDARD_MOUNTS, id="runc"), pytest.param(GVISOR_MOUNTS, id="gVisor")]
+)
+def test_the_runtime_mounts_pass(tmp_path, mounts):
+    got = verdicts(tmp_path, mounts=ok(stdout="".join(f"{p} {t}\n" for p, t in mounts)))
+    assert got["exec-mounts-only-worktree-and-cache"]
 
 
 def _scan(root: Path, path_dirs: list[Path]) -> Captured:
