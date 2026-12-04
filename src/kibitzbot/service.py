@@ -659,22 +659,22 @@ class Orchestrator:
 
         Nothing starts while the queue is paused (login expired, quota exhausted). Each run
         is preceded by a quota reading, which is also the input of the Quota reserve gate:
-        a job the gate holds stays queued and the jobs behind it may run. Before a Replay
-        job is taken, webhooks stored during the previous run are routed and ended merge
-        windows released, so live work that arrived meanwhile goes first; a run already
-        going is never interrupted.
+        a job the gate holds stays queued and the jobs behind it may run. Before any job is
+        taken, webhooks stored since the last routing are routed and ended merge windows
+        released: live work that arrived meanwhile goes before a Replay job, and a job sees
+        what those events changed (a reopen's never-close mark keeps a queued rerun from
+        closing the issue again; the rerun it turns into starts in a new session). A run
+        already going is never interrupted.
         """
         while True:
             started = self._clock()
             latest = self.quota.refresh()
             if self.store.pause() is not None:
                 return
-            upcoming = self.store.next_job(lambda job, seen=latest: self.quota.allows(job, seen))
-            if upcoming is None:
+            if self.store.next_job(lambda job, seen=latest: self.quota.allows(job, seen)) is None:
                 return
-            if upcoming.lane is Lane.REPLAY:
-                self.process_events()
-                self.release_windows()
+            self.process_events()
+            self.release_windows()
             before = latest
             if latest is None or latest.at < started:
                 before = self.quota.refresh(force=True)
