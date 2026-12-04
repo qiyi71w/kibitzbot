@@ -7,8 +7,9 @@ A repository without the App is read with the token of ``public_read_installatio
 one is configured: that token sees the repository's public data only, and writes to such a
 repository are refused here before any request. Without that setting the repository fails
 closed with ``NotInstalled``. Every reader (service, issue index, onboarding) goes through
-this one choice. Pass ``transport`` to substitute the network (tests use
-``kibitzbot.testing.fake_github``).
+this one choice, made per repository at its first request and again after
+``forget_installations`` (the service calls it when an installation webhook arrives). Pass
+``transport`` to substitute the network (tests use ``kibitzbot.testing.fake_github``).
 """
 
 from __future__ import annotations
@@ -49,6 +50,18 @@ class NotInstalled(GitHubError):
     """The App is not installed on the repository and no public-read installation is set."""
 
 
+class RateLimited(GitHubError):
+    """A ``rate_floor`` client holds a request back until the rate-limit resource whose
+    remaining budget fell below the floor resets."""
+
+    def __init__(self, resource: str, retry_after: float) -> None:
+        super().__init__(
+            f"GitHub {resource} budget below the floor: requests resume in {retry_after:.0f}s"
+        )
+        self.retry_after = retry_after
+        """Seconds until requests to the resource are sent again."""
+
+
 class RepoReader(Protocol):
     """Read-only access to one repository's REST resources (paths below ``/repos/<repo>``)."""
 
@@ -82,6 +95,15 @@ APP_SOURCE = "the kibitzbot App's installation token"
 PUBLIC_READ_SOURCE = "the token of App installation {installation} (public data, read-only)"
 
 
+@dataclass(frozen=True, slots=True)
+class _Access:
+    """How a repository is reached."""
+
+    installation: int
+    read_only: bool
+    """Read through ``public_read_installation``: no writes, no token for git."""
+
+
 class GitHubApp:
     def __init__(
         self,
@@ -94,15 +116,18 @@ class GitHubApp:
         installation_lookup: Callable[[str], int | None] = lambda repo: None,
         public_read_installation: int | None = None,
         rate_floor: int | None = None,
-        sleep: Callable[[float], None] = time.sleep,
+        rate_clock: Callable[[], float] = time.time,
     ) -> None:
         """``public_read_installation``: installation whose token reads repositories the App
         is not installed on (their public data only). ``None``: such repositories raise
         ``NotInstalled``.
 
         ``rate_floor``: when a response reports fewer remaining requests than this in its
-        rate-limit resource (``core``, ``graphql``...), wait until that resource resets
-        before the next request. The budget is shared with every other use of the App."""
+        rate-limit resource (``core``, ``graphql``), the next repository requests on that
+        resource raise ``RateLimited`` until it resets (``rate_clock``: epoch seconds, as
+        in GitHub's reset header). The client never waits by itself, so each caller
+        chooses between waiting and postponing its work. The budget is shared with every
+        other use of the App."""
         self._app_id = app_id
         self._private_key = private_key
         self._clock = clock
@@ -112,11 +137,13 @@ class GitHubApp:
             base_url=api_url, transport=transport, timeout=30.0, headers=_HEADERS
         )
         self._tokens: dict[int, tuple[str, datetime]] = {}
-        self._installations: dict[str, int] = {}
-        self._public_read: set[str] = set()
         self._lock = threading.Lock()
+        self._accesses: dict[str, _Access] = {}
+        self._access_generation = 0
+        self._access_lock = threading.Lock()
         self._rate_floor = rate_floor
-        self._sleep = sleep
+        self._rate_clock = rate_clock
+        self._resume_at: dict[str, float] = {}
         self.requests: Counter[str] = Counter()
         """Requests made, by rate-limit resource."""
 
@@ -137,11 +164,22 @@ class GitHubApp:
         claims = {"iat": now - 60, "exp": now + 9 * 60, "iss": self._app_id}
         return jwt.encode(claims, self._private_key, algorithm="RS256")
 
-    def _installation_id(self, repo: str) -> int:
+    def forget_installations(self) -> None:
+        """The App's installations changed: choose each repository's installation (and
+        whether it is read-only) afresh at its next request."""
+        with self._access_lock:
+            self._accesses.clear()
+            self._access_generation += 1
+
+    def _access(self, repo: str) -> _Access:
         key = repo.casefold()
-        if key in self._installations:
-            return self._installations[key]
+        with self._access_lock:
+            cached = self._accesses.get(key)
+            generation = self._access_generation
+        if cached is not None:
+            return cached
         found = self._installation_lookup(repo)
+        read_only = False
         if found is None:
             try:
                 data = self._request("GET", f"/repos/{repo}/installation", auth=self._app_auth())
@@ -154,18 +192,20 @@ class GitHubApp:
                         "installation is configured ([github] public_read_installation)",
                         404,
                     ) from exc
-                found = self._public_read_installation
-                self._public_read.add(key)
+                found, read_only = self._public_read_installation, True
             else:
                 found = int(data["id"])
-        self._installations[key] = found
-        return found
+        access = _Access(found, read_only)
+        with self._access_lock:
+            # A choice made while the installations changed may be stale: not kept.
+            if generation == self._access_generation:
+                self._accesses[key] = access
+        return access
 
     def _app_auth(self) -> str:
         return f"Bearer {self._app_jwt()}"
 
-    def _token(self, repo: str) -> str:
-        installation = self._installation_id(repo)
+    def _token(self, installation: int) -> str:
         with self._lock:
             cached = self._tokens.get(installation)
             if cached and cached[1] - _TOKEN_MARGIN > self._clock():
@@ -196,29 +236,37 @@ class GitHubApp:
         if self._rate_floor is None or remaining is None or reset is None:
             return
         if int(remaining) < self._rate_floor:
-            wait = max(0.0, int(reset) - time.time()) + 5
+            resume_at = int(reset) + 5
+            self._resume_at[resource] = resume_at
             log.warning(
-                "GitHub %s budget at %s (< %d): waiting %.0fs for its reset",
+                "GitHub %s budget at %s (< %d): holding requests back for %.0fs until its reset",
                 resource,
                 remaining,
                 self._rate_floor,
-                wait,
+                max(0.0, resume_at - self._rate_clock()),
             )
-            self._sleep(wait)
+
+    def _hold_back(self, resource: str) -> None:
+        """Raise ``RateLimited`` while ``resource`` waits for its reset."""
+        resume_at = self._resume_at.get(resource)
+        if resume_at is not None and (wait := resume_at - self._rate_clock()) > 0:
+            raise RateLimited(resource, wait)
 
     def _repo(self, method: str, repo: str, path: str, **kwargs: Any) -> Any:
-        token = self._token(repo)
-        if method != "GET" and repo.casefold() in self._public_read:
+        access = self._access(repo)
+        self._hold_back("core")
+        if method != "GET" and access.read_only:
             raise GitHubError(f"{method} /repos/{repo}{path}: {repo} is read-only for kibitzbot")
+        token = self._token(access.installation)
         return self._request(method, f"/repos/{repo}{path}", auth=f"token {token}", **kwargs)
 
     # Reads -------------------------------------------------------------------------
 
     def read_source(self, repo: str) -> str:
         """How ``repo`` is read; raises ``NotInstalled`` when it cannot be."""
-        installation = self._installation_id(repo)
-        if repo.casefold() in self._public_read:
-            return PUBLIC_READ_SOURCE.format(installation=installation)
+        access = self._access(repo)
+        if access.read_only:
+            return PUBLIC_READ_SOURCE.format(installation=access.installation)
         return APP_SOURCE
 
     def get(self, repo: str, path: str, params: Mapping[str, Any] | None = None) -> Any:
@@ -229,10 +277,12 @@ class GitHubApp:
     ) -> Mapping[str, Any] | None:
         """A read-only GraphQL query with the token that reads ``repo``: the whole response,
         whose ``errors`` may accompany partial ``data``."""
+        access = self._access(repo)
+        self._hold_back("graphql")
         return self._request(
             "POST",
             "/graphql",
-            auth=f"token {self._token(repo)}",
+            auth=f"token {self._token(access.installation)}",
             json={"query": query, "variables": dict(variables)},
         )
 
@@ -246,8 +296,8 @@ class GitHubApp:
         """The token git fetches ``repo`` with: its installation's token, or ``None`` for a
         repository read through ``public_read_installation`` (git then reads its public
         data without credentials). Raises ``NotInstalled`` like every other read."""
-        token = self._token(repo)
-        return None if repo.casefold() in self._public_read else token
+        access = self._access(repo)
+        return None if access.read_only else self._token(access.installation)
 
     def issue(self, repo: str, number: int) -> IssueSnapshot:
         data = self._repo("GET", repo, f"/issues/{number}")

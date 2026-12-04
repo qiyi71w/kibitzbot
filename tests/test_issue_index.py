@@ -8,6 +8,7 @@ the index is synced through the real ``IndexSync`` and read through the run's MC
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,17 +18,19 @@ import pytest
 from conftest import APP_ID, TARGET, Env, profile_yaml, write_config
 from kibitzbot.cli import main
 from kibitzbot.context import RunContext
-from kibitzbot.github import GitHubApp, GitHubError
+from kibitzbot.github import APP_SOURCE, GitHubApp, GitHubError
 from kibitzbot.index.query import IssueIndex, index_tools
 from kibitzbot.index.store import IndexStore
 from kibitzbot.index.sync import IndexSync
 from kibitzbot.issue import Issue
+from kibitzbot.phases import Phase
 from kibitzbot.runtime.mcp import RESPONSE_CAP, McpServer
 from kibitzbot.runtime.phase_runner import classification_prompt
 from kibitzbot.service import ProjectRegistry
 from kibitzbot.testing.fake_github import DEFAULT_LABELS, serve_http
+from kibitzbot.testing.fake_runner import classification_verdict, succeeded
 from kibitzbot.testing.profiles import lizzieyzy_next_test_profile
-from kibitzbot.testing.webhooks import issue_opened
+from kibitzbot.testing.webhooks import installation, installation_repositories, issue_opened
 
 CUTOFF = "2026-03-10T00:00:00Z"
 AS_OF = datetime(2026, 3, 10, tzinfo=UTC)
@@ -597,6 +600,170 @@ def test_a_failed_refresh_keeps_the_mark(env: Env, index) -> None:
     assert sync.store.marked() == [(TARGET, 5)]
 
 
+def _closed_long_ago_thread(env: Env) -> None:
+    """Item 80: everything that decides its state at the cutoff sits on a second GraphQL
+    page (two nodes per page): the oldest body revisions, the third comment and its
+    original text, the sidebar link and the close reason."""
+    env.github.graphql_page_size = 2
+    body_revisions = (
+        ("2026-02-01T00:00:00Z", "Board freezes when loading a kifu."),
+        ("2026-03-05T00:00:00Z", "Board freezes when loading a kifu with variations."),
+        ("2026-03-12T00:00:00Z", "zebrabody: fixed upstream"),
+        ("2026-03-15T00:00:00Z", "zebrabody: fixed upstream, see release"),
+    )
+    comment_revisions = (
+        ("2026-03-06T00:00:00Z", "Workaround: strip the variations first."),
+        ("2026-03-12T00:00:00Z", "Workaround: strip the variations. leakcomment"),
+        ("2026-03-15T00:00:00Z", "Workaround: strip the variations. leakcomment v2"),
+    )
+    comments = [
+        _commented(801, "Same on my machine.", "2026-03-02T00:00:00Z"),
+        _commented(802, "Does 1.1 do it too?", "2026-03-03T00:00:00Z"),
+        _commented(803, comment_revisions[-1][1], "2026-03-06T00:00:00Z", "2026-03-15T00:00:00Z"),
+    ]
+
+    def pull_request(number: int) -> dict[str, Any]:
+        return {
+            "number": number,
+            "repository": {"nameWithOwner": TARGET},
+            "mergedAt": None,
+            "closedAt": None,
+        }
+
+    env.github.put_item(
+        TARGET,
+        _issue(
+            80,
+            "Freeze on kifu load",
+            body_revisions[-1][1],
+            "2026-02-01T00:00:00Z",
+            "2026-03-20T00:00:00Z",
+        ),
+        [
+            *comments[:2],
+            _event("closed", "2026-03-05T00:00:00Z", commit_id="def456"),
+            comments[2],
+            _event("reopened", "2026-03-12T00:00:00Z"),
+        ],
+        {
+            **_node(body_revisions[-1][1], *body_revisions),
+            "comments": {
+                "nodes": [
+                    {"databaseId": 801, **_node("Same on my machine.")},
+                    {"databaseId": 802, **_node("Does 1.1 do it too?")},
+                    {"databaseId": 803, **_node(comment_revisions[-1][1], *comment_revisions)},
+                ]
+            },
+            "timelineItems": {
+                "nodes": [
+                    {
+                        "__typename": "ConnectedEvent",
+                        "createdAt": "2026-03-02T00:00:00Z",
+                        "subject": pull_request(81),
+                    },
+                    {
+                        "__typename": "DisconnectedEvent",
+                        "createdAt": "2026-03-03T00:00:00Z",
+                        "subject": pull_request(81),
+                    },
+                    {
+                        "__typename": "ConnectedEvent",
+                        "createdAt": "2026-03-04T00:00:00Z",
+                        "subject": pull_request(82),
+                    },
+                    {
+                        "__typename": "ClosedEvent",
+                        "createdAt": "2026-03-05T00:00:00Z",
+                        "stateReason": "NOT_PLANNED",
+                        "closer": {"__typename": "Commit", "oid": "def456"},
+                    },
+                ]
+            },
+        },
+    )
+
+
+def test_history_on_later_graphql_pages_is_read_at_the_cutoff(env: Env, index) -> None:
+    sync, issue_index = index
+    _closed_long_ago_thread(env)
+
+    sync.refresh(TARGET, 80)
+    view = issue_index.view(TARGET, 80, AS_OF)
+
+    assert view is not None
+    assert view.body == "Board freezes when loading a kifu with variations."
+    assert [c.body for c in view.comments] == [
+        "Same on my machine.",
+        "Does 1.1 do it too?",
+        "Workaround: strip the variations first.",
+    ]
+    assert (view.state, view.state_reason, view.closed_by_commit) == (
+        "closed",
+        "not_planned",
+        "def456",
+    )
+    assert [(p.number, p.via) for p in view.linked_pull_requests] == [(82, "connected")]
+
+
+def test_history_graphql_cannot_page_through_is_withheld_or_not_indexed(env: Env, index) -> None:
+    sync, issue_index = index
+    _closed_long_ago_thread(env)
+
+    env.github.graphql_unavailable = {"CommentEdits"}
+    sync.refresh(TARGET, 80)
+    view = issue_index.view(TARGET, 80, AS_OF)
+    assert view is not None
+    assert view.body == "Board freezes when loading a kifu with variations."
+    assert [c.body for c in view.comments] == ["Same on my machine.", "Does 1.1 do it too?", None]
+
+    # Close reasons and links have no withheld form: the item is not indexed without them.
+    sync.store.delete(TARGET, 80, env.clock())
+    env.github.graphql_unavailable = {"ThreadTimeline"}
+    with pytest.raises(GitHubError):
+        sync.refresh(TARGET, 80)
+    assert issue_index.view(TARGET, 80, None) is None
+
+
+class _InterleavedReader:
+    """Runs ``meanwhile`` just before the first read of ``path``, then reads on."""
+
+    def __init__(self, reader: GitHubApp, path: str, meanwhile: Any) -> None:
+        self._reader = reader
+        self._path = path
+        self._meanwhile = meanwhile
+
+    def get(self, repo: str, path: str, params: Any = None) -> Any:
+        if path == self._path and self._meanwhile is not None:
+            meanwhile, self._meanwhile = self._meanwhile, None
+            meanwhile()
+        return self._reader.get(repo, path, params)
+
+    def graphql(self, repo: str, query: str, variables: Any) -> Any:
+        return self._reader.graphql(repo, query, variables)
+
+
+def test_reconciliation_does_not_overwrite_a_newer_webhook_refresh(env: Env, index) -> None:
+    sync, issue_index = index
+    env.clock.advance(timedelta(hours=1))
+    renamed = _issue(22, "Renamed once", "x", "2026-03-16T00:00:00Z", "2026-12-01T12:30:00Z")
+    env.github.put_item(TARGET, renamed)
+
+    def webhook_refresh() -> None:
+        # After reconciliation listed the issues: renamed again, refreshed by its webhook.
+        env.clock.advance(timedelta(minutes=1))
+        env.github.put_item(
+            TARGET, {**renamed, "title": "Renamed twice", "updated_at": "2026-12-01T13:01:00Z"}
+        )
+        sync.refresh(TARGET, 22)
+
+    reader = _InterleavedReader(sync.reader, "/issues/22/timeline", webhook_refresh)
+    IndexSync(sync.store, reader, env.clock).reconcile(TARGET)
+
+    view = issue_index.view(TARGET, 22, None)
+    assert view is not None
+    assert view.title == "Renamed twice"
+
+
 # Reading repositories without the App -------------------------------------------------------
 
 PUBLIC = "example/public-project"
@@ -651,6 +818,58 @@ def test_the_service_checks_labels_of_a_repository_without_the_app_the_same_way(
     with pytest.raises(GitHubError, match="read-only"):
         app.add_labels(PUBLIC, 1, ["bug"])
     assert env.github.writes == []
+
+
+def test_installation_changes_switch_the_identity_without_a_restart(env: Env) -> None:
+    _public_repo(env)
+    orchestrator = env.start(public_read_installation=1)
+    live = env.app
+    reader = GitHubApp(
+        APP_ID,
+        env.private_key,
+        transport=env.github.transport(),
+        installation_lookup=env.store.installation_for,
+        public_read_installation=1,
+    )
+    orchestrator.index = IndexSync(IndexStore(env.db), reader, env.clock)
+    fake = env.github.repos[PUBLIC.casefold()]
+
+    def read_through_the_app() -> bool:
+        sources = {client.read_source(PUBLIC) for client in (live, reader)}
+        assert len(sources) == 1
+        return sources == {APP_SOURCE}
+
+    assert not read_through_the_app()
+    assert live.installation_token(PUBLIC) is None
+
+    repositories = "installation_repositories"
+    for added, removed in (
+        (
+            (repositories, installation_repositories(77, "example", added=[PUBLIC], removed=[])),
+            (repositories, installation_repositories(77, "example", added=[], removed=[PUBLIC])),
+        ),
+        (
+            ("installation", installation("created", 77, "example", [PUBLIC])),
+            ("installation", installation("deleted", 77, "example", [])),
+        ),
+    ):
+        fake.installation_id = 77
+        env.deliver(*added)
+        env.step()
+
+        assert read_through_the_app()
+        assert live.installation_token(PUBLIC) is not None
+        live.add_labels(PUBLIC, 1, ["bug"])
+
+        fake.installation_id = None
+        env.deliver(*removed)
+        env.step()
+
+        assert not read_through_the_app()
+        assert live.installation_token(PUBLIC) is None
+        with pytest.raises(GitHubError, match="read-only"):
+            live.add_labels(PUBLIC, 1, ["bug"])
+    assert [w.method for w in env.github.writes_to(PUBLIC)] == ["POST", "POST"]
 
 
 # Reply size ---------------------------------------------------------------------------------
@@ -749,23 +968,66 @@ def test_a_header_with_long_lists_shows_fewer_items_instead_of_overflowing(env: 
     assert len(header["labels"]) + header["labels_not_shown"] == len(labels)
 
 
-def test_reads_pause_while_a_rate_limit_budget_is_below_the_floor(env: Env) -> None:
+class _FakeTime:
+    """Epoch seconds that move only when something sleeps."""
+
+    def __init__(self) -> None:
+        self.now = float(int(time.time()))
+        self.waits: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+def test_reconciliation_waits_while_a_rate_limit_budget_is_below_the_floor(env: Env) -> None:
     seed(env)
+    clock = _FakeTime()
+    env.github.rate_clock = clock
     env.github.rate_remaining = {"core": 1004, "graphql": 5000}
-    waits: list[float] = []
     reader = GitHubApp(
-        APP_ID,
-        env.private_key,
-        transport=env.github.transport(),
-        rate_floor=1000,
-        sleep=waits.append,
+        APP_ID, env.private_key, transport=env.github.transport(), rate_floor=1000, rate_clock=clock
     )
 
-    IndexSync(IndexStore(env.db), reader, env.clock).reconcile(TARGET)
+    IndexSync(IndexStore(env.db), reader, env.clock, sleep=clock.sleep).reconcile(TARGET)
 
     core_requests = reader.requests["core"]
-    assert core_requests > 5
-    # Every core response from the fifth on reported fewer than 1000 remaining.
-    assert len(waits) == core_requests - 4
-    assert all(0 < w <= 66 for w in waits)
+    assert core_requests > 6
+    # The fifth core reply fell below 1000; every core request after it waited for a reset.
+    assert clock.waits == [65] * (core_requests - 5)
     assert reader.requests["graphql"] == 5
+
+
+def test_a_low_index_budget_postpones_webhook_refreshes_without_holding_up_runs(
+    env: Env, index
+) -> None:
+    sync, issue_index = index
+    env.start([(Phase.CLASSIFICATION, succeeded(classification_verdict(needs_reproduction=False)))])
+    clock = _FakeTime()
+    env.github.rate_clock = clock
+    reader = GitHubApp(
+        APP_ID, env.private_key, transport=env.github.transport(), rate_floor=1000, rate_clock=clock
+    )
+    refreshes = IndexSync(sync.store, reader, env.clock, sleep=clock.sleep)
+    env.orchestrator.index = refreshes
+    env.github.rate_remaining = {"core": 1000, "graphql": 5000}
+    env.open_issue(1)
+    refreshes.mark(TARGET, 5)
+
+    env.step()
+
+    assert env.state(TARGET, 1) == "reported"
+    assert clock.waits == []
+    assert reader.requests["core"] == 1  # nothing after the reply below the floor
+    assert set(sync.store.marked()) == {(TARGET, 1), (TARGET, 5)}
+
+    clock.now += 65  # the core budget has reset
+    env.github.rate_remaining = {"core": 5000, "graphql": 5000}
+    env.step()
+
+    assert sync.store.marked() == []
+    assert issue_index.view(TARGET, 1, None) is not None
+    assert clock.waits == []

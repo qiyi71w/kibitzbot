@@ -2,6 +2,8 @@
 
 agy 的权限规则只认命令执行、文件读写、URL 和 MCP 几类动作：`command(*)`、`read_url(*)` 这类 deny 规则能挡住内置命令执行和网页抓取，但 web search（`search_web`）和子代理没有对应的规则，写进 deny 会被 agy 丢弃。子代理在父进程的 stream-json 里只留下开始和结束两步，它内部的工具调用和拒绝都看不到，Soft denial 判定因此失效；web search 在服务端执行，查询内容会发给搜索服务，返回结果是不可信输入。因此每次运行在新建的 HOME 里生成一个自定义主 agent，用它的 `tools` 白名单作为 Harness 的全部内置工具：`finish`（交付 `--json-schema` 的结果）、`read_file`、`write_file`、`edit_file`，加上 `inheritMcp: true` 继承 kibitzbot 的 MCP 工具，命令只经 MCP 执行工具在 Exec container 里执行；settings 的 deny 规则保留，作为第二层。live 运行（包括 Shadow mode）的白名单另加 `search_web`，Replay 运行不加。
 
+Replay 不开放 web search 的主要原因是时间截断。Replay 用历史 issue 的真实结局给 Verdict 打分，issue 索引和 restricted clone 都把 agent 能看到的内容限制在截断时间点之前；而 web search 查的是今天的网络，可能直接搜到这个 issue 在截断之后的修复提交、发布说明或讨论结局。agent 一旦看到这些，得分衡量的就是检索能力而不是分诊能力，Replay 的分数失真。live 运行面对的是刚提交的 issue，没有“未来”可以泄露，所以保留 web search。
+
 ## Considered Options
 
 - 只靠 deny 规则，接受 web search 和子代理：子代理里的拒绝和命令绕过父流的检查，复现核查和 Soft denial 判定都不再可靠。
