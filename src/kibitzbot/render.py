@@ -197,9 +197,30 @@ _LINK_DEFINITION = re.compile(
 _BRACKETED = re.compile(_LABEL)
 _HTML_COMMENT = re.compile(r"<!--(?:.*?-->|.*)", re.DOTALL)
 """An HTML comment; one never closed runs to the end of the text."""
-_HTML_TAG = re.compile(r"</?(?:a|img|source)\b", re.IGNORECASE)
-"""Start of an HTML tag that links (``<a>``, ``</a>``) or shows an image (``<img>``,
-``<source>`` in ``<picture>``)."""
+_HTML_ELEMENT_NAMES = """
+    a abbr address area article aside audio b base bdi bdo blockquote body br button
+    canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl
+    dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header
+    hgroup hr html i iframe img input ins kbd label legend li link main map mark math menu
+    meta meter nav noscript object ol optgroup option output p picture pre progress q rp
+    rt ruby s samp script search section select slot small source span strong style sub
+    summary sup svg table tbody td template textarea tfoot th thead time title tr track u
+    ul var video wbr
+    acronym applet basefont bgsound big blink center dir font frame frameset image
+    isindex keygen listing marquee menuitem multicol nextid nobr noembed noframes param
+    plaintext rb rtc spacer strike tt xmp
+"""
+"""Names the HTML parser makes elements of: the WHATWG HTML Standard's element index
+(https://html.spec.whatwg.org/multipage/indices.html#elements-3; ``svg`` and ``math``
+open SVG and MathML), then the obsolete elements it still parses (section 16, "Obsolete
+features"), ``image`` included, which the parser turns into ``<img>``. Any other name
+makes an unknown element, which can neither link nor show media."""
+_HTML_ELEMENTS = frozenset(_HTML_ELEMENT_NAMES.split())
+_HTML_TAG = re.compile(
+    rf"</?(?:{'|'.join(sorted(_HTML_ELEMENTS))})(?=[\t\n\f\r />])", re.IGNORECASE
+)
+"""Start of an opening or closing tag of an element in ``_HTML_ELEMENTS``: the name ends at
+whitespace, ``/`` or ``>`` as the parser reads it (``Vec<u8>`` names no ``u``)."""
 _DESTINATION = re.compile(r"\s*(?:<([^<>\n]*)>|(\S*))")
 """The URL opening an inline link's ``(...)`` part, before any title."""
 _BRACKET = re.compile(r"[\[\]]")
@@ -229,13 +250,14 @@ checks."""
 def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
     """Agent-written ``text`` made safe to post on ``repo``.
 
-    Drops HTML comments, closed or not; drops images (inline, reference-style with the
-    definitions only they used, and HTML); keeps the text of links pointing outside
-    ``repo`` and drops the link, judging each link by its destination whatever its text
-    holds (paired brackets included) and wherever its definition stands (block quotes,
-    list items); keeps no link whose parentheses hold brackets past its destination;
-    drops every HTML link tag, keeping its text; drops autolinks of any scheme outside
-    ``repo`` and email autolinks; removes ``@`` from every mention except the Reporter's,
+    Drops HTML comments, closed or not, and the tags of every HTML element (links, images,
+    media, frames, SVG and MathML among them), keeping the text between them; drops
+    images (inline, and reference-style with the definitions only they used); keeps the
+    text of links pointing outside ``repo`` and drops the link, judging each link by its
+    destination whatever its text holds (paired brackets included) and wherever its
+    definition stands (block quotes, list items); keeps no link whose parentheses hold
+    brackets past its destination; drops autolinks of any scheme outside ``repo`` and
+    email autolinks; removes ``@`` from every mention except the Reporter's,
     wherever it stands and however it is written; turns references to other repositories
     (``owner/name#12``) into code; then cuts to ``limit`` characters.
 
@@ -368,8 +390,8 @@ def _url(match: re.Match[str]) -> str:
 
 
 def _html_tags(text: str) -> str:
-    """``text`` without HTML link and image tags. A tag runs to the next ``>``; without
-    one it is not a tag."""
+    """``text`` without the tags of the elements in ``_HTML_ELEMENTS``, the text between
+    them kept. A tag runs to the next ``>``; without one it is not a tag."""
     parts: list[str] = []
     done = 0
     for match in _HTML_TAG.finditer(text):

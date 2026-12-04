@@ -350,8 +350,24 @@ def test_heading_language(
         # HTML comments go, closed or not, so they cannot split a mention from its @.
         ("cc @<!-- -->bob and <!-- hidden --> text", "cc bob and  text"),
         ("text <!-- never closed\n[x](//evil.example/)", "text"),
-        # HTML <source> carries an image like <img> does.
-        ('<picture><source srcset="//evil.example/p.png"></picture>', "<picture></picture>"),
+        # Every tag of an HTML element goes (the parser's alias <image> included), keeping
+        # the text between: no element can then link or show media.
+        ("a <image src=/o/r/raw/x.png> b", "a  b"),
+        ("a <IMAGE SRC=//e/x> b", "a  b"),
+        ('a <svg><image href="/o/r/raw/x.png"/></svg> b', "a  b"),
+        ('a <iframe src="/o/r"></iframe> b', "a  b"),
+        ('a <object data="/o/r/raw/x.swf">fallback</object> b', "a fallback b"),
+        ("a <embed src=/o/r/raw/x> b", "a  b"),
+        ("a <input type=image src=/o/r/raw/x.png> b", "a  b"),
+        ("a <audio src=/o/r/raw/x.mp3 controls></audio> b", "a  b"),
+        ("a <video poster=/o/r/raw/x.png></video> b", "a  b"),
+        ('a <picture><source srcset="//evil.example/p.png"></picture> b', "a  b"),
+        ("a <Details><summary>s</summary>t</details> b", "a st b"),
+        # Angle brackets around what no HTML element is named stay, as in generics.
+        (
+            "Use List<Integer>, Vec<String> or HashMap<String, Vec<u8>>.",
+            "Use List<Integer>, Vec<String> or HashMap<String, Vec<u8>>.",
+        ),
     ],
 )
 def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> None:
