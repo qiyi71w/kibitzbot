@@ -78,7 +78,7 @@ sudo install -D -o kibitz-run -g kibitz-run -m 0644 deploy/rootless/client-confi
   $RUN_HOME/.docker/config.json
 ```
 
-- `daemon.json` 让 dockerd 同时监听两个 socket：`/run/user/<run-uid>/docker.sock` 给 `kibitz-run` 自己，`/srv/kibitz-run/run/docker.sock` 给服务（`kibitz` 经组 `kibitz-run` 访问）。数据根在运行区的卷上，`runsc` 用 systrap 平台。
+- `daemon.json` 让 dockerd 同时监听两个 socket：`/run/user/<run-uid>/docker.sock` 给 `kibitz-run` 自己，`/srv/kibitz-run/run/docker.sock` 给服务（`kibitz` 经组 `kibitz-run` 访问）。`"group": "root"` 不能省：dockerd 默认把 socket 改给 `docker` 组，而 rootless dockerd 的 user namespace 里那个 gid 映射到 `kibitz-run` 的某个子 gid，服务用户就连不上；userns 里的组 0 对应宿主的 `kibitz-run` 组。数据根在运行区的卷上，`runsc` 用 systrap 平台。
 - `10-kibitz.conf` 让容器网络走 slirp4netns，出网包都从 `kibitz-run` 的 socket 发出，被第 2 步的过滤覆盖；dockerd 自己拉镜像经主机代理。
 - `client-config.json` 让 `docker build` 里的进程经 `10.0.2.2:3128`（容器看到的主机回环）出网。
 
@@ -102,10 +102,11 @@ sudo git clone <仓库> /opt/kibitzbot/releases/<commit>
 cd /opt/kibitzbot/releases/<commit> && sudo git checkout --detach <commit>
 sudo UV_PYTHON_INSTALL_DIR=/opt/kibitzbot/python uv sync --locked --no-dev
 sudo ln -sfn /opt/kibitzbot/releases/<commit> /opt/kibitzbot/current
-sudo install -d -o root -g kibitz -m 0750 /etc/kibitz/docker
+sudo install -d -o kibitz -g kibitz -m 0700 /var/lib/kibitz/docker
+sudo install -o kibitz -g kibitz -m 0600 deploy/rootless/client-config.json /var/lib/kibitz/docker/config.json
 ```
 
-`/etc/kibitz/docker` 是服务的 Docker 客户端配置目录（`DOCKER_CONFIG`），保持为空即可。
+`/var/lib/kibitz/docker` 是服务的 Docker 客户端配置目录（`DOCKER_CONFIG`）。它必须可写：`docker build`（buildx）在里面记录构建状态，放在 `/etc` 下会因只读而构建失败。`config.json` 让构建里的进程经主机代理出网（Exec 镜像的 apt、包仓库），与 `kibitz-run` 自己的客户端配置相同。
 
 ## 5. 配置和秘密
 
@@ -113,7 +114,7 @@ sudo install -d -o root -g kibitz -m 0750 /etc/kibitz/docker
 
 ```toml
 database = "/var/lib/kibitz/kibitz.db"
-profiles_dir = "/opt/kibitzbot/current/profiles"
+profiles_dir = "/etc/kibitz/profiles"
 clone_pool = "/srv/kibitz-run/clones"
 
 [github]
@@ -133,6 +134,8 @@ reader = "container"
 [alerts]
 kuma_push_url_file = "/var/lib/kibitz/secrets/kuma-push-url"
 ```
+
+`profiles_dir` 里只放这台主机要接入的仓库的 profile（`<owner>/<name>.yaml`），以及它们引用的 `images/<名字>/` 镜像定义，从仓库的 `profiles/` 复制过来（root 所有，组 `kibitz`，0640）。不要直接指向 release 里的 `profiles/`：服务会加载那里的全部 profile。`kibitz profile validate` 列出实际加载的 profile。
 
 秘密文件归 `kibitz`、权限 600，内容不经过命令行参数和终端输出。webhook secret 用随机值：
 
@@ -158,7 +161,7 @@ sudo /usr/local/lib/kibitz/agy-login
 ```sh
 cd /opt/kibitzbot/current
 sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml \
-  DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/etc/kibitz/docker \
+  DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/var/lib/kibitz/docker \
   .venv/bin/kibitz credentials install --from-volume kibitz-agy-login
 ```
 
@@ -202,7 +205,7 @@ GitHub 在 webhook 配置改动后不一定发 `ping`；没有新的投递时，
 ```sh
 cd /opt/kibitzbot/current
 sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml \
-  DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/etc/kibitz/docker \
+  DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/var/lib/kibitz/docker \
   .venv/bin/python deploy/n1-check.py --exec-image <profiles/images 下的镜像名> \
   --allow <镜像 egress.txt 里的主机>:443 ... \
   --deny <主机的私网地址:端口> <主机的公网地址:端口> <只监听 0.0.0.0 的服务端口> ...
@@ -210,12 +213,13 @@ sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml \
 
 它按一次真实运行的方式起容器，检查：Exec 直连任何地址都失败（云元数据、私网、CGNAT、公网和 `--deny` 列出的主机地址），经代理能到 `--allow` 列出的包仓库、到不了别的主机；Exec 里找不到凭据文件和状态目录，挂载只有 worktree 和共享缓存；Harness 经代理只能到 agy 的主机，直连失败。每项一行 JSON，最后一行是汇总，全部通过时退出码为 0。加 `--memory` 还会检查 Exec 用满内存上限时被杀、之后能正常起新容器。Exec 镜像里只需要 bash 和 coreutils。
 
-另外，运行区共享组的布局（`shared_group`）要在部署主机的 rootless daemon 上跑一次 Docker 集成测试（在本机的 rootful Docker 上这部分会跳过）。在服务用户能写的一份单独检出里装上开发依赖运行，不要动 `/opt/kibitzbot/current`：
+另外，运行区共享组的布局（`shared_group`）要在部署主机的 rootless daemon 上、用 gVisor 跑一次 Docker 集成测试（在本机的 rootful Docker 上这部分会跳过；不共享组的那一半在部署主机上没有意义，用 `-k shared-group` 只跑共享组的）。在服务用户能写的一份单独检出里装上开发依赖运行，不要动 `/opt/kibitzbot/current`；`--basetemp` 要在状态目录（setgid、属组 `kibitz-run`）下面的一个子目录里：
 
 ```sh
 sudo -u kibitz sh -c 'cd <单独的检出> && uv sync --locked && \
-  DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/etc/kibitz/docker KIBITZ_DOCKER=1 \
-  .venv/bin/pytest -q tests/test_runtime_docker.py --basetemp=/srv/kibitz-run/state/test'
+  DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/var/lib/kibitz/docker \
+  KIBITZ_DOCKER=1 KIBITZ_DOCKER_RUNTIME=runsc \
+  .venv/bin/pytest -q tests/test_runtime_docker.py -k shared-group --basetemp=/srv/kibitz-run/state/test/t'
 ```
 
 ## 10. 告警

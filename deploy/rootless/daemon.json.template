@@ -4,6 +4,7 @@
     "unix:///run/user/<run-uid>/docker.sock",
     "unix:///srv/kibitz-run/run/docker.sock"
   ],
+  "group": "root",
   "runtimes": {
     "runsc": {
       "path": "/usr/local/bin/runsc",

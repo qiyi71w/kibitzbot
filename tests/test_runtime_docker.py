@@ -104,7 +104,8 @@ def backend(
     The shared layout needs a rootless daemon, where a container's group 0 is the daemon
     user's group; on a rootful one it is the host's root group. Run it with the state
     under a setgid directory of the daemon user's group, from the Orchestrator's user:
-    ``--basetemp=<run area>/test`` (the deployment check)."""
+    ``--basetemp=<run area>/test/<dir>`` (the deployment check). ``KIBITZ_DOCKER_RUNTIME``
+    sets the containers' OCI runtime (for example ``runsc``)."""
     if request.param:
         security = Docker().text("info", "--format", "{{json .SecurityOptions}}")
         if "rootless" not in security:
@@ -113,10 +114,18 @@ def backend(
     state = tmp_path / "state"
     umask = os.umask(0o022)
     if request.param:
+        # pytest creates its directories 0700; the daemon user reaches the state through
+        # them by the group, as it reaches the run area's state directory in a deployment.
+        for directory in (tmp_path.parent, tmp_path):
+            directory.chmod(directory.stat().st_mode | 0o050)
         state.mkdir()
         state.chmod(0o2770)
     config = RuntimeConfig(
-        state_dir=state, profiles_dir=tmp_path, prefix=prefix, shared_group=request.param
+        state_dir=state,
+        profiles_dir=tmp_path,
+        prefix=prefix,
+        shared_group=request.param,
+        container_runtime=os.environ.get("KIBITZ_DOCKER_RUNTIME") or None,
     )
     backend = FakeHarnessBackend(config, fake_harness_image)
     try:

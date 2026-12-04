@@ -14,7 +14,8 @@ SupplementaryGroups=kibitz-run
 UMask=0007
 Environment=KIBITZ_CONFIG=/etc/kibitz/kibitz.toml
 Environment=DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock
-Environment=DOCKER_CONFIG=/etc/kibitz/docker
+# Writable: docker build (buildx) keeps its state here; /etc is read-only to the service.
+Environment=DOCKER_CONFIG=/var/lib/kibitz/docker
 ExecStart=/opt/kibitzbot/current/.venv/bin/kibitz serve
 Restart=on-failure
 RestartSec=10
