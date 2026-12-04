@@ -13,12 +13,16 @@ git with that ``.git`` as the repository (see ``workspace_patch``).
 
 from __future__ import annotations
 
+import contextlib
+import io
+import itertools
 import os
 import stat
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import cast
 
 from kibitzbot.runtime.settings import WORKSPACE_CUSTOMIZATION_DIRS
 
@@ -74,8 +78,8 @@ def workspace_patch(
     consulted, and without a configured driver an attribute in the checkout runs nothing.
 
     Before git stores or reads any content, the new and changed files are counted and
-    measured (``lstat``); beyond ``max_files`` or ``max_bytes`` this fails with
-    ``PatchTooLarge``.
+    measured (``lstat``) as git lists them; past ``max_files`` or ``max_bytes`` the listing
+    stops and this fails with ``PatchTooLarge``.
     """
     objects = _git(source, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     with tempfile.TemporaryDirectory(prefix="kibitz-patch-", dir=scratch) as tmp:
@@ -90,12 +94,15 @@ def workspace_patch(
         }
         run_git(work, ("read-tree", commit), env=env)
         pinned = [f":(top,exclude){name}" for name in WORKSPACE_CUSTOMIZATION_DIRS]
-        files, size = _change_size(work, commit, pinned, env)
-        if files > max_files or size > max_bytes:
-            raise PatchTooLarge(
-                f"{files} new or changed files with {size} bytes; at most {max_files} files "
-                f"and {max_bytes} bytes are taken over"
-            )
+        _check_change_size(
+            work,
+            commit,
+            pinned,
+            env,
+            errors=Path(tmp) / "ls-files.err",
+            max_files=max_files,
+            max_bytes=max_bytes,
+        )
         run_git(work, ("add", "--all", "--", ".", *pinned), env=env)
         return run_git(
             work,
@@ -104,38 +111,56 @@ def workspace_patch(
         )
 
 
-def _change_size(
-    work: Path, commit: str, pinned: list[str], env: Mapping[str, str]
-) -> tuple[int, int]:
-    """How many files ``git add`` would store for the checkout, and their total size: every
-    untracked file that is not ignored, and every tracked file whose type or size differs
-    from the commit's (one of the same size adds at most what the commit already holds)."""
+def _check_change_size(
+    work: Path,
+    commit: str,
+    pinned: list[str],
+    env: Mapping[str, str],
+    *,
+    errors: Path,
+    max_files: int,
+    max_bytes: int,
+) -> None:
+    """Fail with ``PatchTooLarge`` once the files ``git add`` would store for the checkout
+    pass ``max_files`` or ``max_bytes``: every untracked file that is not ignored, and
+    every tracked file whose type or size differs from the commit's (one of the same size
+    adds at most what the commit already holds). The untracked files are counted as git
+    lists them, and git is stopped at the limit, so however many there are neither their
+    names nor git's output pile up."""
     committed: dict[bytes, tuple[bytes, int]] = {}
     listing = run_git(work, ("ls-tree", "-r", "-l", "-z", commit), env=env)
     for entry in filter(None, listing.split(b"\0")):
         meta, path = entry.split(b"\t", 1)
         mode, _, _, size = meta.split()
         committed[path] = (mode, int(size) if size != b"-" else 0)
-    untracked = run_git(
-        work, ("ls-files", "-z", "--others", "--exclude-standard", "--", ".", *pinned), env=env
-    )
     root = os.fsencode(work)
     files = size = 0
-    for path in [*filter(None, untracked.split(b"\0")), *committed]:
-        try:
-            info = os.lstat(os.path.join(root, path))
-        except FileNotFoundError:
-            continue
-        if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-            continue
-        if path in committed:
-            mode, length = committed[path]
-            link = stat.S_ISLNK(info.st_mode)
-            if (mode == b"120000") == link and info.st_size == length:
+    untracked = _git_records(
+        work,
+        ("ls-files", "-z", "--others", "--exclude-standard", "--", ".", *pinned),
+        env=env,
+        errors=errors,
+    )
+    with contextlib.closing(untracked):
+        for path in itertools.chain(untracked, committed):
+            try:
+                info = os.lstat(os.path.join(root, path))
+            except FileNotFoundError:
                 continue
-        files += 1
-        size += info.st_size
-    return files, size
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                continue
+            if path in committed:
+                mode, length = committed[path]
+                link = stat.S_ISLNK(info.st_mode)
+                if (mode == b"120000") == link and info.st_size == length:
+                    continue
+            files += 1
+            size += info.st_size
+            if files > max_files or size > max_bytes:
+                raise PatchTooLarge(
+                    f"more than {max_files} new or changed files or {max_bytes} bytes "
+                    f"({files} files with {size} bytes counted when the count stopped)"
+                )
 
 
 def apply_patch(worktree: Path, patch: bytes) -> None:
@@ -157,6 +182,45 @@ def run_git(
     env: Mapping[str, str] | None = None,
     stdin: bytes | None = None,
 ) -> bytes:
+    command, full_env = _git_command(cwd, args, env)
+    proc = subprocess.run(  # noqa: S603
+        command, input=stdin, capture_output=True, env=full_env, check=False
+    )
+    if proc.returncode != 0:
+        raise _git_failed(args, proc.stderr)
+    return proc.stdout
+
+
+def _git_records(
+    cwd: Path, args: tuple[str, ...], *, env: Mapping[str, str], errors: Path
+) -> Iterator[bytes]:
+    """The NUL-separated records of ``git args``' output, read as git writes them. Closing
+    the iterator early kills git. Its error output goes to the file ``errors`` (a pipe
+    could fill up and stall git)."""
+    command, full_env = _git_command(cwd, args, env)
+    with errors.open("w+b") as stderr:
+        proc = subprocess.Popen(  # noqa: S603
+            command, stdout=subprocess.PIPE, stderr=stderr, env=full_env
+        )
+        stdout = cast(io.BufferedReader, proc.stdout)
+        try:
+            rest = b""
+            while chunk := stdout.read1(1 << 16):
+                *records, rest = (rest + chunk).split(b"\0")
+                yield from filter(None, records)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            stdout.close()
+            returncode = proc.wait()
+        if returncode != 0:
+            stderr.seek(max(0, os.fstat(stderr.fileno()).st_size - 2000))
+            raise _git_failed(args, stderr.read())
+
+
+def _git_command(
+    cwd: Path | None, args: tuple[str, ...], env: Mapping[str, str] | None
+) -> tuple[list[str], dict[str, str]]:
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": "/nonexistent",
@@ -177,14 +241,9 @@ def run_git(
     ]
     if cwd is not None:
         base += ["-C", str(cwd)]
-    proc = subprocess.run(  # noqa: S603
-        [*base, *args],
-        input=stdin,
-        capture_output=True,
-        env={**base_env, **(env or {})},
-        check=False,
-    )
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", "replace").strip()[-500:]
-        raise WorktreeError(f"git {args[0]} failed: {stderr}")
-    return proc.stdout
+    return [*base, *args], {**base_env, **(env or {})}
+
+
+def _git_failed(args: tuple[str, ...], stderr: bytes) -> WorktreeError:
+    message = stderr.decode("utf-8", "replace").strip()[-500:]
+    return WorktreeError(f"git {args[0]} failed: {message}")

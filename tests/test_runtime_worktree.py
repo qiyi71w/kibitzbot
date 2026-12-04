@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -101,6 +104,40 @@ def test_changes_beyond_the_limits_fail_before_git_stores_them(
         _patch(work, source, **limits)
 
     assert list(_scratch(work).iterdir()) == []
+
+
+def test_counting_stops_listing_new_files_once_beyond_the_limit(
+    tmp_path: Path, source: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past ``max_files`` the listing of new files is neither read on nor waited for: git
+    is stopped while it still has names to write (far more than a pipe holds)."""
+    work = _checkout(source, tmp_path / "work")
+    for index in range(2000):
+        (work / f"{index:04}{'x' * 200}.txt").touch()
+    started: list[subprocess.Popen[bytes]] = []
+
+    class Recording(subprocess.Popen):  # type: ignore[type-arg]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    measured: list[str] = []
+    lstat = os.lstat
+
+    def counting(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fsdecode(path).endswith(".txt"):
+            measured.append(os.fsdecode(path))
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    monkeypatch.setattr(os, "lstat", counting)
+
+    with pytest.raises(PatchTooLarge):
+        _patch(work, source, max_files=5)
+
+    assert len(measured) <= 6
+    (listing,) = [proc for proc in started if "ls-files" in proc.args]
+    assert listing.returncode == -signal.SIGKILL
 
 
 def test_ignored_and_same_size_files_do_not_count_toward_the_limits(

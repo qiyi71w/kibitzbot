@@ -546,7 +546,10 @@ def test_replay_rerun_of_too_large_workspace_changes_fails_the_audit_with_the_re
     assert outcome.audit is AuditStatus.FAILED
     assert outcome.result.verdict.outcome is ReproductionOutcome.NOT_REPRODUCED
     [problem] = _summary(tmp_path)["audit_problems"]
-    assert problem.startswith("the agent's workspace changes are too large: 1 new or changed")
+    assert problem.startswith(
+        "the agent's workspace changes are too large: more than 10000 new or changed files "
+        "or 10 bytes"
+    )
     assert backend.sandboxes == []
     record_dir = tmp_path / "records" / backend.specs[0].run_id
     assert not (record_dir / "workspace.patch").exists()
