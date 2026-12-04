@@ -1,8 +1,13 @@
-"""GitHub REST client acting as the kibitzbot App.
+"""GitHub client acting as the kibitzbot App.
 
-Requests to a repository use that repository's installation token (one hour validity),
-exchanged with an App JWT signed by the App private key. The private key never leaves
-this process. Pass ``transport`` to substitute the network (tests use
+Requests to a repository use an installation token (one hour validity), exchanged with an
+App JWT signed by the App private key; the private key never leaves this process. A
+repository the App is installed on is read and written with its own installation's token.
+A repository without the App is read with the token of ``public_read_installation`` when
+one is configured: that token sees the repository's public data only, and writes to such a
+repository are refused here before any request. Without that setting the repository fails
+closed with ``NotInstalled``. Every reader (service, issue index, onboarding) goes through
+this one choice. Pass ``transport`` to substitute the network (tests use
 ``kibitzbot.testing.fake_github``).
 """
 
@@ -15,7 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 import jwt
@@ -26,6 +31,11 @@ log = logging.getLogger(__name__)
 
 _TOKEN_MARGIN = timedelta(minutes=5)
 _PAGE = 100
+_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "kibitzbot",
+}
 
 
 class GitHubError(RuntimeError):
@@ -35,7 +45,27 @@ class GitHubError(RuntimeError):
 
 
 class NotInstalled(GitHubError):
-    """The App has no installation covering the repository."""
+    """The App is not installed on the repository and no public-read installation is set."""
+
+
+class RepoReader(Protocol):
+    """Read-only access to one repository's REST resources (paths below ``/repos/<repo>``)."""
+
+    def get(self, repo: str, path: str, params: Mapping[str, Any] | None = None) -> Any: ...
+
+
+def read_pages(
+    reader: RepoReader, repo: str, path: str, params: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """Every item of a paginated list resource."""
+    items: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = reader.get(repo, path, {**(params or {}), "per_page": _PAGE, "page": page})
+        items.extend(batch)
+        if len(batch) < _PAGE:
+            return items
+        page += 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +75,10 @@ class IssueSnapshot:
     issue: Issue
     open: bool
     is_pull_request: bool
+
+
+APP_SOURCE = "the kibitzbot App's installation token"
+PUBLIC_READ_SOURCE = "the token of App installation {installation} (public data, read-only)"
 
 
 class GitHubApp:
@@ -57,28 +91,28 @@ class GitHubApp:
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         installation_lookup: Callable[[str], int | None] = lambda repo: None,
+        public_read_installation: int | None = None,
         rate_floor: int | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """``rate_floor``: when a response reports fewer remaining requests than this in its
+        """``public_read_installation``: installation whose token reads repositories the App
+        is not installed on (their public data only). ``None``: such repositories raise
+        ``NotInstalled``.
+
+        ``rate_floor``: when a response reports fewer remaining requests than this in its
         rate-limit resource (``core``, ``graphql``...), wait until that resource resets
         before the next request. The budget is shared with every other use of the App."""
         self._app_id = app_id
         self._private_key = private_key
         self._clock = clock
         self._installation_lookup = installation_lookup
+        self._public_read_installation = public_read_installation
         self._http = httpx.Client(
-            base_url=api_url,
-            transport=transport,
-            timeout=30.0,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "kibitzbot",
-            },
+            base_url=api_url, transport=transport, timeout=30.0, headers=_HEADERS
         )
         self._tokens: dict[int, tuple[str, datetime]] = {}
         self._installations: dict[str, int] = {}
+        self._public_read: set[str] = set()
         self._lock = threading.Lock()
         self._rate_floor = rate_floor
         self._sleep = sleep
@@ -111,10 +145,18 @@ class GitHubApp:
             try:
                 data = self._request("GET", f"/repos/{repo}/installation", auth=self._app_auth())
             except GitHubError as exc:
-                if exc.status == 404:
-                    raise NotInstalled(f"{repo}: the App is not installed here", 404) from exc
-                raise
-            found = int(data["id"])
+                if exc.status != 404:
+                    raise
+                if self._public_read_installation is None:
+                    raise NotInstalled(
+                        f"{repo}: the App is not installed here and no public-read "
+                        "installation is configured ([github] public_read_installation)",
+                        404,
+                    ) from exc
+                found = self._public_read_installation
+                self._public_read.add(key)
+            else:
+                found = int(data["id"])
         self._installations[key] = found
         return found
 
@@ -164,14 +206,37 @@ class GitHubApp:
             self._sleep(wait)
 
     def _repo(self, method: str, repo: str, path: str, **kwargs: Any) -> Any:
-        return self._request(
-            method, f"/repos/{repo}{path}", auth=f"token {self._token(repo)}", **kwargs
-        )
+        token = self._token(repo)
+        if method != "GET" and repo.casefold() in self._public_read:
+            raise GitHubError(f"{method} /repos/{repo}{path}: {repo} is read-only for kibitzbot")
+        return self._request(method, f"/repos/{repo}{path}", auth=f"token {token}", **kwargs)
 
     # Reads -------------------------------------------------------------------------
 
+    def read_source(self, repo: str) -> str:
+        """How ``repo`` is read; raises ``NotInstalled`` when it cannot be."""
+        installation = self._installation_id(repo)
+        if repo.casefold() in self._public_read:
+            return PUBLIC_READ_SOURCE.format(installation=installation)
+        return APP_SOURCE
+
+    def get(self, repo: str, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        return self._repo("GET", repo, path, params=params)
+
+    def graphql(
+        self, repo: str, query: str, variables: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """A read-only GraphQL query with the token that reads ``repo``: the whole response,
+        whose ``errors`` may accompany partial ``data``."""
+        return self._request(
+            "POST",
+            "/graphql",
+            auth=f"token {self._token(repo)}",
+            json={"query": query, "variables": dict(variables)},
+        )
+
     def labels(self, repo: str) -> list[str]:
-        return [label["name"] for label in self._pages(repo, "/labels")]
+        return [label["name"] for label in read_pages(self, repo, "/labels")]
 
     def default_branch_head(self, repo: str) -> str:
         branch = self._repo("GET", repo, "")["default_branch"]
@@ -187,7 +252,7 @@ class GitHubApp:
                 body=c.get("body") or "",
                 created_at=_time(c["created_at"]),
             )
-            for c in self._pages(repo, f"/issues/{number}/comments")
+            for c in read_pages(self, repo, f"/issues/{number}/comments")
         )
         return IssueSnapshot(
             issue=Issue(
@@ -200,33 +265,6 @@ class GitHubApp:
             ),
             open=data["state"] == "open",
             is_pull_request="pull_request" in data,
-        )
-
-    def _pages(self, repo: str, path: str) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        page = 1
-        while True:
-            batch = self._repo("GET", repo, path, params={"per_page": _PAGE, "page": page})
-            items.extend(batch)
-            if len(batch) < _PAGE:
-                return items
-            page += 1
-
-    # Reads for the issue index -----------------------------------------------------
-
-    def get(self, repo: str, path: str, params: Mapping[str, Any] | None = None) -> Any:
-        return self._repo("GET", repo, path, params=params)
-
-    def graphql(
-        self, repo: str, query: str, variables: Mapping[str, Any]
-    ) -> Mapping[str, Any] | None:
-        """A GraphQL query with ``repo``'s installation token: the whole response, whose
-        ``errors`` may accompany partial ``data``."""
-        return self._request(
-            "POST",
-            "/graphql",
-            auth=f"token {self._token(repo)}",
-            json={"query": query, "variables": dict(variables)},
         )
 
     # Writes (only ``kibitzbot.writes`` and the Draft publisher call these) ------------

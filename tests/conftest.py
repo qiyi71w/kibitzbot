@@ -58,9 +58,22 @@ def profile_yaml(
     )
 
 
-def write_config(env: Env, api_url: str, *, script: str = "[]\n", extra: str = "") -> Path:
+def write_config(
+    env: Env,
+    api_url: str,
+    *,
+    script: str = "[]\n",
+    extra: str = "",
+    public_read_installation: int | None = None,
+) -> Path:
     """A ``kibitz.toml`` for the CLI over ``env``'s database and profiles; ``extra`` adds
-    top-level settings and ``script`` is the fake runner's script."""
+    top-level settings, ``script`` is the fake runner's script and
+    ``public_read_installation`` sets ``[github] public_read_installation``."""
+    public_read = (
+        f"public_read_installation = {public_read_installation}\n"
+        if public_read_installation is not None
+        else ""
+    )
     (env.tmp / "app.pem").write_text(env.private_key)
     (env.tmp / "webhook-secret").write_text(SECRET.decode() + "\n")
     (env.tmp / "script.yaml").write_text(script)
@@ -76,6 +89,7 @@ app_id = {APP_ID}
 private_key_file = "app.pem"
 webhook_secret_file = "webhook-secret"
 api_url = "{api_url}"
+{public_read}
 
 [shadow]
 repo = "{SHADOW}"

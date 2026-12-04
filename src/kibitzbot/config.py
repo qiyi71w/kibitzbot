@@ -30,6 +30,9 @@ class GitHubConfig:
     api_url: str = DEFAULT_API_URL
     app_slug: str = "kibitzbot"
     """The App's slug: its bot account is ``<slug>[bot]`` and ``@<slug>`` mentions it."""
+    public_read_installation: int | None = None
+    """Installation whose token reads repositories the App is not installed on (their public
+    data, read-only). ``None``: such repositories cannot be read (fail closed)."""
 
     @property
     def bot_login(self) -> str:
@@ -70,10 +73,6 @@ class AlertsConfig:
 class IndexConfig:
     reconcile_interval: timedelta = timedelta(hours=6)
     """How often ``serve`` reconciles the issue index with GitHub."""
-    public_read_repos: tuple[str, ...] = ()
-    """Public repositories without the App that the index reads anyway (e.g. for Replay)."""
-    public_read_installation: int | None = None
-    """Installation whose token reads ``public_read_repos`` (public data only, read-only)."""
     rate_floor: int = 1000
     """Index reads pause while GitHub reports fewer remaining requests than this (per
     rate-limit resource), until the budget resets."""
@@ -159,6 +158,7 @@ def load_config(path: Path) -> Config:
             webhook_secret_file=file(github, "webhook_secret_file", "github"),
             api_url=github.get("api_url", DEFAULT_API_URL).rstrip("/"),
             app_slug=github.get("app_slug", "kibitzbot"),
+            public_read_installation=_installation(github),
         ),
         shadow=ShadowConfig(
             repo=_require(shadow, "repo", str, "shadow"),
@@ -181,25 +181,17 @@ def _index_config(table: Any) -> IndexConfig:
     hours = table.get("reconcile_hours", 6)
     if not isinstance(hours, int | float) or isinstance(hours, bool) or hours <= 0:
         raise ConfigError("index: 'reconcile_hours' must be a positive number")
-    repos = table.get("public_read_repos", [])
-    if not isinstance(repos, list) or not all(
-        isinstance(r, str) and r.count("/") == 1 for r in repos
-    ):
-        raise ConfigError("index: 'public_read_repos' must be a list of 'owner/name'")
-    installation = table.get("public_read_installation")
-    if repos and (not isinstance(installation, int) or isinstance(installation, bool)):
-        raise ConfigError(
-            "index: 'public_read_repos' needs 'public_read_installation' (an installation id)"
-        )
     floor = table.get("rate_floor", 1000)
     if not isinstance(floor, int) or isinstance(floor, bool) or floor < 0:
         raise ConfigError("index: 'rate_floor' must be a non-negative integer")
-    return IndexConfig(
-        reconcile_interval=timedelta(hours=float(hours)),
-        public_read_repos=tuple(repos),
-        public_read_installation=installation if repos else None,
-        rate_floor=floor,
-    )
+    return IndexConfig(reconcile_interval=timedelta(hours=float(hours)), rate_floor=floor)
+
+
+def _installation(github: dict[str, Any]) -> int | None:
+    value = github.get("public_read_installation")
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+        raise ConfigError("github: 'public_read_installation' must be an installation id")
+    return value
 
 
 def _require(table: dict[str, Any], key: str, kind: type | tuple[type, ...], where: str) -> Any:

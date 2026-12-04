@@ -146,8 +146,9 @@ class ProjectRegistry:
     """Profiles by repository, each checked against the repository's labels before use.
 
     A profile whose mapped labels are missing pauses its project (fail closed) and the check
-    is repeated on the next use until it passes. Failing to read the labels raises, so the
-    caller keeps the event or job for later instead of dropping it.
+    is repeated on the next use until it passes. So does a repository the App cannot read at
+    all (not installed, no ``[github] public_read_installation``). Failing to read the labels
+    otherwise raises, so the caller keeps the event or job for later instead of dropping it.
     """
 
     def __init__(self, profiles_dir: Path, github: GitHubApp) -> None:
@@ -170,7 +171,11 @@ class ProjectRegistry:
             return None, "no profile"
         if key in self._checked:
             return profile, None
-        missing = missing_labels(profile, self._github.labels(profile.repo))
+        try:
+            labels = self._github.labels(profile.repo)
+        except NotInstalled as exc:
+            return None, f"project paused: {exc}"
+        missing = missing_labels(profile, labels)
         if missing:
             return None, "project paused: labels missing from repository: " + ", ".join(missing)
         self._checked.add(key)
@@ -530,13 +535,8 @@ def build_orchestrator(
     if factory is None:
         raise ValueError(f"unknown runner kind {config.runner.kind!r}")
     store = Store(config.database)
-    github = GitHubApp(
-        config.github.app_id,
-        config.github.private_key_file.read_text(encoding="utf-8"),
-        api_url=config.github.api_url,
-        transport=transport,
-        clock=clock,
-        installation_lookup=store.installation_for,
+    github = github_app(
+        config, transport=transport, clock=clock, installation_lookup=store.installation_for
     )
     push = kuma_push(config)
     registry = ProjectRegistry(config.profiles_dir, github)
@@ -577,33 +577,36 @@ def index_reader(
     transport: httpx.BaseTransport | None = None,
     clock: Clock = utc_now,
 ) -> GitHubApp:
-    """The index's GitHub reads. Repositories the App is installed on are read with their
-    own installation token; ``[index] public_read_repos`` (public repositories without the
-    App) with the token of ``public_read_installation``. Any other repository fails closed
-    with ``NotInstalled``. Reads pause while a rate-limit budget is below ``rate_floor``."""
-    public = {
-        repo.casefold(): config.index.public_read_installation
-        for repo in config.index.public_read_repos
-    }
+    """The index's GitHub reads: ``github_app`` with the ``[index] rate_floor`` pause."""
+    return github_app(
+        config,
+        transport=transport,
+        clock=clock,
+        installation_lookup=store.installation_for,
+        rate_floor=config.index.rate_floor,
+    )
 
-    def installation(repo: str) -> int | None:
-        return public.get(repo.casefold()) or store.installation_for(repo)
 
+def github_app(
+    config: Config,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    clock: Clock = utc_now,
+    installation_lookup: Callable[[str], int | None] = lambda repo: None,
+    rate_floor: int | None = None,
+) -> GitHubApp:
+    """The one way kibitzbot reaches GitHub: the App, reading repositories without it
+    through ``[github] public_read_installation`` (public data only) or failing closed."""
     return GitHubApp(
         config.github.app_id,
         config.github.private_key_file.read_text(encoding="utf-8"),
         api_url=config.github.api_url,
         transport=transport,
         clock=clock,
-        installation_lookup=installation,
-        rate_floor=config.index.rate_floor,
+        installation_lookup=installation_lookup,
+        public_read_installation=config.github.public_read_installation,
+        rate_floor=rate_floor,
     )
-
-
-def index_repos(config: Config, registry: ProjectRegistry) -> list[str]:
-    """Repositories the index keeps: those with a profile, plus the public-read ones."""
-    repos = {repo.casefold(): repo for repo in [*registry.repos(), *config.index.public_read_repos]}
-    return sorted(repos.values(), key=str.casefold)
 
 
 def reconcile_index(sync: IndexSync, repos: list[str]) -> None:
@@ -611,12 +614,8 @@ def reconcile_index(sync: IndexSync, repos: list[str]) -> None:
     for repo in repos:
         try:
             report = sync.reconcile(repo)
-        except NotInstalled:
-            log.error(
-                "issue index: %s is not covered by an App installation; list it in "
-                "[index] public_read_repos (with public_read_installation) or install the App",
-                repo,
-            )
+        except NotInstalled as exc:
+            log.error("issue index: %s", exc)
         except (GitHubError, httpx.HTTPError) as exc:
             log.warning("issue index: reconciling %s failed: %s", repo, exc)
         else:
@@ -673,7 +672,7 @@ def serve(config: Config) -> None:
                 target=_index_reconciliation,
                 args=(
                     orchestrator.index,
-                    index_repos(config, orchestrator.registry),
+                    orchestrator.registry.repos(),
                     config.index.reconcile_interval.total_seconds(),
                     stop,
                 ),

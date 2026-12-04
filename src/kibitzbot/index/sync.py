@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
-from kibitzbot.github import GitHubError
+from kibitzbot.github import GitHubError, RepoReader, read_pages
 from kibitzbot.index.records import (
     CommentRecord,
     Event,
@@ -48,31 +48,12 @@ RECONCILE_MARGIN = timedelta(minutes=10)
 """Incremental reconciliation re-reads items updated this long before the last one began."""
 
 
-class IndexReader(Protocol):
-    """Read access to GitHub: REST below ``/repos/<repo>`` plus GraphQL.
-    ``kibitzbot.github.GitHubApp`` implements it."""
-
-    def get(self, repo: str, path: str, params: Mapping[str, Any] | None = None) -> Any: ...
+class IndexReader(RepoReader, Protocol):
+    """``RepoReader`` plus GraphQL; ``kibitzbot.github.GitHubApp`` implements it."""
 
     def graphql(
         self, repo: str, query: str, variables: Mapping[str, Any]
     ) -> Mapping[str, Any] | None: ...
-
-
-_PAGE = 100
-
-
-def _pages(
-    reader: IndexReader, repo: str, path: str, params: Mapping[str, Any] | None = None
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        batch = reader.get(repo, path, {**(params or {}), "per_page": _PAGE, "page": page})
-        items.extend(batch)
-        if len(batch) < _PAGE:
-            return items
-        page += 1
 
 
 _EDITS = "userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editedAt diff } }"
@@ -121,7 +102,7 @@ def fetch_item(
             raise
         if not isinstance(issue, Mapping) or issue.get("number") != number:
             return None
-    timeline = _pages(reader, repo, f"/issues/{number}/timeline")
+    timeline = read_pages(reader, repo, f"/issues/{number}/timeline")
     thread = _thread(reader, repo, number)
 
     updated_at = _time(issue["updated_at"])
@@ -364,7 +345,7 @@ class IndexSync:
         previous_max = max(known, default=0)
         fetched = removed = 0
         listed: set[int] = set()
-        for issue in _pages(self.reader, repo, "/issues", params):
+        for issue in read_pages(self.reader, repo, "/issues", params):
             number = int(issue["number"])
             record = fetch_item(self.reader, repo, number, self._clock(), issue)
             if record is not None:

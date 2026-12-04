@@ -14,17 +14,18 @@ from typing import Any
 
 import pytest
 
-from conftest import APP_ID, TARGET, Env, write_config
+from conftest import APP_ID, TARGET, Env, profile_yaml, write_config
 from kibitzbot.cli import main
 from kibitzbot.context import RunContext
-from kibitzbot.github import GitHubApp, NotInstalled
+from kibitzbot.github import GitHubApp, GitHubError
 from kibitzbot.index.query import OUTPUT_BUDGET, IssueIndex, index_tools
 from kibitzbot.index.store import IndexStore
 from kibitzbot.index.sync import IndexSync
 from kibitzbot.issue import Issue
 from kibitzbot.runtime.mcp import McpServer
 from kibitzbot.runtime.phase_runner import classification_prompt
-from kibitzbot.testing.fake_github import serve_http
+from kibitzbot.service import ProjectRegistry
+from kibitzbot.testing.fake_github import DEFAULT_LABELS, serve_http
 from kibitzbot.testing.profiles import lizzieyzy_next_test_profile
 from kibitzbot.testing.webhooks import issue_opened
 
@@ -599,29 +600,55 @@ def test_a_failed_refresh_keeps_the_mark(env: Env, index) -> None:
 PUBLIC = "example/public-project"
 
 
-def test_a_repository_without_the_app_fails_closed_until_configured(env: Env, capsys) -> None:
-    env.github.add_repo(PUBLIC, 0).public = True
+def _public_repo(env: Env) -> None:
+    repo = env.github.add_repo(PUBLIC, None, public=True, labels=(*DEFAULT_LABELS, "needs-info"))
     env.github.put_item(
         PUBLIC, _issue(1, "Public issue", "text", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
     )
-    reader = GitHubApp(APP_ID, env.private_key, transport=env.github.transport())
-    with pytest.raises(NotInstalled):
-        IndexSync(IndexStore(env.db), reader, env.clock).reconcile(PUBLIC)
+    assert repo.installation_id is None
 
+
+def test_the_index_reads_a_repository_without_the_app_only_through_the_configured_installation(
+    env: Env, capsys
+) -> None:
+    _public_repo(env)
     with serve_http(env.github) as url:
-        config = write_config(env, url)
-        assert main(["--config", str(config), "index", "sync", PUBLIC]) == 1
-        assert "public_read_repos" in capsys.readouterr().err
+        assert main(["--config", str(write_config(env, url)), "index", "sync", PUBLIC]) == 1
+        assert "public_read_installation" in capsys.readouterr().err
 
-        config.write_text(
-            config.read_text()
-            + f'\n[index]\npublic_read_repos = ["{PUBLIC}"]\npublic_read_installation = 1\n'
-        )
-        assert main(["--config", str(config), "index", "sync", PUBLIC]) == 0
-        assert main(["--config", str(config), "index", "show", f"{PUBLIC}#1"]) == 0
+        config = str(write_config(env, url, public_read_installation=1))
+        assert main(["--config", config, "index", "sync", PUBLIC]) == 0
+        assert main(["--config", config, "index", "show", f"{PUBLIC}#1"]) == 0
     assert '"title":"Public issue"' in capsys.readouterr().out
     assert not [w for w in env.github.writes if w.path.startswith(f"/repos/{PUBLIC}")]
     assert env.github.revoked == [1]  # the token of the successful sync, revoked after use
+
+
+def test_the_service_checks_labels_of_a_repository_without_the_app_the_same_way(
+    env: Env,
+) -> None:
+    _public_repo(env)
+    (env.profiles / "public.yaml").write_text(profile_yaml(PUBLIC))
+
+    unconfigured = ProjectRegistry(
+        env.profiles, GitHubApp(APP_ID, env.private_key, transport=env.github.transport())
+    )
+    profile, problem = unconfigured.active(PUBLIC)
+    assert profile is None
+    assert problem is not None
+    assert "public_read_installation" in problem
+
+    app = GitHubApp(
+        APP_ID, env.private_key, transport=env.github.transport(), public_read_installation=1
+    )
+    profile, problem = ProjectRegistry(env.profiles, app).active(PUBLIC)
+    assert problem is None
+    assert profile is not None
+    assert profile.repo == PUBLIC
+    assert app.issue(PUBLIC, 1).issue.title == "Public issue"
+    with pytest.raises(GitHubError, match="read-only"):
+        app.add_labels(PUBLIC, 1, ["bug"])
+    assert env.github.writes == []
 
 
 # Reply size ---------------------------------------------------------------------------------

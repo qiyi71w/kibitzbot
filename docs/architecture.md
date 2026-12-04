@@ -167,10 +167,6 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 agy 会截断过长的工具输出，所以工具的每次返回和提示词候选都不超过 4000 字符。`search_issues` 最多返回 10 条；`fetch_issue_thread` 分页：第 1 页是标题、状态、标签和关联，后面依次是正文和评论，过长的文字分成几段，每页写明总页数、之后还有多少条评论和下一页怎么取。
 
-### 没有安装 App 的公开仓库
-
-App 没有安装的仓库默认读不了，同步失败并提示配置（fail closed）。`[index] public_read_repos` 列出的公开仓库，用 `public_read_installation` 指定的现有安装的 token 只读公开数据，见[运维](operations.md#issue-索引)。
-
 ## 写操作与 Draft
 
 工作流在运行中计划写操作（👀、映射后的标签、评论、以 duplicate 关闭），运行成功结束后一并交给写入链路（`kibitzbot.writes.WritePublisher`），这是对 GitHub 写入的唯一入口：
@@ -182,7 +178,7 @@ App 没有安装的仓库默认读不了，同步失败并提示配置（fail cl
 
 评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（只留对 Reporter 的 @、去掉图片和仓库外链接、截断到配置的长度）。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
 
-所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。
+所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。App 没有安装的公开仓库（例如只做 Replay 的项目），用 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据，写操作在发请求前就被拒绝；没有配置时这类仓库读不了（fail closed）。服务、issue 索引和接入命令都经 `kibitzbot.github.GitHubApp` 这一个入口做这个选择，见[运维](operations.md#没有安装-app-的公开仓库)。
 
 ## 状态存储
 

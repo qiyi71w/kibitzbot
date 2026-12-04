@@ -17,12 +17,15 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from kibitzbot.config import Config, ConfigError, load_config
 from kibitzbot.profile import ProjectProfile, WriteStage, effective_stage
-from kibitzbot.profiles import load_profiles
+from kibitzbot.profiles import load_profiles, missing_labels
 from kibitzbot.store import JobStatus, Store
+
+if TYPE_CHECKING:
+    from kibitzbot.github import GitHubApp
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +94,31 @@ def build_parser() -> argparse.ArgumentParser:
         )
     search.set_defaults(handler=_index_search)
     show.set_defaults(handler=_index_show)
+
+    profile = commands.add_parser("profile", help="onboard repositories: Project profiles")
+    profile_commands = profile.add_subparsers(dest="profile_command", metavar="<command>")
+    draft = profile_commands.add_parser(
+        "draft",
+        help="read a repository's facts and write a profile draft, an Exec image skeleton "
+        "and a facts report (read-only on GitHub)",
+    )
+    draft.add_argument("repo", metavar="<owner/name>")
+    draft.add_argument(
+        "--profiles-dir",
+        type=Path,
+        help="where to write (default: the config's profiles_dir, else ./profiles)",
+    )
+    draft.set_defaults(handler=_profile_draft)
+    validate = profile_commands.add_parser(
+        "validate",
+        help="check every profile's format and that its mapped labels exist in the repository",
+    )
+    validate.add_argument(
+        "--profiles-dir",
+        type=Path,
+        help="profiles to check (default: the config's profiles_dir, else ./profiles)",
+    )
+    validate.set_defaults(handler=_profile_validate)
     return parser
 
 
@@ -110,6 +138,122 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _config(args: argparse.Namespace) -> Config:
     return load_config(args.config)
+
+
+def _optional_config(args: argparse.Namespace) -> Config | None:
+    """The config when its file exists: onboarding commands also check formats without one."""
+    return load_config(args.config) if args.config.exists() else None
+
+
+def _profiles_dir(args: argparse.Namespace, config: Config | None) -> Path:
+    if args.profiles_dir is not None:
+        return args.profiles_dir
+    return config.profiles_dir if config is not None else Path("profiles")
+
+
+NO_READER = (
+    "reading GitHub needs the service config (the App credentials in [github]); see --config"
+)
+
+
+def _reader(config: Config | None) -> GitHubApp | None:
+    """The App, reading as ``kibitzbot.service.github_app`` decides; ``None`` without a
+    config."""
+    from kibitzbot.service import github_app
+
+    return github_app(config) if config is not None else None
+
+
+def _profile_draft(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+    from kibitzbot.onboarding import collect_facts, write_draft
+
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
+        print("kibitz: expected <owner/name>", file=sys.stderr)
+        return 2
+    config = _optional_config(args)
+    try:
+        reader = _reader(config)
+    except OSError as exc:
+        print(f"kibitz: cannot read the App private key: {exc}", file=sys.stderr)
+        return 1
+    if reader is None:
+        print(f"kibitz: {NO_READER}", file=sys.stderr)
+        return 1
+    try:
+        facts = collect_facts(reader, args.repo, reader.read_source(args.repo))
+    except GitHubError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        reader.revoke_tokens()
+        reader.close()
+    try:
+        files = write_draft(facts, _profiles_dir(args, config))
+    except FileExistsError as exc:
+        print(f"kibitz: {exc}; remove it to draft again", file=sys.stderr)
+        return 1
+    print(f"read {facts.repo} at {facts.commit} through {facts.source}")
+    print(f"profile draft: {files.profile}")
+    print(f"facts report:  {files.report}")
+    kept = "" if files.image_written else " (already existed, kept)"
+    print(f"Exec image:    {files.image}{kept}")
+    print(
+        "pending: label_map and reproduction_platforms (the draft fails validation until "
+        "they are set), the Exec image toolchain and build_hints"
+    )
+    return 0
+
+
+def _profile_validate(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+    from kibitzbot.runtime.images import exec_image
+
+    config = _optional_config(args)
+    directory = _profiles_dir(args, config)
+    loaded = load_profiles(directory)
+    if not loaded.profiles and not loaded.errors:
+        print(f"kibitz: no profiles in {directory}", file=sys.stderr)
+        return 1
+    failed = bool(loaded.errors)
+    for error in loaded.errors:
+        print(f"rejected: {error}")
+    try:
+        reader = _reader(config)
+    except OSError as exc:
+        print(f"kibitz: cannot read the App private key: {exc}", file=sys.stderr)
+        return 1
+    try:
+        for profile in sorted(loaded.profiles.values(), key=lambda p: p.repo.casefold()):
+            try:
+                if reader is None:
+                    raise GitHubError(NO_READER)
+                source = reader.read_source(profile.repo)
+                labels = reader.labels(profile.repo)
+            except GitHubError as exc:
+                print(f"rejected: {profile.repo}: cannot read its labels ({exc})")
+                failed = True
+                continue
+            missing = missing_labels(profile, labels)
+            if missing:
+                print(
+                    f"rejected: {profile.repo}: labels missing from repository: "
+                    + ", ".join(missing)
+                )
+                failed = True
+                continue
+            image = exec_image(profile.exec_image, directory)
+            built = (
+                f"built from {image.definition.context}"
+                if image.definition is not None
+                else f"{profile.exec_image} used as is"
+            )
+            print(f"ok: {profile.repo}: labels checked through {source}; Exec image {built}")
+    finally:
+        if reader is not None:
+            reader.revoke_tokens()
+            reader.close()
+    return 1 if failed else 0
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -281,7 +425,7 @@ def _drafts(args: argparse.Namespace) -> int:
 
 
 def _index_sync(args: argparse.Namespace) -> int:
-    from kibitzbot.github import GitHubError, NotInstalled
+    from kibitzbot.github import GitHubError
     from kibitzbot.index.store import IndexStore
     from kibitzbot.index.sync import IndexSync
     from kibitzbot.service import index_reader, utc_now
@@ -293,13 +437,6 @@ def _index_sync(args: argparse.Namespace) -> int:
     started = time.monotonic()
     try:
         report = sync.reconcile(args.repo, full=args.full)
-    except NotInstalled:
-        print(
-            f"kibitz: {args.repo} is not covered by an App installation; list it in "
-            "[index] public_read_repos with public_read_installation, or install the App",
-            file=sys.stderr,
-        )
-        return 1
     except GitHubError as exc:
         print(f"kibitz: {exc}", file=sys.stderr)
         return 1
