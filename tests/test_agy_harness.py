@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 
 from kibitzbot.harness import PhaseResult, SessionUsage, SoftDenialBasis, TokenUsage
-from kibitzbot.harness.agy import AgyHarness
+from kibitzbot.harness.agy import AgyHarness, read_log
 from kibitzbot.phases import ErrorKind, Phase
 from kibitzbot.testing.fake_agy import fake_agy_command
 from kibitzbot.verdict import ClassificationVerdict, Primary, schema_for
@@ -281,3 +282,18 @@ def test_process_outliving_its_print_timeout_is_a_timeout(tmp_path: Path) -> Non
     assert result.error_kind is ErrorKind.TIMEOUT
     assert result.verdict is None
     assert result.duration < 5
+
+
+def test_a_log_the_harness_container_replaced_is_not_followed(tmp_path: Path) -> None:
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"private key")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.log").write_bytes(b"agy log line\n")
+    (out / "link.log").symlink_to(secret)
+    os.mkfifo(out / "fifo.log")
+
+    assert read_log(out / "a.log") == b"agy log line\n"
+    assert read_log(out / "link.log") == b""
+    assert read_log(out / "fifo.log") == b""
+    assert read_log(out / "missing.log") == b""

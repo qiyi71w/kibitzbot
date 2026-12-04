@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import time
 import uuid
@@ -85,6 +86,18 @@ class QuotaReading:
 
     buckets: tuple[QuotaBucket, ...]
     error_kind: ErrorKind | None
+
+
+def read_log(path: Path) -> bytes:
+    """An agy log file, or ``b""`` when it is missing or not a regular file. The directory
+    is the Harness container's (``/out``): a link there is not followed and a FIFO does not
+    block, so the container cannot make the host read anything else."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return b""
+    with os.fdopen(fd, "rb") as f:
+        return f.read() if stat.S_ISREG(os.fstat(fd).st_mode) else b""
 
 
 @dataclass(slots=True)
@@ -175,7 +188,7 @@ class AgyHarness:
         if self._agent is not None:
             args += ["--agent", self._agent]
         proc = self._spawn(args, cwd=workspace, timeout=print_timeout + self._kill_grace)
-        log_text = log_file.read_text(errors="replace") if log_file.exists() else ""
+        log_text = read_log(log_file).decode(errors="replace")
         return _interpret(
             proc,
             log_text,
