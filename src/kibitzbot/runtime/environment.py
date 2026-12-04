@@ -71,6 +71,10 @@ PROXY_PORT = 3128
 RELAY_PORT = 8080
 LOG_MOUNT = "/out"
 CACHE_MOUNT = "/cache"
+SOCKET_PARENT = Path("/tmp")  # noqa: S108 - holds only private (0700) per-run directories
+"""Parent of each run's MCP socket directory. The socket's address has to fit AF_UNIX's
+limit (``mcp.MAX_SOCKET_PATH``), which a path under the state directory or under
+``TMPDIR`` need not; this one is short and fixed whatever either of them is."""
 
 CREDENTIAL_NAME = "antigravity-oauth-token"
 SCOPE_NAME = "credential-user-scope"
@@ -386,7 +390,8 @@ class RunEnvironment:
         self._session_dir = session_dir
         self._extra_tools = extra_tools
         self._cache_dir = cache_dir
-        self._mcp_dir: Path | None = None
+        self.mcp_dir: Path | None = None
+        """Host directory of the run's MCP socket, from ``start`` until ``close``."""
         self.exec = ExecSandbox(
             config,
             run_id=run_id,
@@ -438,11 +443,11 @@ class RunEnvironment:
         """Bring up the run after its worktree exists in ``worktree``."""
         for path in (self.home, self.log_dir, self.launcher_home):
             path.mkdir(parents=True, exist_ok=True)
-        # The MCP socket's address has to fit AF_UNIX's ~107 bytes, which a run directory
-        # under a long state directory need not: it lives in a short private directory
-        # (0700) of its own; only its inner directory is mounted into the relay container.
-        self._mcp_dir = Path(tempfile.mkdtemp(prefix="kibitz-mcp-"))
-        socket_dir = self._mcp_dir / "sock"
+        # The MCP socket lives in a private directory (0700) of its own under the short
+        # SOCKET_PARENT, so its address fits AF_UNIX's limit (McpServer checks it); only its
+        # inner directory is mounted into the relay container.
+        self.mcp_dir = Path(tempfile.mkdtemp(prefix="kibitz-mcp-", dir=SOCKET_PARENT))
+        socket_dir = self.mcp_dir / "sock"
         socket_dir.mkdir(mode=0o711)
         token = secrets.token_urlsafe(32)
         tools = [
@@ -599,11 +604,11 @@ class RunEnvironment:
             self.mcp.close()
         self._docker.remove_containers(self.names.values())
         self._docker.remove_networks([self.harness_network, self.exec_network])
-        if self._mcp_dir is not None:
-            for directory in (self._mcp_dir / "sock", self._mcp_dir):
+        if self.mcp_dir is not None:
+            for directory in (self.mcp_dir / "sock", self.mcp_dir):
                 with contextlib.suppress(FileNotFoundError):
                     directory.rmdir()
-            self._mcp_dir = None
+            self.mcp_dir = None
 
 
 class DockerBackend:
