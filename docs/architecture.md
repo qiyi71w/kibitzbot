@@ -116,7 +116,7 @@ Harness 网络（internal）                        Exec 网络（internal）
           （别名 egress-proxy）
 ```
 
-所有容器以 uid 10001 运行，根文件系统只读，丢弃全部 capability，设置 `no-new-privileges`，并限制内存、CPU 和进程数；哪个容器都拿不到 Docker socket。OCI 运行时可配置（`RuntimeConfig.container_runtime`，例如部署主机上的 `runsc`），本机开发可以用默认的 runc。只有两个代理同时接在默认 bridge 上，它们只放行 HTTPS CONNECT 到白名单主机，不解密、不转发明文 HTTP，每个请求的主机名和结论记进运行记录。
+所有容器以 uid 10001 运行，根文件系统只读，丢弃全部 capability，设置 `no-new-privileges`，并限制内存、CPU 和进程数；哪个容器都拿不到 Docker socket。OCI 运行时可配置（`RuntimeConfig.container_runtime`，例如部署主机上的 `runsc`），本机开发可以用默认的 runc。容器之间用别名（`egress-proxy`、`kibitz-mcp`）找到代理和 MCP 中继，别名由 Orchestrator 在启动代理和中继后以 `--add-host` 写进客户容器的 `/etc/hosts`，不依赖 Docker 的内嵌 DNS：在 rootless daemon 上的 gVisor 沙箱里，那个解析器连不上。只有两个代理同时接在默认 bridge 上，它们只放行 HTTPS CONNECT 到白名单主机，不解密、不转发明文 HTTP，每个请求的主机名和结论记进运行记录。
 
 **服务和 Docker daemon 分属两个用户**（`[runner] shared_group = true`，部署主机上的形态）：daemon 是 rootless Docker，跑在专用的运行用户下，其中容器的 uid 10001 映射到这个用户的子 uid，碰不到服务用户的文件。状态目录归服务用户、属组是运行用户的组（setgid，2770），服务进程 umask 007。需要读写状态目录的容器（Harness、Exec、MCP 中继、内部辅助容器）额外加入组 0，它在 rootless daemon 里对应运行用户的组，所以容器经组权限读写挂进来的目录，不需要把文件改给容器用户；两个出网代理不挂任何主机目录，也不加入。每个容器能看到的仍只是挂进去的那几个目录：Exec 只有 worktree 和共享缓存，凭据存储只挂进 Harness。
 

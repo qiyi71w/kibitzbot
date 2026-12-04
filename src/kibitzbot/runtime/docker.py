@@ -196,11 +196,14 @@ class Helper:
                 info.size, info.mode = len(data), mode
                 info.uid = info.gid = CONTAINER_UID
                 tar.addfile(info, io.BytesIO(data))
-        dirs = sorted({posixpath.dirname(posixpath.join("/m", n)) for n in files})
-        script = (
-            f"install -d -o {CONTAINER_UID} -g {CONTAINER_UID} {' '.join(map(shlex.quote, dirs))}"
-            " && tar -xpf - -C /m --same-owner"
-        )
+        dirs = {posixpath.dirname(posixpath.join("/m", n)) for n in files}
+        if self.shared_group:
+            # The target itself is the Orchestrator's, shared through the group: its owner
+            # cannot be changed from the daemon's user namespace, and need not be.
+            dirs.discard("/m")
+        quoted = " ".join(map(shlex.quote, sorted(dirs)))
+        mkdirs = f"install -d -o {CONTAINER_UID} -g {CONTAINER_UID} {quoted} && " if dirs else ""
+        script = f"{mkdirs}tar -xpf - -C /m --same-owner"
         self.run(script, [(target, "/m")], input=buffer.getvalue())
 
     def make_dirs(self, target: Path | str, paths: Iterable[str]) -> None:

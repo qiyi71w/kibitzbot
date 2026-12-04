@@ -31,6 +31,7 @@ from kibitzbot.runtime.environment import (
     PROXY_PORT,
     DockerBackend,
     hardening,
+    host_args,
     runtime_args,
     start_proxy,
 )
@@ -164,7 +165,13 @@ def harness_checks(backend: DockerBackend) -> list[dict]:
     network, proxy = f"{config.prefix}-h-{run_id}", f"{config.prefix}-hproxy-{run_id}"
     docker("network", "create", "--internal", network)
     try:
-        start_proxy(config, backend.infra_image, proxy, network, config.harness_egress)
+        hosts = host_args(
+            {
+                PROXY_ALIAS: start_proxy(
+                    config, backend.infra_image, proxy, network, config.harness_egress
+                )
+            }
+        )
         probes = {
             "example.com:443": " 403 ",
             "www.gstatic.com:443": " 403 ",
@@ -178,6 +185,7 @@ def harness_checks(backend: DockerBackend) -> list[dict]:
                 network,
                 *hardening(config.shared_group),
                 *runtime_args(config),
+                *hosts,
                 "--entrypoint",
                 "bash",
                 backend.harness_image,
@@ -194,6 +202,7 @@ def harness_checks(backend: DockerBackend) -> list[dict]:
             network,
             *hardening(config.shared_group),
             *runtime_args(config),
+            *hosts,
             "--entrypoint",
             "bash",
             backend.harness_image,

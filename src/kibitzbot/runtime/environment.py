@@ -262,10 +262,28 @@ def runtime_args(config: RuntimeConfig) -> list[str]:
     return ["--runtime", runtime] if runtime else []
 
 
+def container_address(docker: Docker, name: str, network: str) -> str:
+    """The IP address of container ``name`` on ``network``."""
+    return docker.text(
+        "inspect",
+        "--format",
+        f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}',
+        name,
+    )
+
+
+def host_args(hosts: Mapping[str, str]) -> list[str]:
+    """``--add-host`` for each alias -> address. A run's containers find the proxy and the MCP
+    relay through ``/etc/hosts``, not Docker's embedded DNS: under gVisor on a rootless
+    daemon that resolver is unreachable from inside the sandbox."""
+    return [arg for alias, ip in hosts.items() for arg in ("--add-host", f"{alias}:{ip}")]
+
+
 def start_proxy(
     config: RuntimeConfig, infra_image: str, name: str, network: str, allow: Sequence[str]
-) -> None:
-    """An egress proxy on ``network`` (alias ``egress-proxy``) that only reaches ``allow``."""
+) -> str:
+    """An egress proxy on ``network`` (alias ``egress-proxy``) that only reaches ``allow``;
+    returns its address on ``network``."""
     docker = config.docker
     docker(
         "run",
@@ -285,8 +303,10 @@ def start_proxy(
         infra_image,
         "/app/proxy.py",
     )
+    address = container_address(docker, name, network)
     docker("network", "connect", "bridge", name)
     wait_log(docker, name, '"event": "start"')
+    return address
 
 
 def harness_args(
@@ -297,12 +317,14 @@ def harness_args(
     image: str,
     home: Path,
     credentials: str | None,
+    hosts: Mapping[str, str],
     no_proxy: str = "localhost,127.0.0.1",
     mounts: Sequence[str] = (),
 ) -> list[str]:
     """``docker run`` arguments of a Harness container, up to its image: HOME from ``home``,
     the credential store's two files mounted writable (a refreshed token lands in the store;
-    ``None``: no login), egress only through the proxy on ``network``, plus ``mounts``."""
+    ``None``: no login), egress only through the proxy on ``network`` (``hosts``: the run's
+    aliases, see ``host_args``), plus ``mounts``."""
     container_home = settings.CONTAINER_HOME
     proxy = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
     login = (
@@ -328,6 +350,7 @@ def harness_args(
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,size=512m",  # noqa: S108 - the container's private tmpfs
         *runtime_args(config),
+        *host_args(hosts),
         "--env",
         "AGY_CLI_DISABLE_AUTO_UPDATE=true",
     ]
@@ -411,8 +434,9 @@ class ExecSandbox:
         d = self.config.docker
         d("network", "create", "--internal", "--label", f"{MANAGED_LABEL}=true", self.network)
         env = ["--env", "HOME=/tmp", "--env", "NO_PROXY=localhost,127.0.0.1"]
+        hosts: dict[str, str] = {}
         if self._exec_image.egress:
-            start_proxy(
+            hosts[PROXY_ALIAS] = start_proxy(
                 self.config,
                 self._infra_image,
                 self.names["xproxy"],
@@ -434,6 +458,7 @@ class ExecSandbox:
             "--tmpfs",
             "/tmp:rw,exec,nosuid,nodev,size=2g",  # noqa: S108 - the container's private tmpfs
             *runtime_args(self.config),
+            *host_args(hosts),
             *env,
             "--mount",
             f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
@@ -517,6 +542,7 @@ class RunEnvironment:
         }
         self.mcp: McpServer | None = None
         self._credential_before: str | None = None
+        self._hosts: dict[str, str] = {}
 
     # Paths of the run's scratch directory.
     @property
@@ -600,7 +626,7 @@ class RunEnvironment:
             f"{MANAGED_LABEL}=true",
             self.harness_network,
         )
-        start_proxy(
+        self._hosts[PROXY_ALIAS] = start_proxy(
             self.config,
             self._infra_image,
             self.names["hproxy"],
@@ -626,6 +652,7 @@ class RunEnvironment:
             self._infra_image,
             "/app/relay.py",
         )
+        self._hosts[MCP_ALIAS] = container_address(d, self.names["mcp"], self.harness_network)
         self.exec.start()
         wait_log(d, self.names["mcp"], "relay ready")
 
@@ -640,6 +667,7 @@ class RunEnvironment:
             image=self._harness_image,
             home=self.home,
             credentials=self._credentials.volume,
+            hosts=self._hosts,
             no_proxy=f"{MCP_ALIAS},localhost,127.0.0.1",
             mounts=[
                 f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
@@ -715,6 +743,7 @@ class QuotaProbe:
         p = config.prefix
         self.network = f"{p}-q-{run_id}"
         self.names = {role: f"{p}-{role}-{run_id}" for role in ("qagy", "qproxy")}
+        self._hosts: dict[str, str] = {}
 
     @property
     def home(self) -> Path:
@@ -740,7 +769,7 @@ class QuotaProbe:
         self.config.docker(
             "network", "create", "--internal", "--label", f"{MANAGED_LABEL}=true", self.network
         )
-        start_proxy(
+        self._hosts[PROXY_ALIAS] = start_proxy(
             self.config,
             self._infra_image,
             self.names["qproxy"],
@@ -759,6 +788,7 @@ class QuotaProbe:
             image=self._harness_image,
             home=self.home,
             credentials=login,
+            hosts=self._hosts,
         )
         return launcher(
             self.config.docker, args, self.run_dir / "launch.json", self.log_dir, self.run_dir
