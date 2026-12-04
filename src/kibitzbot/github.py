@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -199,6 +200,14 @@ class GitHubApp:
         """Add existing labels. GitHub creates any label it does not know, so callers pass
         only names taken from ``labels(repo)``."""
         self._repo("POST", repo, f"/issues/{number}/labels", json={"labels": labels})
+
+    def remove_label(self, repo: str, number: int, label: str) -> None:
+        """Remove a label from the issue; a label the issue no longer has is not an error."""
+        try:
+            self._repo("DELETE", repo, f"/issues/{number}/labels/{quote(label, safe='')}")
+        except GitHubError as exc:
+            if exc.status != 404:
+                raise
 
     def close_issue(self, repo: str, number: int, state_reason: str) -> None:
         self._repo(
