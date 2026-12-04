@@ -27,13 +27,15 @@
 | `src/kibitzbot/quota.py` | Quota reserve 公式、运行类型、c 的滚动平均（纯函数） |
 | `src/kibitzbot/quota_guard.py` | 额度读取、队列暂停与恢复、c 的样本 |
 | `src/kibitzbot/heartbeat.py` | 服务健康判定、Uptime Kuma 推送与告警通道 |
-| `src/kibitzbot/github.py` | 以 App 身份调用 GitHub REST API |
+| `src/kibitzbot/github.py` | GitHub REST API：以 App 身份调用，或不带凭据读公开仓库 |
 | `src/kibitzbot/profiles.py` | Project profile 的 YAML 加载与校验 |
+| `src/kibitzbot/onboarding.py` | 接入：收集仓库事实，生成 profile 草稿、镜像骨架和事实报告 |
 | `src/kibitzbot/store.py` | SQLite 状态存储 |
 | `src/kibitzbot/config.py` | 服务配置 |
 | `src/kibitzbot/testing/` | 测试替身：两种 fake、fake GitHub、webhook 构造、额度 fake、Kuma 接收端、运行环境冒烟用的 profile |
 | `profiles/` | 各接入仓库的 Project profile；`profiles/images/<名称>/` 是 Exec 镜像定义（`Dockerfile`、出网白名单 `egress.txt`） |
 | `tests/fixtures/agy/` | Harness fake 回放的 agy 录制片段及其[来源说明](../tests/fixtures/agy/README.md) |
+| `tests/fixtures/github/` | `profile draft` 测试用的录制仓库元数据及其[来源说明](../tests/fixtures/github/README.md) |
 
 ## 检查
 
@@ -85,7 +87,7 @@ runner = FakePhaseRunner(
 
 服务层（webhook、触发、队列、状态机、Draft）的测试从公开入口驱动：签名过的 webhook、`kibitz retry`、fake GitHub 和工作流 fake runner，断言 issue 状态、Draft 和发往 GitHub 的写请求。共用的搭建在 `tests/conftest.py`：`Env.start(script)` 在同一个 SQLite 文件上新建一套服务对象，再调用一次就相当于进程重启。
 
-- **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。它支持 bot 用到的写操作：建 issue、评论、加 reaction、加标签、关闭 issue（`PATCH`，带 `state_reason`）；和真实 GitHub 一样，加一个仓库里没有的标签会新建这个标签，所以测试能看出 bot 是否新建了标签。`labels_of`、`reactions_of`、`comments_of` 读出 issue 上的结果。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。
+- **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。它支持 bot 用到的写操作：建 issue、评论、加 reaction、加标签、关闭 issue（`PATCH`，带 `state_reason`）；和真实 GitHub 一样，加一个仓库里没有的标签会新建这个标签，所以测试能看出 bot 是否新建了标签。`labels_of`、`reactions_of`、`comments_of` 读出 issue 上的结果。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。接入相关的读取也在里面：`add_repo(..., installation_id=None)` 表示 App 没有安装，`public=True` 的仓库接受不带凭据的 GET；`FakeRepo` 的 `files`、`languages`、`label_descriptions`、`fork_of` 供 `profile draft` 读取（默认分支的文件列表、blob、语言和标签说明）。
 - **告警**：`kibitzbot.alerts.RecordingAlerter` 把告警记在 `alerts` 里，测试通过 `Env.alerter` 断言告警内容。
 - **写入阶段**：`Env.set_profile(stage=...)` 改写测试 profile 的写入阶段，下一次 `Env.start` 生效；运行时覆盖用 `kibitz project stage` 设置，`conftest.write_config` 生成 CLI 用的配置。
 - **webhook 构造**（`kibitzbot.testing.webhooks`）生成带签名的 delivery 和常用事件的 payload。

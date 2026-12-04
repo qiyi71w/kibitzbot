@@ -1,0 +1,23 @@
+# Project profile for wimi321/lizzieyzy-next: a Java Swing Go analysis desktop program.
+#
+# v1 uses this profile for Replay only: the App is not installed on this repository, so no
+# live event arrives from it. Commands run in the lizzieyzy-next Exec image (JDK 21, Maven,
+# Xvfb, CJK fonts) with Maven Central as its only egress.
+repo: wimi321/lizzieyzy-next
+exec_image: lizzieyzy-next
+reproduction_platforms: [linux]
+# The label map awaits the operator's confirmation. Until it is set, this profile fails
+# validation and the project stays paused.
+label_map: {}
+write_stage: shadow
+reply_language: null
+triage_maintainer_issues: false
+phase_models: {}
+build_hints: |
+  Java 17 sources (maven-compiler release 17) built with Maven on JDK 21; unit tests use
+  JUnit 5. Quick loop: `mvn -B -q -Dfmt.skip=true -Djava.awt.headless=true -Dtest='SomeTest'
+  -Dsurefire.failIfNoSpecifiedTests=false test`, passing `-Dlizzie.work.dir=<temp dir>` so
+  tests do not write into the real work directory. The full gate as CI runs it is
+  `python3 scripts/run_local_ci.py --profile portable --group java`. GUI code needs a display:
+  run it under `xvfb-run`. The repository's AGENTS.md lists further checks and rules.
+pr_review: false

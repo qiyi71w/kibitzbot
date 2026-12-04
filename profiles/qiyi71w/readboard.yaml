@@ -1,0 +1,25 @@
+# Project profile for qiyi71w/readboard: a Windows desktop program (.NET 10 WinForms/WPF with
+# WebView2) that syncs Go boards for LizzieYzy-Next.
+#
+# Reproduction needs Windows, which v1 cannot run commands on, so the Exec image only supports
+# static analysis: Classification reads the code, and an issue that needs reproduction gets a
+# platform-unavailable report instead of a Reproduction phase.
+repo: qiyi71w/readboard
+exec_image: readboard
+reproduction_platforms: [windows]
+# The label map awaits the operator's confirmation. Until it is set, this profile fails
+# validation and the project stays paused.
+label_map: {}
+write_stage: shadow
+reply_language: null
+triage_maintainer_issues: false
+phase_models: {}
+build_hints: |
+  C# on .NET 10 (global.json pins SDK 10.0.104) targeting net10.0-windows10.0.17763.0 with
+  WinForms, WPF and WebView2; solution readboard.sln. CI runs on Windows:
+  `dotnet restore readboard.sln --configfile NuGet.Config`, then
+  `dotnet test tests/Readboard.VerificationTests/Readboard.VerificationTests.csproj --no-restore`,
+  and WebView DOM tests with Node 22 and Playwright (`npm ci`, `npm run test:webview`).
+  The Exec container has no .NET or Node toolchain and no network: read the code with git and
+  ripgrep instead of building or running it.
+pr_review: false

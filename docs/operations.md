@@ -52,12 +52,14 @@ App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里�
 | `kibitz drafts` | 每个 Draft 对应的原 issue、shadow 仓库里的编号、帖子数和最近一次评审结论 |
 | `kibitz retry <owner/name>#<n>` | 为一个 issue 排一次分诊，不经过触发策略 |
 | `kibitz project stage <owner/name> <stage>` | 设置项目写入阶段的运行时覆盖（急停开关），见[写入阶段](#写入阶段) |
+| `kibitz profile draft <owner/name>` | 只读地收集仓库事实，写出 profile 草稿、Exec 镜像骨架和事实报告，见[接入指南](profiles.md#接入一个仓库) |
+| `kibitz profile validate` | 核对 profile 目录里每个 profile 的格式，以及映射的标签在仓库里是否存在 |
 
 `retry` 先把任务写进队列。如果没有别的进程持有运行锁（例如 `serve` 没在运行），它自己执行队列，结束时打印 issue 的状态和 Draft 位置；否则只打印任务编号，由正在运行的 `serve` 在下一次检查队列时执行。`failed` 的 issue 用 `retry` 重跑。
 
 ## Project profile 的核对
 
-profile 加载时先核对格式：未知字段、缺少必填字段、取值不合法，或者两个文件声明同一个仓库，这个 profile 都不会被使用，`kibitz status` 会列出原因。第一次处理某个仓库的事件之前，还要核对 profile 映射的标签在仓库里都存在；缺少标签时项目暂停，它的事件被忽略、任务记为 `failed`，修好之后再次使用时会重新核对。
+profile 加载时先核对格式：未知字段、缺少必填字段、取值不合法，或者两个文件声明同一个仓库，这个 profile 都不会被使用，`kibitz status` 会列出原因。第一次处理某个仓库的事件之前，还要核对 profile 映射的标签在仓库里都存在；缺少标签时项目暂停，它的事件被忽略、任务记为 `failed`，修好之后再次使用时会重新核对。部署 profile 之前用 `kibitz profile validate` 做同样的两项核对；格式说明见 [Project profile 与接入指南](profiles.md)。
 
 ## 写入阶段
 

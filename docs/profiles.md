@@ -1,0 +1,172 @@
+# Project profile 与接入指南
+
+每个接入的仓库由 kibitzbot 仓库里的一个 Project profile 描述（[ADR 0005](adr/0005-project-profiles-live-in-kibitzbot.md)）：用哪个 Exec 镜像、哪些平台能复现、Classification 打哪些标签、bot 能执行哪些写操作。本文前半部分说明 profile 的格式和核对，后半部分是接入新仓库的步骤；接入步骤也写给代为补全 profile 的 agent。
+
+## 文件位置
+
+```text
+profiles/
+├── <owner>/<name>.yaml        # 一个仓库一个文件
+└── images/<镜像名>/           # Exec 镜像定义
+    ├── Dockerfile
+    └── egress.txt             # 可选：Exec container 可以经代理访问的主机
+```
+
+服务读取配置里 `profiles_dir` 下所有的 `*.yaml`（包括子目录）。文件名不影响加载，以文件里的 `repo` 为准；两个文件声明同一个仓库时两个都不用。
+
+## 格式
+
+```yaml
+repo: example/widgets
+exec_image: widgets
+reproduction_platforms: [linux]
+label_map:
+  bug: bug
+  documentation: documentation
+  enhancement: enhancement
+  proposal: null
+  question: question
+  wontfix: wontfix
+  invalid: invalid
+  duplicate: duplicate
+  needs-info: needs-info
+write_stage: shadow
+reply_language: null
+triage_maintainer_issues: false
+phase_models: {}
+build_hints: |
+  Built with Maven: `mvn -B test`.
+pr_review: false
+```
+
+| 字段 | 必填 | 含义 |
+|---|---|---|
+| `repo` | 是 | 仓库全名 `owner/name` |
+| `exec_image` | 是 | Exec 镜像。是 `images/` 下某个目录的名字时，从该目录构建；否则当作镜像引用直接使用（例如 `python:3.12-slim`），不开放任何出网 |
+| `reproduction_platforms` | 是 | 复现 issue 需要的平台，取 `linux`、`windows`、`macos`，至少一个。v1 只能在 `linux` 上执行命令；其他平台只用来在评论里说明需要什么平台 |
+| `label_map` | 是 | 8 个 Classification（`bug`、`documentation`、`enhancement`、`proposal`、`question`、`wontfix`、`invalid`、`duplicate`）和 `needs-info` 状态，每个键都要写：映射到仓库里已有的一个标签，或者写 `null` 表示不打标签 |
+| `write_stage` | 是 | 写入阶段：`shadow`、`labels`、`comments`、`close-duplicates`，见[运维](operations.md#写入阶段) |
+| `reply_language` | 否 | 评论语言，例如 `zh`。默认 `null`：跟随 Verdict 判断的 issue 语言 |
+| `triage_maintainer_issues` | 否 | 是否分诊 Maintainer（作者关系为 OWNER、MEMBER、COLLABORATOR）开的 issue。默认 `false`，这类 issue 只在 Maintainer @kibitzbot 时分诊 |
+| `phase_models` | 否 | 按阶段覆盖模型，键为 `classification`、`reproduction`、`follow_up`。默认 `{}`：Classification 用 `gemini-4-hydrogen-medium`，其他阶段用账号的默认模型 |
+| `build_hints` | 否 | 构建和测试提示，原样写进提示词，不写进 checkout |
+| `pr_review` | 否 | v1 只接受 `false` |
+
+只有 `linux` 是可执行平台。`reproduction_platforms` 里没有 `linux` 的项目不会进入 Reproduction：Classification 认为需要复现时，bot 用 Classification 的静态检查结果发一条“当前平台无法复现”的报告。
+
+### Exec 镜像
+
+`images/<镜像名>/` 用 `Dockerfile` 定义 Exec container 的镜像，服务第一次需要时构建，标签带定义内容的哈希，改了定义就会重新构建。镜像要满足运行环境的约定：
+
+- 提供 `bash` 和 coreutils（`sleep`、`timeout`）；
+- 以 uid 10001 运行，根文件系统只读，HOME 是可写的 `/tmp`，worktree 挂载在 `/work`，共享缓存挂载在 `/cache`；
+- 不含任何凭据。
+
+Exec container 默认不能出网。构建需要下载依赖时，在 `egress.txt` 里每行写一个主机名（`#` 开始注释），容器经出网代理只能访问这些主机的 443 端口；镜像里的构建工具要配置走代理（例如 Maven 的 `settings.xml`，见 `images/lizzieyzy-next/`）。
+
+## 核对
+
+profile 加载时先核对格式：未知字段、缺少必填字段、取值不合法（包括 `pr_review: true` 和 `label_map` 缺键），这个 profile 都不会被使用。第一次处理某个仓库的事件之前，服务还要核对 `label_map` 里的标签在仓库中都存在（不区分大小写），缺少时项目暂停。两种核对都是 fail closed：没通过的项目不做任何分诊和写入。bot 从不新建标签。
+
+`kibitz profile validate` 在部署前做同样的核对：
+
+```bash
+kibitz profile validate                         # 配置里的 profiles_dir；没有配置文件时用 ./profiles
+kibitz profile validate --profiles-dir profiles
+```
+
+它对目录里每个 profile 输出一行：`ok:` 表示格式和标签都通过，并说明用什么读取的标签、Exec 镜像从哪个目录构建还是直接使用的引用；`rejected:` 列出所有原因。有任何一个没通过时退出码为 1。标签的读取方式与 `profile draft` 相同（见下）。
+
+## 接入一个仓库
+
+接入分五步：收集事实、补全草稿、核对、Replay 冒烟、启用 Shadow mode。
+
+### 1. 收集事实：`kibitz profile draft`
+
+```bash
+kibitz profile draft <owner/name>
+kibitz profile draft <owner/name> --profiles-dir <目录>
+```
+
+命令只读 GitHub，不做任何写入。它读取仓库默认分支的当前提交，收集：
+
+- 语言构成和构建清单（`pom.xml`、`package.json`、`*.csproj`、`go.mod` 等）；
+- GitHub Actions workflow：每个 job 的 runner（展开 `matrix`）、触发方式、`run` 命令和 `setup-*` 步骤的参数；其他 CI 配置文件是否存在；
+- 仓库现有的全部标签及说明；
+- `AGENTS.md`、`GEMINI.md`、`CLAUDE.md` 和 `CONTRIBUTING` 是否存在；
+- issue 模板以及每个模板自动加的标签。
+
+读取方式：配置文件存在、且 kibitzbot App 安装在这个仓库上时，用 App 的安装 token；否则不带凭据访问公开 API。后者只能读公开仓库，GitHub 对每个客户端地址每小时只允许 60 次这样的请求；一次 draft 的请求数大约是 workflow 文件数和 issue 模板数之和再加 5。没有安装 App 的私有仓库读不到。
+
+它在 profile 目录（默认是配置里的 `profiles_dir`，没有配置文件时是 `./profiles`）写出三个文件：
+
+| 文件 | 内容 |
+|---|---|
+| `<owner>/<name>.yaml` | profile 草稿 |
+| `<owner>/<name>.facts.md` | 事实报告：上面收集到的全部事实，注明读取方式和提交 SHA |
+| `images/<name>/Dockerfile` | Exec 镜像骨架：只含 shell、git、ripgrep 和 Python 的静态分析镜像，注释里列出要补的工具链。同名目录已存在时保留原样 |
+
+profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提交上重复运行，输出逐字节相同。
+
+草稿只写确定的内容：`write_stage: shadow`、`pr_review: false`，`reply_language`、`triage_maintainer_issues`、`phase_models` 写默认值。不能从事实推出的项标为 `PENDING`，并且故意让草稿无法通过核对：
+
+- 不写 `reproduction_platforms`；
+- `label_map` 留空（`{}`）。
+
+事实报告是补全草稿的依据，不会被服务加载。接入完成后可以删掉，或者留在别处备查。
+
+### 2. 补全草稿
+
+按下表处理每一项。“问运营者”的项，agent 可以根据事实报告提出建议，但要运营者确认后才写入。
+
+| 项 | 谁决定 | 怎么补 |
+|---|---|---|
+| `label_map` | 问运营者 | 9 个键逐一映射到事实报告里列出的已有标签，或者写 `null`。见下方的映射原则 |
+| `reproduction_platforms` | 问运营者 | 项目的 issue 通常需要在哪些平台上复现。事实报告里 CI runner 的操作系统可以参考，但 CI 跑在哪里不等于 issue 出现在哪里 |
+| Exec 镜像 | agent 补全，运营者审核出网 | 按构建清单和 CI 的 `setup-*` 步骤把工具链加进骨架；构建要下载依赖时写 `egress.txt`。`egress.txt` 决定沙箱能访问哪些主机，属于运营方的信任边界，新增主机要经运营者同意。项目没有可执行平台时，保留静态分析镜像即可 |
+| `build_hints` | agent | 从 CI 的 `run` 命令、仓库的 `AGENTS.md` 或 `CONTRIBUTING` 里摘出构建、测试、快速验证的命令，以及运行条件（例如需要显示器、需要关闭格式检查）。只写 Exec container 里能用的命令；镜像里没有的工具链要写明 |
+| `write_stage` | 保持 `shadow` | 接入时一律从 `shadow` 开始。之后逐级开放由运营者决定 |
+| `triage_maintainer_issues` | 问运营者 | 默认 `false` |
+| `reply_language` | 问运营者 | 默认跟随 issue 的语言 |
+| `phase_models` | 问运营者 | 默认不覆盖 |
+
+**标签映射的原则**
+
+- 只用仓库里已有的标签。仓库没有合适的标签时写 `null`，不要求维护者新建。
+- 每个标签最多对应一个键。Replay 打分时，真实的 Classification 由已关闭 issue 上的标签按这张表反推，没有映射标签的 issue 不计入一致率；两个键映射到同一个标签就无法反推。
+- 只映射表示 issue 类型或状态的标签。表示模块、平台、优先级或维护者工作流的标签（例如 `windows`、`ready-for-agent`、`good first issue`）不映射。
+- 留意 issue 模板自动加的标签（事实报告的“Issue templates”一节）：这类标签是报告者选模板时加上的，不一定是维护者分诊的结论，会影响 Replay 打分的参照。
+
+### 3. 核对
+
+```bash
+kibitz profile validate
+```
+
+全部 `ok` 才能继续。项目有自己的 Exec 镜像时，在本机构建一次，确认 `Dockerfile` 能构建成功：
+
+```bash
+docker build profiles/images/<镜像名>
+```
+
+### 4. Replay 冒烟
+
+启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay，全部通过才算冒烟通过。Replay 在指定的历史提交上重跑分诊，按 `label_map` 反推的真实 Classification 和 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像。
+
+### 5. 启用 Shadow mode
+
+1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
+2. 把 profile 和镜像定义合入 kibitzbot 仓库，部署到服务的 `profiles_dir`，重启 `kibitz serve`（profile 在服务启动时加载）。
+3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
+
+此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。是否以及何时提高写入阶段由运营者决定。
+
+## 已接入的仓库
+
+| 仓库 | 复现平台 | Exec 镜像 | 写入阶段 | 说明 |
+|---|---|---|---|---|
+| `qiyi71w/kibitzbot-sandbox` | linux | `python:3.12-slim` | shadow | 受控冒烟用的私有测试仓库 |
+| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | shadow | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告 |
+| `wimi321/lizzieyzy-next` | linux | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay |
+
+`qiyi71w/readboard` 和 `wimi321/lizzieyzy-next` 的 `label_map` 正在等运营者确认，确认之前两个 profile 都无法通过核对，项目保持暂停。
