@@ -6,10 +6,14 @@ Verdicts and inspects the comment fake GitHub received.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from conftest import DESKTOP, REPORTER, TARGET, Env
+from kibitzbot import render
 from kibitzbot.phases import AuditStatus, Phase
+from kibitzbot.render import sanitize
 from kibitzbot.testing.fake_runner import (
     audit_failed,
     classification_verdict,
@@ -294,10 +298,89 @@ def test_heading_language(
         ("中@bob 你好@carol", "中bob 你好carol"),
         ("&#64;bob &#x40;carol &commat;dave &#0064;erin", "bob carol dave erin"),
         (f"你好@{REPORTER} &#64;{REPORTER}", f"你好@{REPORTER} &#64;{REPORTER}"),
+        ("cc @@@bob and @@", "cc bob and @@"),
+        # Link definitions inside block quotes and list items count too, judged by their
+        # destination like any other link.
+        ("see [click][x]\n\n> [x]: //evil.example/", "see [click][x]"),
+        ("see [x]\n\n- [x]: //evil.example/", "see [x]"),
+        ("see [x]\n\n> 1. [x]: <//evil.example/> 'title'", "see [x]"),
+        (f"see [guide]\n\n> [guide]: {GUIDE}", f"see [guide]\n\n> [guide]: {GUIDE}"),
+        # An HTML link without its closing tag, and a closing tag without its link.
+        ('Read <a href="//evil.example/">the docs first.', "Read the docs first."),
+        ("Read <a href=//evil.example/>the <a>docs</a></a> first.", "Read the docs first."),
+        ("Read the docs</a> first.", "Read the docs first."),
+        (
+            f'Read <a href="{GUIDE}">the guide</a>.',
+            f'Read <a href="{GUIDE}">the guide</a>.',
+        ),
+        # A GitHub URL whose path leaves the repository once normalized is outside it.
+        ("Read [a](https://github.com/example/widgets/../../evil/x) first.", "Read a first."),
+        ("Read [a](https://github.com/example/widgets/%2e%2E/x) first.", "Read a first."),
+        ("Read [a](https://github.com/example/widgets/./x) first.", "Read a first."),
+        ("Read [a](https://github.com/example/widgets\\..\\..\\evil) first.", "Read a first."),
+        ("See https://github.com/example/widgets/../../evil/x too.", "See  too."),
+        # HTML comments go, closed or not, so they cannot split a mention from its @.
+        ("cc @<!-- -->bob and <!-- hidden --> text", "cc bob and  text"),
+        ("text <!-- never closed\n[x](//evil.example/)", "text"),
+        # HTML <source> carries an image like <img> does.
+        ('<picture><source srcset="//evil.example/p.png"></picture>', "<picture></picture>"),
     ],
 )
 def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> None:
     assert details(explained(env, explanation)) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@" * 20000 + " ",
+        "&#64;" * 20000 + " ",
+        "](x) " * 8000,
+        ("\\" * 50 + "](x)") * 4000,
+        "[" * 50000 + "](x)",
+        "](" * 50000,
+        "![" * 50000,
+        '<a href="//e">' * 20000,
+        "<<!---->!---->" * 5000,
+        "> " * 50000 + "[x]",
+    ],
+    ids=[
+        "at-run",
+        "entity-run",
+        "closers",
+        "escaped-closers",
+        "openers",
+        "unclosed-destinations",
+        "image-openers",
+        "unclosed-html-links",
+        "nested-comments",
+        "deep-quote",
+    ],
+)
+def test_sanitizing_hostile_input_stays_fast(text: str) -> None:
+    """Worst cases of the review, and more of the same kind: the time sanitizing takes
+    must not grow with the square of the input (each one took seconds to minutes)."""
+    started = time.monotonic()
+    for limit in (2000, 200_000):
+        out = sanitize(text, reporter="alice", repo="example/widgets", limit=limit)
+        assert len(out) <= limit
+    assert time.monotonic() - started < 5
+
+
+def test_markup_that_does_not_settle_loses_every_markup_character(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(render, "_MAX_PASSES", 1)
+
+    out = sanitize(
+        "see [docs](https://evil.example/) [@](x)bob &#64;carol ![x](y) <a href=x>z",
+        reporter="alice",
+        repo="example/widgets",
+        limit=2000,
+    )
+
+    assert not set(out) & set("[]()<>!@&")
+    assert "evil" not in out
 
 
 def test_explanation_is_cut_at_2000_characters_by_default(env: Env) -> None:

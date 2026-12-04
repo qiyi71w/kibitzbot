@@ -165,34 +165,58 @@ def _headings(language: str) -> _Headings:
 
 # Sanitizing ---------------------------------------------------------------------------
 
+_INPUT_FACTOR = 4
+"""``sanitize`` reads at most ``limit`` times this many characters of its input. Cleaning
+only removes text, and ordinary text loses far less than three quarters of itself (a link
+outside the repository keeps its text); past this point nothing could still reach the
+``limit`` characters shown, while every step stays bounded by the input it gets."""
+_MAX_PASSES = 16
+"""Rounds of cleaning before ``sanitize`` gives up on the markup. Ordinary text settles in
+two or three; only constructs nested to join anew after each removal take more."""
+
 _UNESCAPED = r"(?<!\\)((?:\\\\)*)"
 """Opens an image pattern: its ``!`` is not backslash-escaped (``\\![x]`` is a literal
 ``!`` before a link); group 1 keeps the escaped backslashes before it."""
-_MD_IMAGE_REFERENCE = re.compile(_UNESCAPED + r"!\[([^\]]*)\]\[([^\]]*)\]")
+_LABEL = r"\[([^\]]{1,999})\]"
+"""A link label: at most 999 characters (GFM 0.29-gfm, 4.7), which also bounds every
+match attempt."""
+_MD_IMAGE_REFERENCE = re.compile(_UNESCAPED + r"!\[([^\]]{0,999})\]\[([^\]]{0,999})\]")
 """``![alt][label]`` and ``![label][]``."""
-_MD_IMAGE_SHORTCUT = re.compile(_UNESCAPED + r"!\[([^\]]+)\](?![\[(])")
+_MD_IMAGE_SHORTCUT = re.compile(_UNESCAPED + r"!" + _LABEL + r"(?![\[(])")
 """``![label]``."""
-_DEFINITION_LINE = re.compile(
-    r"^(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])[ \t]))*[ \t]*\[([^\]]+)\]:[^\n]*\n?", re.MULTILINE
+_CONTAINERS = r"(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])[ \t]))*[ \t]*"
+"""The markers of the block quotes and list items holding a line (``> - ``)."""
+_DEFINITION_LINE = re.compile(rf"^{_CONTAINERS}{_LABEL}:[^\n]*\n?", re.MULTILINE)
+"""A link reference definition line with its container markers: a definition in a
+container block defines its label for the whole document (GFM 0.29-gfm, 4.7, example
+187)."""
+_LINK_DEFINITION = re.compile(
+    rf"^{_CONTAINERS}\[[^\]]{{1,999}}\]:[ \t]*(<[^<>\n]*>|\S*)[^\n]*", re.MULTILINE
 )
-"""A link reference definition line, with the markers of the block quotes and list items
-holding it (``> - [label]: url``): a definition in a container block defines its label for
-the whole document (GFM 0.29-gfm, 4.7, example 187)."""
-_BRACKETED = re.compile(r"\[([^\]]+)\]")
-_HTML_IMAGE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
-_HTML_LINK = re.compile(r"<a\b[^>]*?href\s*=\s*[\"']?([^\"'\s>]*)[^>]*>(.*?)</a\s*>", re.I | re.S)
+"""The same line, with the definition's destination."""
+_BRACKETED = re.compile(_LABEL)
+_HTML_COMMENT = re.compile(r"<!--(?:.*?-->|.*)", re.DOTALL)
+"""An HTML comment; one never closed runs to the end of the text."""
+_HTML_TAG = re.compile(r"<(/?)(a|img|source)\b", re.IGNORECASE)
+"""Start of an HTML tag that links (``<a>``) or shows an image (``<img>``, ``<source>`` in
+``<picture>``)."""
+_HREF = re.compile(r"""\bhref\s*=\s*["']?([^"'\s>]*)""", re.IGNORECASE)
 _DESTINATION = re.compile(r"\s*(?:<([^<>\n]*)>|(\S*))")
 """The URL opening an inline link's ``(...)`` part, before any title."""
-_LINK_DEFINITION = re.compile(r"^[ \t]*\[[^\]]+\]:[ \t]*<?(\S*?)>?(?:[ \t].*)?$", re.MULTILINE)
-_AUTOLINK = re.compile(r"<((?:https?://|www\.)[^>\s]*)>", re.IGNORECASE)
+_AUTOLINK = re.compile(r"<((?:https?://|www\.)[^<>\s]*)>", re.IGNORECASE)
 _BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.IGNORECASE)
 _MENTION = re.compile(
-    r"(?:@|&#0*64;|&#[xX]0*40;|&commat;)+([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)?)"
+    r"(?:@|&#0*64;|&#[xX]0*40;|&commat;)++([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)?)?"
 )
-"""An ``@`` before a login or team, whatever precedes it, also written as an HTML entity;
-a run of them is one mention, so removing the run leaves no ``@`` before the name."""
+"""A run of ``@`` (also written as HTML entities) and the login or team after it, if any:
+the run is taken whole (possessively), so a run is scanned once whatever follows it, and
+removing it leaves no ``@`` before the name."""
+_MARKUP = str.maketrans("", "", "[]()<>!@&")
+"""What ``sanitize`` removes when the markup does not settle: no link, image, HTML,
+entity or mention can be written without these characters."""
 _CROSS_REFERENCE = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#(\d+)")
 _URL_HOST = re.compile(r"^(?:https?://)?(?:www\.)?", re.IGNORECASE)
+_ENCODED_SEPARATOR = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
 _CODE_REF = re.compile(r"[^\s:#()`]+(?::\d+(?:[-:]\d+)*|[:#][^\W\d][\w.:]*)?")
 """A code ref as shown: the path, then a line (``:12``, ``:12-20``) or a symbol
 (``:lookup``, ``#L12``, ``:Parser::next``); the path is what the static evidence audit
@@ -202,34 +226,47 @@ checks."""
 def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
     """Agent-written ``text`` made safe to post on ``repo``.
 
-    Drops images (inline, reference-style with the definitions only they used, and HTML);
-    keeps the text of links pointing outside ``repo`` and drops the link, judging each
-    link by its destination whatever its text holds (paired brackets included);
-    removes ``@`` from every mention except the Reporter's, wherever it stands and
-    however it is written; turns references to other repositories (``owner/name#12``)
-    into code; then cuts to ``limit`` characters. Removing one construct can join the
-    text around it into another (``[@](x)bob``), so the steps repeat until none changes
-    the text.
+    Drops HTML comments, closed or not; drops images (inline, reference-style with the
+    definitions only they used, and HTML); keeps the text of links pointing outside
+    ``repo`` and drops the link, judging each link by its destination whatever its text
+    holds (paired brackets included) and wherever its definition stands (block quotes,
+    list items); drops HTML link tags pointing outside ``repo``, closed or not, and closing
+    tags of no kept link; removes ``@`` from every mention except the Reporter's, wherever
+    it stands and however it is written; turns references to other repositories
+    (``owner/name#12``) into code; then cuts to ``limit`` characters.
+
+    Removing one construct can join the text around it into another (``[@](x)bob``), so
+    the steps repeat until none changes the text. Only the first ``limit`` times
+    ``_INPUT_FACTOR`` characters are read, and every step takes time linear in its input;
+    text still changing after ``_MAX_PASSES`` rounds loses every character markup needs.
     """
 
     def keep(url: str) -> bool:
         return _in_repo(url, repo)
 
     def mention(match: re.Match[str]) -> str:
-        return match.group(0) if match.group(1).casefold() == reporter.casefold() else match[1]
+        name = match.group(1)
+        if name is None or name.casefold() == reporter.casefold():
+            return match.group(0)
+        return name
 
-    while True:
-        cleaned = _inline_links(text, keep)
+    text = text[: limit * _INPUT_FACTOR]
+    for _ in range(_MAX_PASSES):
+        cleaned = _HTML_COMMENT.sub("", text)
+        cleaned = _inline_links(cleaned, keep)
         cleaned = _drop_image_references(cleaned)
-        cleaned = _HTML_IMAGE.sub("", cleaned)
-        cleaned = _HTML_LINK.sub(lambda m: m.group(0) if keep(m[1]) else m.group(2), cleaned)
-        cleaned = _LINK_DEFINITION.sub(lambda m: m.group(0) if keep(m[1]) else "", cleaned)
+        cleaned = _html_tags(cleaned, keep)
+        cleaned = _LINK_DEFINITION.sub(
+            lambda m: m.group(0) if keep(m[1].strip("<>")) else "", cleaned
+        )
         cleaned = _AUTOLINK.sub(lambda m: m.group(0) if keep(m[1]) else "", cleaned)
         cleaned = _BARE_URL.sub(lambda m: m.group(0) if keep(m[0]) else "", cleaned)
         cleaned = _MENTION.sub(mention, cleaned)
         if cleaned == text:
             break
         text = cleaned
+    else:
+        text = _BARE_URL.sub("", text.translate(_MARKUP))
     text = _CROSS_REFERENCE.sub(
         lambda m: m.group(0) if m.group(1).casefold() == repo.casefold() else code_span(m[0]),
         text,
@@ -245,26 +282,69 @@ def _inline_links(text: str, keep: Callable[[str], bool]) -> str:
     opens at the ``[`` balancing it, and an unescaped ``!`` before that makes an image.
     A ``](`` with no such ``[`` loses its destination unless ``keep`` takes it, so no
     link survives whatever bracket nesting or code span Markdown would read around it.
+
+    One scan pairs the brackets and parentheses; each ``](`` is then judged once, and
+    what goes is marked and dropped together at the end.
     """
+    if "](" not in text:
+        return text
+    openers: dict[int, int] = {}
+    """Unescaped ``]`` -> the unescaped ``[`` balancing it."""
+    closers: dict[int, int] = {}
+    """Unescaped ``(`` -> the unescaped ``)`` balancing it."""
+    brackets: list[int] = []
+    parens: list[int] = []
+    backslashes = 0
+    for index, char in enumerate(text):
+        if char == "\\":
+            backslashes += 1
+            continue
+        if backslashes % 2 == 0:
+            if char == "[":
+                brackets.append(index)
+            elif char == "]" and brackets:
+                openers[index] = brackets.pop()
+            elif char == "(":
+                parens.append(index)
+            elif char == ")" and parens:
+                closers[parens.pop()] = index
+        backslashes = 0
+    drop = [0] * (len(text) + 1)
+
+    def mark(start: int, end: int) -> None:
+        drop[start] += 1
+        drop[end] -= 1
+
     start = 0
     while (close := text.find("](", start)) >= 0:
         if _escaped(text, close):
             start = close + 1
             continue
-        end, url = _destination(text, close + 2)
-        opener = _opener(text, close)
-        if opener and text[opener - 1] == "!" and not _escaped(text, opener - 1):
-            text = text[: opener - 1] + text[end:]
-            start = opener - 1
-        elif keep(url):
-            start = end
-        elif opener is None:
-            text = text[: close + 1] + text[end:]
-            start = close
+        closing = closers.get(close + 1)
+        if closing is not None:
+            url = _url(_DESTINATION.match(text, close + 2, closing))
+            end = closing + 1
         else:
-            text = text[:opener] + text[opener + 1 : close] + text[end:]
-            start = opener
-    return text
+            match = _DESTINATION.match(text, close + 2)
+            url, end = _url(match), match.end()
+        opener = openers.get(close)
+        if opener and text[opener - 1] == "!" and not _escaped(text, opener - 1):
+            mark(opener - 1, end)
+        elif keep(url):
+            pass
+        elif opener is None:
+            mark(close + 1, end)
+        else:
+            mark(opener, opener + 1)
+            mark(close, end)
+        start = max(end, close + 1)
+    kept: list[str] = []
+    depth = 0
+    for index, char in enumerate(text):
+        depth += drop[index]
+        if not depth:
+            kept.append(char)
+    return "".join(kept)
 
 
 def _escaped(text: str, index: int) -> bool:
@@ -275,45 +355,36 @@ def _escaped(text: str, index: int) -> bool:
     return (index - before) % 2 == 1
 
 
-def _opener(text: str, close: int) -> int | None:
-    """Where the ``[`` balancing the ``]`` at ``close`` is, if any."""
-    depth = 0
-    for index in range(close - 1, -1, -1):
-        if text[index] not in "[]" or _escaped(text, index):
-            continue
-        if text[index] == "]":
-            depth += 1
-        elif depth == 0:
-            return index
-        else:
-            depth -= 1
-    return None
-
-
-def _destination(text: str, start: int) -> tuple[int, str]:
-    """Where the ``(...)`` part opening just before ``start`` ends, and its URL. Without a
-    balancing ``)`` it ends after the URL."""
-    depth = 1
-    index = start
-    while index < len(text):
-        char = text[index]
-        if char == "\\":
-            index += 2
-            continue
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-        if depth == 0:
-            match = _DESTINATION.match(text, start, index)
-            return index + 1, _url(match)
-        index += 1
-    match = _DESTINATION.match(text, start)
-    return match.end(), _url(match)
-
-
 def _url(match: re.Match[str]) -> str:
     return match.group(1) if match.group(1) is not None else match.group(2)
+
+
+def _html_tags(text: str, keep: Callable[[str], bool]) -> str:
+    """``text`` without HTML image tags, without the ``<a>`` tags whose ``href`` ``keep``
+    refuses (closed or not), and without the ``</a>`` closing no kept one. A tag runs to
+    the next ``>``; without one it is not a tag."""
+    parts: list[str] = []
+    open_links: list[bool] = []
+    done = 0
+    for match in _HTML_TAG.finditer(text):
+        if match.start() < done:
+            continue
+        end = text.find(">", match.end())
+        if end < 0:
+            break
+        closing, name = match.group(1), match.group(2).lower()
+        if name != "a":
+            kept = False
+        elif closing:
+            kept = bool(open_links) and open_links.pop()
+        else:
+            href = _HREF.search(text, match.end(), end)
+            kept = href is not None and keep(href.group(1))
+            open_links.append(kept)
+        if not kept:
+            parts.append(text[done : match.start()])
+            done = end + 1
+    return "".join(parts) + text[done:] if parts else text
 
 
 def _drop_image_references(text: str) -> str:
@@ -343,10 +414,17 @@ def _label(label: str) -> str:
 
 
 def _in_repo(url: str, repo: str) -> bool:
-    """Whether ``url`` is an absolute GitHub URL inside ``repo``."""
+    """Whether ``url`` is an absolute GitHub URL inside ``repo``. A path a browser would
+    normalize (``.`` or ``..`` segments, backslashes, percent-encoded dots or slashes) may
+    leave the repository and counts as outside."""
     if not re.match(r"(?:https?://|www\.)", url, re.IGNORECASE):
         return False
     rest = _URL_HOST.sub("", url).casefold()
+    path = re.split(r"[?#]", rest, maxsplit=1)[0]
+    if "\\" in path or _ENCODED_SEPARATOR.search(path):
+        return False
+    if any(segment in (".", "..") for segment in path.split("/")):
+        return False
     base = f"github.com/{repo.casefold()}"
     return rest == base or (rest.startswith(base) and rest[len(base)] in "/#?")
 

@@ -19,6 +19,7 @@ from kibitzbot.testing.fake_runner import (
     reproduction_verdict,
 )
 from kibitzbot.verdict import (
+    MAX_STRING,
     ClassificationChange,
     MaintainerStop,
     Primary,
@@ -89,6 +90,35 @@ def test_schema_rejects_a_missing_field_and_an_unknown_enum_value() -> None:
     data = as_json(follow_up_verdict())
     data["maintainer_stop"] = "stop"
     assert validation_errors(schema_for(Phase.FOLLOW_UP), data)
+
+
+@pytest.mark.parametrize(
+    ("phase", "field", "value"),
+    [
+        (Phase.CLASSIFICATION, "explanation", "x"),
+        (Phase.CLASSIFICATION, "code_refs", ["x"]),
+        (Phase.REPRODUCTION, "static_findings", "x"),
+        (Phase.REPRODUCTION, "missing_info", ["x"]),
+        (Phase.FOLLOW_UP, "stop_quote", "x"),
+    ],
+)
+def test_schema_bounds_the_length_of_strings_that_reach_a_comment(
+    phase: Phase, field: str, value: str | list[str]
+) -> None:
+    verdicts = {
+        Phase.CLASSIFICATION: classification_verdict,
+        Phase.REPRODUCTION: reproduction_verdict,
+        Phase.FOLLOW_UP: follow_up_verdict,
+    }
+    data = as_json(verdicts[phase]())
+
+    def sized(length: int) -> str | list[str]:
+        return "x" * length if isinstance(value, str) else ["x" * length]
+
+    data[field] = sized(MAX_STRING)
+    assert validation_errors(schema_for(phase), data) == []
+    data[field] = sized(MAX_STRING + 1)
+    assert validation_errors(schema_for(phase), data)
 
 
 def test_profile_models_and_stages() -> None:

@@ -120,8 +120,15 @@ class FollowUpVerdict:
 Verdict = ClassificationVerdict | ReproductionVerdict | FollowUpVerdict
 
 
+MAX_STRING = 20_000
+"""``maxLength`` of every free-form Verdict string, list items included. Ten times the
+2000 characters a comment section shows by default, and more than any field of a normal
+Verdict needs (observed rationales and explanations run to a few hundred characters); it
+bounds what a Verdict can hand to rendering and the Draft."""
+
+
 def _str() -> dict[str, Any]:
-    return {"type": "string"}
+    return {"type": "string", "maxLength": MAX_STRING}
 
 
 def _int() -> dict[str, Any]:
@@ -133,7 +140,7 @@ def _bool() -> dict[str, Any]:
 
 
 def _strs() -> dict[str, Any]:
-    return {"type": "array", "items": {"type": "string"}}
+    return {"type": "array", "items": _str()}
 
 
 def _enum(values: type[StrEnum]) -> dict[str, Any]:
