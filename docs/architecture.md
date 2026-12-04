@@ -30,7 +30,7 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
 ```
 
 - **接收**：服务只监听 `127.0.0.1`，入口只有 `POST /webhook/github`。`X-Hub-Signature-256` 不对返回 401；同一个 `X-GitHub-Delivery` 第二次到达返回 200，不再处理。事件先写进 SQLite 再返回 202，所以进程在确认之后、处理之前退出，事件也不会丢，重启后照常处理。
-- **路由**：读取 GitHub 失败（例如核对标签时网络不通）时，事件留在库里，下一轮再处理。
+- **路由**：读取 GitHub 失败（例如核对标签时网络不通）时，事件留在库里，下一轮再处理。有 profile 的仓库，它的每个 `issues` 和 `issue_comment` 事件（不管是否触发分诊）都把对应 issue 标记给 [issue 索引](#issue-索引)，处理完这一轮事件后重新抓取。
 - **触发策略**是一个纯函数（`kibitzbot.trigger.decide`），输入是事件、issue 当前状态、作者关系、限流计数和 profile，输出是忽略、记为 skipped、开始分诊或限流之一。目前的规则：
   - Maintainer（作者关系为 OWNER、MEMBER 或 COLLABORATOR）开的 issue 默认不分诊，记为 `skipped`；profile 的 `triage_maintainer_issues: true` 可以改变这一点。Maintainer 在 `skipped` 的 issue 下评论并 @kibitzbot 时开始分诊。
   - 已关闭的 issue、pull request 和 bot 自己产生的事件一律忽略。
@@ -108,7 +108,8 @@ Harness 网络（internal）                        Exec 网络（internal）
 - **MCP 服务**在 Orchestrator 进程里运行，监听本次运行目录下的 Unix socket；Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒），stdout 和 stderr 各自有长度上限，超出时保留开头和结尾，中间注明省略的字节数。
-- **执行记录**：每条命令写一条 `{command, cwd, exit_code, timed_out, stdout, stderr, duration, started_at}`，超时的命令 `exit_code` 为空。记录由 Orchestrator 写，不在 Exec container 里，命令改不了它；它是复现核查的权威依据。同一个 MCP 服务以后还会提供只读的 issue 索引查询工具，数据在 Orchestrator 一侧。
+- **执行记录**：每条命令写一条 `{command, cwd, exit_code, timed_out, stdout, stderr, duration, started_at}`，超时的命令 `exit_code` 为空。记录由 Orchestrator 写，不在 Exec container 里，命令改不了它；它是复现核查的权威依据。
+- **issue 索引查询工具**：同一个 MCP 服务还提供只读的 `search_issues` 和 `fetch_issue_thread`（`DockerBackend(run_tools=...)` 按运行注入），数据只来自本地索引，工具不持有 GitHub 凭据，见 [issue 索引](#issue-索引)。
 
 ### 阶段失败与证据核查
 
@@ -121,6 +122,54 @@ Harness 网络（internal）                        Exec 网络（internal）
 - 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要）另存，agy 日志含账号邮箱，只留本地。
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
 - 镜像按周期清理（默认每天一次）：kibitzbot 标记的镜像里，标签不是当前定义的（旧版本）和悬空的层被删除。
+
+## issue 索引
+
+每个接入的仓库在状态库里有一份 issue 和 pull request 的本地索引（`kibitzbot.index`）。它给 Classification 提示词提供查重候选，也是 MCP 查询工具的数据来源。索引能还原任何一个条目在某个截断时间点的样子，Replay 用它对 agent 隐去截断之后才发生的事。
+
+### 存什么、从哪里来
+
+每个条目存一份抓取时的当前值，加上倒推所需的历史。读取只用 App 已有的 Issues（读）和 Metadata 权限：
+
+| 内容 | 来源 |
+|---|---|
+| 标题、正文、状态、关闭原因、作者、创建和更新时间、当前标签 | REST `GET /repos/{repo}/issues/{n}`（或 issues 列表里的同一条） |
+| 是否 pull request、合并时间 | 同上的 `pull_request` 字段及其 `merged_at` |
+| 评论 | REST timeline 的 `commented` 事件 |
+| 标签变化、改名（旧标题和新标题）、关闭和重开 | REST timeline 的 `labeled` / `unlabeled`、`renamed`、`closed` / `reopened` |
+| 提到该条目的 pull request（及其合并、关闭时间） | REST timeline 的 `cross-referenced` |
+| 引用该条目的提交、关闭它的提交 | REST timeline 的 `referenced`、`closed` 的 `commit_id` |
+| pull request 的合并提交 | 该 pull request 自己的 timeline 里 `merged` 事件的 `commit_id` |
+| 关闭原因（每一次关闭）、关闭者（pull request 或提交） | GraphQL `ClosedEvent.stateReason`、`closer` |
+| 侧栏关联的 pull request | GraphQL `ConnectedEvent` / `DisconnectedEvent` |
+| 正文和评论的编辑历史 | GraphQL `lastEditedAt` 和 `userContentEdits`（每个版本的全文，最早一条就是原文） |
+
+没有 Pull requests 权限时，issues 列表里不出现 pull request，所以对账时按编号逐个抓列表跳过的编号。
+
+### 保持最新
+
+- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。抓取失败时标记保留，下一轮再试。
+- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。
+- 每个条目整体替换，查询不会看到更新到一半的条目。
+
+### 截断时间点
+
+查询都经过一个绑定了仓库和截断时间点的视图，取值是运行上下文的 `RunContext.as_of`：Replay 是目标 issue 的创建时间，live 运行没有截断（索引最近一次同步的样子）。同一个运行里的两个 MCP 工具和提示词候选用的是同一个截断，工具的参数里没有能改动它的字段，多给参数会报错。在截断时间点：
+
+- 之后才创建的条目不存在；`fetch_issue_thread` 对它和对不存在的编号给出相同的回答；
+- 标题、标签、状态和关闭原因从当前值出发，按截断之后的改名、标签变化、关闭和重开事件倒推回去；
+- 只保留截断之前的评论，以及截断之前就已存在的关联 pull request、关闭关联和引用提交，pull request 的状态取截断时的状态；
+- 正文或评论在截断之后被编辑过的，用编辑历史还原截断时的文字；没有编辑历史（GraphQL 没给）或截断时那个版本已被删除的，不返回这段文字，标为“已扣留”。拿不到编辑历史时，最后编辑时间只能按 `updated_at` 估计，所以 `updated_at` 晚于截断的文字一律扣留。任何情况下都不返回当前文字。
+
+搜索在还原后的条目上做（BM25；中文按相邻两个字切分），截断之后才出现的文字既不会命中，也不影响排序。提示词里的候选取与目标 issue 的标题和正文最相近、且早于它创建的 5 个条目，live 运行也只看早于它的条目。
+
+### 输出大小
+
+agy 会截断过长的工具输出，所以工具的每次返回和提示词候选都不超过 4000 字符。`search_issues` 最多返回 10 条；`fetch_issue_thread` 分页：第 1 页是标题、状态、标签和关联，后面依次是正文和评论，过长的文字分成几段，每页写明总页数、之后还有多少条评论和下一页怎么取。
+
+### 没有安装 App 的公开仓库
+
+App 没有安装的仓库默认读不了，同步失败并提示配置（fail closed）。`[index] public_read_repos` 列出的公开仓库，用 `public_read_installation` 指定的现有安装的 token 只读公开数据，见[运维](operations.md#issue-索引)。
 
 ## 写操作与 Draft
 

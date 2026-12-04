@@ -35,6 +35,12 @@ agy_home = "/srv/kibitz/quota-home"   # 读额度时 agy 的 HOME，里面放 ag
 
 [alerts]
 kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push 地址所在的文件
+
+[index]
+# reconcile_hours = 6                 # issue 索引的对账间隔
+# rate_floor = 1000                   # GitHub 剩余额度低于此数时暂停索引读取，等额度重置
+# public_read_repos = ["<owner>/<name>"]   # 没有安装 App 的公开仓库，见 issue 索引
+# public_read_installation = <安装 id>     # 读取上面这些仓库所用的 App 安装
 ```
 
 App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。Kuma push 地址文件的权限不是 600（组或其他用户可读）时，服务拒绝启动。
@@ -52,8 +58,20 @@ App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里�
 | `kibitz drafts` | 每个 Draft 对应的原 issue、shadow 仓库里的编号、帖子数和最近一次评审结论 |
 | `kibitz retry <owner/name>#<n>` | 为一个 issue 排一次分诊，不经过触发策略 |
 | `kibitz project stage <owner/name> <stage>` | 设置项目写入阶段的运行时覆盖（急停开关），见[写入阶段](#写入阶段) |
+| `kibitz index sync <owner/name> [--full]` | 立即对账一个仓库的 issue 索引（第一次是回填），见 [issue 索引](#issue-索引) |
+| `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
+| `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
 
 `retry` 先把任务写进队列。如果没有别的进程持有运行锁（例如 `serve` 没在运行），它自己执行队列，结束时打印 issue 的状态和 Draft 位置；否则只打印任务编号，由正在运行的 `serve` 在下一次检查队列时执行。`failed` 的 issue 用 `retry` 重跑。
+
+## issue 索引
+
+`serve` 为每个有 profile 的仓库和 `[index] public_read_repos` 里的仓库维护一份 issue 索引：启动时对账一次（第一次是回填全部历史），之后每 `reconcile_hours` 一次；webhook 到达时单独刷新对应的 issue。原理见[架构](architecture.md#issue-索引)。
+
+- **回填**：也可以手动执行 `kibitz index sync <owner/name>`。输出抓取的条目数、用时和按额度类别（`core`、`graphql`）统计的请求数。每个条目大约需要一次 timeline 请求和一次 GraphQL 请求，App 看不到的 pull request 另加一次单条请求。`--full` 重新走一遍全部历史，顺带删除已删除或转走的条目。命令结束时撤销它用过的安装 token。
+- **额度**：索引读取与 App 的其他用途共用 GitHub 额度。任何一个响应报告的剩余额度（`core` 或 `graphql`）低于 `rate_floor`（默认 1000）时，读取暂停到该额度重置，日志有一条 `WARNING`。
+- **没有安装 App 的公开仓库**：默认读不了，`index sync` 报错退出，`serve` 的日志有一条 `ERROR`，其余仓库照常对账。在 `public_read_repos` 里列出它、在 `public_read_installation` 里指定一个现有安装后，索引用那个安装签发的 token 只读这个仓库的公开数据。这不增加权限，也不往该仓库写任何东西；要读哪个仓库、用哪个安装，由运营者在配置里决定。
+- **查看**：`kibitz index search` 和 `kibitz index show` 输出与 MCP 工具相同的内容。`--before <n>` 把截断设在第 n 号 issue 的创建时间，也就是它在 Replay 里看到的样子；`--as-of <时间>` 指定任意截断时间（带时区）。
 
 ## Project profile 的核对
 

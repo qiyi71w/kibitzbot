@@ -27,7 +27,8 @@
 | `src/kibitzbot/quota.py` | Quota reserve 公式、运行类型、c 的滚动平均（纯函数） |
 | `src/kibitzbot/quota_guard.py` | 额度读取、队列暂停与恢复、c 的样本 |
 | `src/kibitzbot/heartbeat.py` | 服务健康判定、Uptime Kuma 推送与告警通道 |
-| `src/kibitzbot/github.py` | 以 App 身份调用 GitHub REST API |
+| `src/kibitzbot/github.py` | 以 App 身份调用 GitHub REST API（issue 索引另用 GraphQL 读编辑历史） |
+| `src/kibitzbot/index/` | issue 索引：存储、按截断时间还原、从 GitHub 同步（webhook 刷新与对账）、搜索、MCP 查询工具和提示词查重候选 |
 | `src/kibitzbot/profiles.py` | Project profile 的 YAML 加载与校验 |
 | `src/kibitzbot/store.py` | SQLite 状态存储 |
 | `src/kibitzbot/config.py` | 服务配置 |
@@ -86,6 +87,7 @@ runner = FakePhaseRunner(
 服务层（webhook、触发、队列、状态机、Draft）的测试从公开入口驱动：签名过的 webhook、`kibitz retry`、fake GitHub 和工作流 fake runner，断言 issue 状态、Draft 和发往 GitHub 的写请求。共用的搭建在 `tests/conftest.py`：`Env.start(script)` 在同一个 SQLite 文件上新建一套服务对象，再调用一次就相当于进程重启。
 
 - **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。它支持 bot 用到的写操作：建 issue、评论、加 reaction、加标签、关闭 issue（`PATCH`，带 `state_reason`）；和真实 GitHub 一样，加一个仓库里没有的标签会新建这个标签，所以测试能看出 bot 是否新建了标签。`labels_of`、`reactions_of`、`comments_of` 读出 issue 上的结果。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。
+- **issue 索引的读取**：`FakeGitHub.put_item(repo, issue, timeline, thread)` 给一个 issue 或 pull request 设置 REST 返回的 JSON、timeline 和 GraphQL `issueOrPullRequest` 对象（`thread=None` 时 GraphQL 不给数据）；issues 列表和真实 GitHub 对没有 Pull requests 权限的 App 一样，只列 issue。`FakeRepo.public = True` 让任何安装的 token 都能读这个仓库（只读），`installation_id=0` 的仓库没有安装。`rate_remaining` 让响应带上按 `core`、`graphql` 倒数的 `X-RateLimit-*` 头，`revoked` 记录被撤销 token 的安装。截断边界的测试在 `tests/test_issue_index.py`：同一个截断之前的线程在截断之后发生各种变化，分别断言提示词候选和两个 MCP 工具都看不到。
 - **告警**：`kibitzbot.alerts.RecordingAlerter` 把告警记在 `alerts` 里，测试通过 `Env.alerter` 断言告警内容。
 - **写入阶段**：`Env.set_profile(stage=...)` 改写测试 profile 的写入阶段，下一次 `Env.start` 生效；运行时覆盖用 `kibitz project stage` 设置，`conftest.write_config` 生成 CLI 用的配置。
 - **webhook 构造**（`kibitzbot.testing.webhooks`）生成带签名的 delivery 和常用事件的 payload。

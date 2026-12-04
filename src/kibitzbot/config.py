@@ -67,6 +67,19 @@ class AlertsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class IndexConfig:
+    reconcile_interval: timedelta = timedelta(hours=6)
+    """How often ``serve`` reconciles the issue index with GitHub."""
+    public_read_repos: tuple[str, ...] = ()
+    """Public repositories without the App that the index reads anyway (e.g. for Replay)."""
+    public_read_installation: int | None = None
+    """Installation whose token reads ``public_read_repos`` (public data only, read-only)."""
+    rate_floor: int = 1000
+    """Index reads pause while GitHub reports fewer remaining requests than this (per
+    rate-limit resource), until the budget resets."""
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     database: Path
     profiles_dir: Path
@@ -85,6 +98,7 @@ class Config:
     alerts: AlertsConfig | None = None
     """``None``: alerts are only logged and no heartbeat is pushed."""
     heartbeat_seconds: float = 300.0
+    index: IndexConfig = IndexConfig()
 
     @property
     def lock_file(self) -> Path:
@@ -134,6 +148,7 @@ def load_config(path: Path) -> Config:
     if "alerts" in data:
         table = _require(data, "alerts", dict, "config")
         alerts = AlertsConfig(kuma_push_url_file=file(table, "kuma_push_url_file", "alerts"))
+    index = _index_config(data.get("index", {}))
     return Config(
         database=file(data, "database", "config"),
         profiles_dir=file(data, "profiles_dir", "config"),
@@ -156,6 +171,34 @@ def load_config(path: Path) -> Config:
         quota=quota,
         alerts=alerts,
         heartbeat_seconds=float(data.get("heartbeat_seconds", 300.0)),
+        index=index,
+    )
+
+
+def _index_config(table: Any) -> IndexConfig:
+    if not isinstance(table, dict):
+        raise ConfigError("config: 'index' must be a table")
+    hours = table.get("reconcile_hours", 6)
+    if not isinstance(hours, int | float) or isinstance(hours, bool) or hours <= 0:
+        raise ConfigError("index: 'reconcile_hours' must be a positive number")
+    repos = table.get("public_read_repos", [])
+    if not isinstance(repos, list) or not all(
+        isinstance(r, str) and r.count("/") == 1 for r in repos
+    ):
+        raise ConfigError("index: 'public_read_repos' must be a list of 'owner/name'")
+    installation = table.get("public_read_installation")
+    if repos and (not isinstance(installation, int) or isinstance(installation, bool)):
+        raise ConfigError(
+            "index: 'public_read_repos' needs 'public_read_installation' (an installation id)"
+        )
+    floor = table.get("rate_floor", 1000)
+    if not isinstance(floor, int) or isinstance(floor, bool) or floor < 0:
+        raise ConfigError("index: 'rate_floor' must be a non-negative integer")
+    return IndexConfig(
+        reconcile_interval=timedelta(hours=float(hours)),
+        public_read_repos=tuple(repos),
+        public_read_installation=installation if repos else None,
+        rate_floor=floor,
     )
 
 

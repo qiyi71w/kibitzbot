@@ -1,0 +1,716 @@
+"""Issue index: the cutoff boundary of the prompt candidates and both MCP tools, edited
+texts, webhook refreshes and reconciliation.
+
+GitHub is the fake (``put_item`` gives an item its REST JSON, timeline and GraphQL object);
+the index is synced through the real ``IndexSync`` and read through the run's MCP server.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import APP_ID, TARGET, Env, write_config
+from kibitzbot.cli import main
+from kibitzbot.context import RunContext
+from kibitzbot.github import GitHubApp, NotInstalled
+from kibitzbot.index.query import OUTPUT_BUDGET, IssueIndex, index_tools
+from kibitzbot.index.store import IndexStore
+from kibitzbot.index.sync import IndexSync
+from kibitzbot.issue import Issue
+from kibitzbot.runtime.mcp import McpServer
+from kibitzbot.runtime.phase_runner import classification_prompt
+from kibitzbot.testing.fake_github import serve_http
+from kibitzbot.testing.profiles import lizzieyzy_next_test_profile
+from kibitzbot.testing.webhooks import issue_opened
+
+CUTOFF = "2026-03-10T00:00:00Z"
+AS_OF = datetime(2026, 3, 10, tzinfo=UTC)
+LEAKS = (
+    "zebrafix",
+    "zebrabody",
+    "zebraedit",
+    "leakcomment",
+    "fixed-in-release",
+    "completed",
+    "abc123",
+)
+"""Words that only appear in what happened after the cutoff."""
+
+
+# GitHub shapes --------------------------------------------------------------------------
+
+
+def _user(login: str) -> dict[str, Any]:
+    return {"login": login, "type": "User"}
+
+
+def _issue(
+    number: int,
+    title: str,
+    body: str,
+    created: str,
+    updated: str,
+    *,
+    state: str = "open",
+    state_reason: str | None = None,
+    labels: tuple[str, ...] = (),
+    merged_at: str | None = None,
+    pull_request: bool = False,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "number": number,
+        "title": title,
+        "body": body,
+        "state": state,
+        "state_reason": state_reason,
+        "user": _user("reporter"),
+        "author_association": "NONE",
+        "created_at": created,
+        "updated_at": updated,
+        "closed_at": updated if state == "closed" else None,
+        "labels": [{"name": label} for label in labels],
+    }
+    if pull_request:
+        data["pull_request"] = {"merged_at": merged_at}
+    return data
+
+
+def _commented(
+    comment_id: int, body: str, created: str, updated: str | None = None
+) -> dict[str, Any]:
+    return {
+        "event": "commented",
+        "id": comment_id,
+        "user": _user("helper"),
+        "author_association": "NONE",
+        "body": body,
+        "created_at": created,
+        "updated_at": updated or created,
+    }
+
+
+def _event(kind: str, at: str, **extra: Any) -> dict[str, Any]:
+    return {"event": kind, "created_at": at, **extra}
+
+
+def _edits(*revisions: tuple[str, str]) -> dict[str, Any]:
+    """GraphQL edit history; ``revisions`` oldest first, served newest first like GitHub."""
+    nodes = [{"editedAt": at, "diff": text} for at, text in reversed(revisions)]
+    return {"pageInfo": {"hasNextPage": False}, "nodes": nodes}
+
+
+def _node(body: str, *revisions: tuple[str, str]) -> dict[str, Any]:
+    return {
+        "body": body,
+        "lastEditedAt": revisions[-1][0] if len(revisions) > 1 else None,
+        "userContentEdits": _edits(*revisions) if len(revisions) > 1 else _edits(),
+    }
+
+
+ORIGINAL_BODY = "Loading an SGF with comments crashes the loader."
+
+
+def seed(env: Env) -> None:
+    """A thread filed before the cutoff that changes in every way after it, the Replay
+    target filed at the cutoff, and a fix and a repeat filed after it."""
+    gh = env.github
+    five_body = "Loading an SGF with comments crashes. UPDATE zebrabody: fixed in 1.2"
+    gh.put_item(
+        TARGET,
+        _issue(
+            5,
+            "SGF loader crash zebrafix",
+            five_body,
+            "2026-03-01T00:00:00Z",
+            "2026-03-21T00:00:00Z",
+            state="closed",
+            state_reason="completed",
+            labels=("bug", "fixed-in-release"),
+        ),
+        [
+            _event("labeled", "2026-03-01T00:00:01Z", label={"name": "bug"}),
+            _event("labeled", "2026-03-02T00:00:00Z", label={"name": "needs-triage"}),
+            _commented(501, "I can reproduce with sample.sgf", "2026-03-03T00:00:00Z"),
+            _commented(
+                502,
+                "Looking into it. zebraedit later",
+                "2026-03-04T00:00:00Z",
+                "2026-03-20T00:00:00Z",
+            ),
+            _commented(
+                503, "Same here leakcomment", "2026-03-05T00:00:00Z", "2026-03-21T00:00:00Z"
+            ),
+            _event(
+                "renamed",
+                "2026-03-12T00:00:00Z",
+                rename={
+                    "from": "SGF loader crash with comments",
+                    "to": "SGF loader crash zebrafix",
+                },
+            ),
+            _event(
+                "cross-referenced",
+                "2026-03-13T00:00:00Z",
+                source={
+                    "issue": {
+                        "number": 21,
+                        "repository": {"full_name": TARGET},
+                        "pull_request": {"merged_at": "2026-03-14T00:00:00Z"},
+                        "closed_at": "2026-03-14T00:00:00Z",
+                    }
+                },
+            ),
+            _event("unlabeled", "2026-03-14T00:00:01Z", label={"name": "needs-triage"}),
+            _event("labeled", "2026-03-14T00:00:02Z", label={"name": "fixed-in-release"}),
+            _event("referenced", "2026-03-14T00:00:00Z", commit_id="abc123"),
+            _event("closed", "2026-03-14T00:00:03Z", commit_id="abc123"),
+            _commented(504, "Fixed by #21 leakcomment", "2026-03-15T00:00:00Z"),
+        ],
+        {
+            **_node(
+                five_body,
+                ("2026-03-01T00:00:00Z", ORIGINAL_BODY),
+                ("2026-03-15T00:00:00Z", five_body),
+            ),
+            "comments": {
+                "nodes": [
+                    {"databaseId": 501, **_node("I can reproduce with sample.sgf")},
+                    {
+                        "databaseId": 502,
+                        **_node(
+                            "Looking into it. zebraedit later",
+                            ("2026-03-04T00:00:00Z", "Looking into it."),
+                            ("2026-03-20T00:00:00Z", "Looking into it. zebraedit later"),
+                        ),
+                    },
+                    # 503: GraphQL has no edit history for it.
+                    {"databaseId": 504, **_node("Fixed by #21 leakcomment")},
+                ]
+            },
+            "timelineItems": {
+                "nodes": [
+                    {
+                        "__typename": "ClosedEvent",
+                        "createdAt": "2026-03-14T00:00:03Z",
+                        "stateReason": "COMPLETED",
+                        "closer": {
+                            "__typename": "PullRequest",
+                            "number": 21,
+                            "repository": {"nameWithOwner": TARGET},
+                            "mergedAt": "2026-03-14T00:00:00Z",
+                            "closedAt": "2026-03-14T00:00:00Z",
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    # No GraphQL data at all: its body may have been edited after the cutoff.
+    gh.put_item(
+        TARGET,
+        _issue(
+            6,
+            "Board flickers on resize",
+            "zebrabody flicker",
+            "2026-03-02T00:00:00Z",
+            "2026-03-25T00:00:00Z",
+        ),
+    )
+    target_body = "Opening an SGF file that has comments crashes. zebrabody"
+    gh.put_item(
+        TARGET,
+        _issue(
+            20, "SGF with comments crashes the loader", target_body, CUTOFF, "2026-03-18T00:00:00Z"
+        ),
+        [],
+        _node(
+            target_body,
+            (CUTOFF, "Opening an SGF file that has comments crashes."),
+            ("2026-03-11T00:00:00Z", target_body),
+        ),
+    )
+    gh.put_item(
+        TARGET,
+        _issue(
+            21,
+            "Fix SGF comment crash zebrafix",
+            "Fixes #5",
+            "2026-03-13T00:00:00Z",
+            "2026-03-14T00:00:00Z",
+            state="closed",
+            merged_at="2026-03-14T00:00:00Z",
+            pull_request=True,
+        ),
+        [_event("merged", "2026-03-14T00:00:00Z", commit_id="abc123")],
+        _node("Fixes #5"),
+    )
+    gh.put_item(
+        TARGET,
+        _issue(
+            22,
+            "SGF comments crash again",
+            "sgf crash comments loader",
+            "2026-03-16T00:00:00Z",
+            "2026-03-16T00:00:00Z",
+        ),
+    )
+
+
+@pytest.fixture
+def index(env: Env) -> tuple[IndexSync, IssueIndex]:
+    seed(env)
+    store = IndexStore(env.db)
+    reader = GitHubApp(APP_ID, env.private_key, transport=env.github.transport())
+    sync = IndexSync(store, reader, env.clock)
+    sync.reconcile(TARGET)
+    return sync, IssueIndex(store)
+
+
+def _replay() -> RunContext:
+    return RunContext.replay(TARGET, "c0ffee", AS_OF, Path("/nonexistent"))
+
+
+TARGET_ISSUE = Issue(
+    20,
+    "SGF with comments crashes the loader",
+    "Opening an SGF file that has comments crashes.",
+    "reporter",
+    AS_OF,
+)
+
+
+class Tools:
+    """The run's MCP server with the index tools of a Replay cut off at ``AS_OF``."""
+
+    def __init__(self, index: IssueIndex, tmp: Path) -> None:
+        self.server = McpServer(
+            run_id="r",
+            token="t",  # noqa: S106 - synthetic
+            socket_path=tmp / "mcp.sock",
+            journal=tmp / "mcp.jsonl",
+            tools=_tools(index),
+        )
+
+    def call(self, name: str, **arguments: Any) -> dict[str, Any]:
+        reply = self.server.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        assert reply is not None
+        return reply["result"]
+
+    def json(self, name: str, **arguments: Any) -> dict[str, Any]:
+        result = self.call(name, **arguments)
+        assert result["isError"] is False
+        text = result["content"][0]["text"]
+        assert len(text) <= OUTPUT_BUDGET
+        return json.loads(text)
+
+    def thread(self, number: int) -> dict[str, Any]:
+        """Every page of a thread, put back together: header fields, ``body`` and
+        ``comments`` (``None`` bodies are withheld)."""
+        first = self.json("fetch_issue_thread", number=number)
+        pages = [first] + [
+            self.json("fetch_issue_thread", number=number, page=n)
+            for n in range(2, first["pages"] + 1)
+        ]
+        entries = [e for p in pages for e in p["entries"]]
+        body = [e for e in entries if e["part"] == "body"]
+        comments: dict[int, dict[str, Any]] = {}
+        for e in entries:
+            if e["part"] == "comment":
+                comment = comments.setdefault(
+                    e["comment"], {k: e[k] for k in ("author", "created_at")} | {"body": ""}
+                )
+                if "withheld" in e:
+                    comment["body"] = None
+                else:
+                    comment["body"] += e["text"]
+        return {
+            **first["header"],
+            "pages": pages,
+            "body": None if "withheld" in body[0] else "".join(e["text"] for e in body),
+            "comments": list(comments.values()),
+        }
+
+
+def _tools(index: IssueIndex) -> list[Any]:
+    return index_tools(index.cut(TARGET, AS_OF))
+
+
+def _no_leak(text: str) -> None:
+    lowered = text.casefold()
+    for word in LEAKS:
+        assert word not in lowered, word
+
+
+# Prompt candidates --------------------------------------------------------------------------
+
+
+def test_prompt_candidates_show_only_the_thread_as_it_stood_at_the_cutoff(index) -> None:
+    _, issue_index = index
+
+    prompt = classification_prompt(
+        _replay(),
+        TARGET_ISSUE,
+        lizzieyzy_next_test_profile(),
+        issue_index.duplicate_candidates(_replay(), TARGET_ISSUE),
+    )
+
+    candidates = prompt.split("Closest matches", 1)[1].split("Project notes", 1)[0]
+    assert "#5 [issue, open] SGF loader crash with comments" in candidates
+    assert "labels: bug, needs-triage" in candidates
+    assert ORIGINAL_BODY in candidates
+    for absent in ("#20", "#21", "#22", "closed", "merged"):
+        assert absent not in candidates
+    _no_leak(candidates)
+
+
+# MCP tools ----------------------------------------------------------------------------------
+
+
+def test_search_issues_matches_and_shows_only_text_from_before_the_cutoff(index, tmp_path) -> None:
+    _, issue_index = index
+    tools = Tools(issue_index, tmp_path)
+
+    result = tools.call("search_issues", query="SGF comments crash loader zebrafix leakcomment")
+    found = json.loads(result["content"][0]["text"])["results"]
+
+    assert {r["number"] for r in found} == {5, 20}
+    [five] = [r for r in found if r["number"] == 5]
+    assert five["title"] == "SGF loader crash with comments"
+    assert (five["state"], five["state_reason"], five["labels"]) == (
+        "open",
+        None,
+        ["bug", "needs-triage"],
+    )
+    _no_leak(json.dumps(result))
+    for word in ("zebrafix", "zebrabody", "zebraedit", "leakcomment", "abc123"):
+        assert tools.json("search_issues", query=word)["results"] == []
+
+
+def test_fetch_issue_thread_rebuilds_the_thread_at_the_cutoff(index, tmp_path) -> None:
+    _, issue_index = index
+    tools = Tools(issue_index, tmp_path)
+
+    thread = tools.thread(5)
+
+    assert thread["title"] == "SGF loader crash with comments"
+    assert (thread["state"], thread["state_reason"], thread["closed_at"]) == ("open", None, None)
+    assert thread["labels"] == ["bug", "needs-triage"]
+    assert thread["body"] == ORIGINAL_BODY
+    comments = {c["created_at"]: c for c in thread["comments"]}
+    assert list(comments) == [
+        "2026-03-03T00:00:00Z",
+        "2026-03-04T00:00:00Z",
+        "2026-03-05T00:00:00Z",
+    ]
+    assert comments["2026-03-03T00:00:00Z"]["body"] == "I can reproduce with sample.sgf"
+    # Edited after the cutoff: rebuilt from the edit history ...
+    assert comments["2026-03-04T00:00:00Z"]["body"] == "Looking into it."
+    # ... or withheld without one; never the current text.
+    assert comments["2026-03-05T00:00:00Z"]["body"] is None
+    assert thread["linked_pull_requests"] == []
+    assert (thread["closed_by_commit"], thread["referencing_commits"]) == (None, [])
+    _no_leak(json.dumps(thread))
+
+
+def test_a_body_that_may_have_changed_without_history_is_withheld(index, tmp_path) -> None:
+    _, issue_index = index
+    tools = Tools(issue_index, tmp_path)
+
+    thread = tools.thread(6)
+
+    assert thread["title"] == "Board flickers on resize"
+    assert thread["body"] is None
+    assert "withheld" in thread["pages"][0]["entries"][0]
+    _no_leak(json.dumps(thread))
+
+
+def test_the_replay_target_itself_is_rebuilt_as_filed(index, tmp_path) -> None:
+    _, issue_index = index
+
+    view = issue_index.view(TARGET, 20, AS_OF)
+
+    assert view is not None
+    assert view.body == "Opening an SGF file that has comments crashes."
+    assert view.comments == ()
+
+
+@pytest.mark.parametrize("number", [21, 22, 999])
+def test_items_after_the_cutoff_look_exactly_like_missing_ones(index, tmp_path, number) -> None:
+    _, issue_index = index
+    tools = Tools(issue_index, tmp_path)
+
+    result = tools.call("fetch_issue_thread", number=number)
+
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == f"#{number} is not in the issue index for this run"
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("search_issues", {"query": "sgf", "as_of": "2026-12-01T00:00:00Z"}),
+        ("search_issues", {"query": "sgf", "created_before": "2026-12-01"}),
+        ("fetch_issue_thread", {"number": 21, "as_of": None}),
+    ],
+)
+def test_the_agent_cannot_move_the_cutoff(index, tmp_path, name, arguments) -> None:
+    _, issue_index = index
+    tools = Tools(issue_index, tmp_path)
+
+    result = tools.call(name, **arguments)
+
+    assert result["isError"] is True
+    assert "cannot be changed" in result["content"][0]["text"]
+
+
+def test_without_a_cutoff_the_index_shows_the_fix_links(index) -> None:
+    _, issue_index = index
+
+    five = issue_index.view(TARGET, 5, None)
+    fix = issue_index.view(TARGET, 21, None)
+
+    assert five is not None
+    assert fix is not None
+    assert (five.state, five.state_reason, five.closed_by_commit) == (
+        "closed",
+        "completed",
+        "abc123",
+    )
+    assert {(p.number, p.via, p.state) for p in five.linked_pull_requests} == {
+        (21, "closed", "merged")
+    }
+    assert (fix.is_pull_request, fix.merge_commit) == (True, "abc123")
+
+
+# Keeping the index current ------------------------------------------------------------------
+
+
+def test_a_webhook_refreshes_the_item_it_touched(env: Env, index) -> None:
+    sync, issue_index = index
+    env.orchestrator.index = sync
+    issue = _issue(
+        30,
+        "Engine path ignored",
+        "The engine path setting is ignored.",
+        "2026-04-01T00:00:00Z",
+        "2026-04-01T00:00:00Z",
+    )
+    env.github.put_item(TARGET, issue)
+    # Filed by a Maintainer: not triaged, but still indexed.
+    opened = issue_opened(
+        TARGET, 30, "reporter", association="OWNER", title=issue["title"], body=issue["body"]
+    )
+    env.deliver("issues", opened)
+    env.step()
+    assert issue_index.view(TARGET, 30, None) is not None
+
+    env.github.put_item(
+        TARGET,
+        {**issue, "updated_at": "2026-04-02T00:00:00Z", "labels": [{"name": "bug"}]},
+        [_event("labeled", "2026-04-02T00:00:00Z", label={"name": "bug"})],
+    )
+    env.deliver("issues", {**opened, "action": "labeled"})
+    env.step()
+
+    view = issue_index.view(TARGET, 30, None)
+    assert view is not None
+    assert view.labels == ("bug",)
+    assert sync.store.marked() == []
+
+
+def test_reconciliation_catches_up_without_webhooks(env: Env, index) -> None:
+    sync, issue_index = index
+    gh = env.github
+    env.clock.advance(timedelta(hours=1))
+    changed = "2026-12-01T12:30:00Z"
+    gh.put_item(
+        TARGET,
+        _issue(
+            22,
+            "SGF comments crash again (renamed)",
+            "x",
+            "2026-03-16T00:00:00Z",
+            changed,
+        ),
+    )
+    gh.put_item(TARGET, _issue(23, "New issue", "y", changed, changed))
+    gh.put_item(
+        TARGET,
+        _issue(
+            24,
+            "New pull request",
+            "z",
+            changed,
+            changed,
+            pull_request=True,
+        ),
+    )
+    gh.put_item(
+        TARGET,
+        _issue(
+            25,
+            "Newest pull request",
+            "z",
+            changed,
+            changed,
+            pull_request=True,
+        ),
+    )
+    gh.delete_item(TARGET, 6)
+
+    incremental = sync.reconcile(TARGET)
+    renamed = issue_index.view(TARGET, 22, None)
+    assert not incremental.complete
+    assert renamed is not None
+    assert renamed.title.endswith("(renamed)")
+    assert {n for n in (23, 24, 25) if issue_index.view(TARGET, n, None)} == {23, 24, 25}
+
+    full = sync.reconcile(TARGET, full=True)
+    assert full.complete
+    assert full.removed == 1
+    assert issue_index.view(TARGET, 6, None) is None
+
+
+def test_a_failed_refresh_keeps_the_mark(env: Env, index) -> None:
+    sync, _ = index
+    sync.mark(TARGET, 5)
+    env.github.repos[TARGET.casefold()].installation_id = 99  # tokens no longer cover it
+
+    env.orchestrator.index = sync
+    env.step()
+
+    assert sync.store.marked() == [(TARGET, 5)]
+
+
+# Reading repositories without the App -------------------------------------------------------
+
+PUBLIC = "example/public-project"
+
+
+def test_a_repository_without_the_app_fails_closed_until_configured(env: Env, capsys) -> None:
+    env.github.add_repo(PUBLIC, 0).public = True
+    env.github.put_item(
+        PUBLIC, _issue(1, "Public issue", "text", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
+    )
+    reader = GitHubApp(APP_ID, env.private_key, transport=env.github.transport())
+    with pytest.raises(NotInstalled):
+        IndexSync(IndexStore(env.db), reader, env.clock).reconcile(PUBLIC)
+
+    with serve_http(env.github) as url:
+        config = write_config(env, url)
+        assert main(["--config", str(config), "index", "sync", PUBLIC]) == 1
+        assert "public_read_repos" in capsys.readouterr().err
+
+        config.write_text(
+            config.read_text()
+            + f'\n[index]\npublic_read_repos = ["{PUBLIC}"]\npublic_read_installation = 1\n'
+        )
+        assert main(["--config", str(config), "index", "sync", PUBLIC]) == 0
+        assert main(["--config", str(config), "index", "show", f"{PUBLIC}#1"]) == 0
+    assert '"title":"Public issue"' in capsys.readouterr().out
+    assert not [w for w in env.github.writes if w.path.startswith(f"/repos/{PUBLIC}")]
+    assert env.github.revoked == [1]  # the token of the successful sync, revoked after use
+
+
+# Reply size ---------------------------------------------------------------------------------
+
+
+def test_a_long_thread_is_read_page_by_page_without_losing_text(env: Env, index, tmp_path) -> None:
+    sync, issue_index = index
+    body = "".join(f"line {n}: the board shows stone {n} in the wrong place.\n" for n in range(150))
+    comments = [
+        _commented(
+            900 + n,
+            f"comment {n} " + "跟进说明 " * (60 + n * 7),
+            f"2026-03-0{1 + n % 8}T0{n % 10}:00:00Z",
+        )
+        for n in range(30)
+    ]
+    comments.sort(key=lambda c: (c["created_at"], c["id"]))
+    env.github.put_item(
+        TARGET,
+        _issue(40, "Long thread", body, "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+        comments,
+        {
+            **_node(body),
+            "comments": {"nodes": [{"databaseId": c["id"], **_node(c["body"])} for c in comments]},
+        },
+    )
+    sync.refresh(TARGET, 40)
+    tools = Tools(issue_index, tmp_path)
+
+    thread = tools.thread(40)
+
+    pages = thread["pages"]
+    assert len(pages) > 3
+    assert [p["page"] for p in pages] == list(range(1, len(pages) + 1))
+    assert all(
+        p["next"] == f"call fetch_issue_thread with number=40 and page={p['page'] + 1}"
+        for p in pages[:-1]
+    )
+    assert pages[-1]["next"] is None
+    assert pages[-1]["comments_after_this_page"] == 0
+    assert pages[0]["comments_after_this_page"] == 30
+    assert [p["comments_after_this_page"] for p in pages] == sorted(
+        (p["comments_after_this_page"] for p in pages), reverse=True
+    )
+    assert thread["body"] == body
+    assert [c["body"] for c in thread["comments"]] == [c["body"] for c in comments]
+    assert tools.call("fetch_issue_thread", number=40, page=len(pages) + 1)["isError"] is True
+
+
+def test_prompt_candidates_stay_within_the_budget(env: Env, index) -> None:
+    sync, issue_index = index
+    for n in range(50, 60):
+        env.github.put_item(
+            TARGET,
+            _issue(
+                n,
+                "SGF crash " * 40,
+                "SGF comments crash loader " * 200,
+                "2026-03-01T00:00:00Z",
+                "2026-03-01T00:00:00Z",
+            ),
+            [],
+            _node("SGF comments crash loader " * 200),
+        )
+        sync.refresh(TARGET, n)
+
+    text = issue_index.duplicate_candidates(_replay(), TARGET_ISSUE)
+
+    assert len(text) <= OUTPUT_BUDGET
+    assert text.count("\n- #") + text.startswith("- #") == 5
+
+
+def test_reads_pause_while_a_rate_limit_budget_is_below_the_floor(env: Env) -> None:
+    seed(env)
+    env.github.rate_remaining = {"core": 1004, "graphql": 5000}
+    waits: list[float] = []
+    reader = GitHubApp(
+        APP_ID,
+        env.private_key,
+        transport=env.github.transport(),
+        rate_floor=1000,
+        sleep=waits.append,
+    )
+
+    IndexSync(IndexStore(env.db), reader, env.clock).reconcile(TARGET)
+
+    core_requests = reader.requests["core"]
+    assert core_requests > 5
+    # Every core response from the fifth on reported fewer than 1000 remaining.
+    assert len(waits) == core_requests - 4
+    assert all(0 < w <= 66 for w in waits)
+    assert reader.requests["graphql"] == 5

@@ -8,9 +8,11 @@ this process. Pass ``transport`` to substitute the network (tests use
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,12 +22,20 @@ import jwt
 
 from kibitzbot.issue import Issue, IssueComment
 
+log = logging.getLogger(__name__)
+
 _TOKEN_MARGIN = timedelta(minutes=5)
 _PAGE = 100
 
 
 class GitHubError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class NotInstalled(GitHubError):
+    """The App has no installation covering the repository."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +57,12 @@ class GitHubApp:
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         installation_lookup: Callable[[str], int | None] = lambda repo: None,
+        rate_floor: int | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        """``rate_floor``: when a response reports fewer remaining requests than this in its
+        rate-limit resource (``core``, ``graphql``...), wait until that resource resets
+        before the next request. The budget is shared with every other use of the App."""
         self._app_id = app_id
         self._private_key = private_key
         self._clock = clock
@@ -65,9 +80,20 @@ class GitHubApp:
         self._tokens: dict[int, tuple[str, datetime]] = {}
         self._installations: dict[str, int] = {}
         self._lock = threading.Lock()
+        self._rate_floor = rate_floor
+        self._sleep = sleep
+        self.requests: Counter[str] = Counter()
+        """Requests made, by rate-limit resource."""
 
     def close(self) -> None:
         self._http.close()
+
+    def revoke_tokens(self) -> None:
+        """Revoke every installation token this client holds."""
+        with self._lock:
+            tokens, self._tokens = list(self._tokens.values()), {}
+        for token, _ in tokens:
+            self._request("DELETE", "/installation/token", auth=f"token {token}")
 
     # Authentication ----------------------------------------------------------------
 
@@ -82,7 +108,12 @@ class GitHubApp:
             return self._installations[key]
         found = self._installation_lookup(repo)
         if found is None:
-            data = self._request("GET", f"/repos/{repo}/installation", auth=self._app_auth())
+            try:
+                data = self._request("GET", f"/repos/{repo}/installation", auth=self._app_auth())
+            except GitHubError as exc:
+                if exc.status == 404:
+                    raise NotInstalled(f"{repo}: the App is not installed here", 404) from exc
+                raise
             found = int(data["id"])
         self._installations[key] = found
         return found
@@ -107,9 +138,30 @@ class GitHubApp:
 
     def _request(self, method: str, path: str, *, auth: str, **kwargs: Any) -> Any:
         response = self._http.request(method, path, headers={"Authorization": auth}, **kwargs)
+        self._watch_rate(response)
         if response.status_code >= 400:
-            raise GitHubError(f"{method} {path}: HTTP {response.status_code}")
+            raise GitHubError(f"{method} {path}: HTTP {response.status_code}", response.status_code)
         return response.json() if response.content else None
+
+    def _watch_rate(self, response: httpx.Response) -> None:
+        resource = response.headers.get("x-ratelimit-resource")
+        self.requests[resource or "other"] += 1
+        if resource is None:
+            return
+        remaining = response.headers.get("x-ratelimit-remaining")
+        reset = response.headers.get("x-ratelimit-reset")
+        if self._rate_floor is None or remaining is None or reset is None:
+            return
+        if int(remaining) < self._rate_floor:
+            wait = max(0.0, int(reset) - time.time()) + 5
+            log.warning(
+                "GitHub %s budget at %s (< %d): waiting %.0fs for its reset",
+                resource,
+                remaining,
+                self._rate_floor,
+                wait,
+            )
+            self._sleep(wait)
 
     def _repo(self, method: str, repo: str, path: str, **kwargs: Any) -> Any:
         return self._request(
@@ -159,6 +211,23 @@ class GitHubApp:
             if len(batch) < _PAGE:
                 return items
             page += 1
+
+    # Reads for the issue index -----------------------------------------------------
+
+    def get(self, repo: str, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        return self._repo("GET", repo, path, params=params)
+
+    def graphql(
+        self, repo: str, query: str, variables: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """A GraphQL query with ``repo``'s installation token: the whole response, whose
+        ``errors`` may accompany partial ``data``."""
+        return self._request(
+            "POST",
+            "/graphql",
+            auth=f"token {self._token(repo)}",
+            json={"query": query, "variables": dict(variables)},
+        )
 
     # Writes (only ``kibitzbot.writes`` and the Draft publisher call these) ------------
 

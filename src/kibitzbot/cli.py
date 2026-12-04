@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -58,6 +59,38 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("repo", metavar="<owner/name>")
     stage.add_argument("stage", choices=[s.value for s in WriteStage])
     stage.set_defaults(handler=_project_stage)
+
+    index = commands.add_parser("index", help="the local issue index")
+    index_commands = index.add_subparsers(dest="index_command", metavar="<command>")
+    sync = index_commands.add_parser(
+        "sync", help="reconcile a repository's index now (the first run backfills its history)"
+    )
+    sync.add_argument("repo", metavar="<owner/name>")
+    sync.add_argument("--full", action="store_true", help="walk the whole history again")
+    sync.set_defaults(handler=_index_sync)
+    search = index_commands.add_parser(
+        "search", help="search the index as the search_issues tool does"
+    )
+    search.add_argument("repo", metavar="<owner/name>")
+    search.add_argument("query")
+    search.add_argument("--state", choices=["open", "closed", "all"], default="all")
+    search.add_argument("--limit", type=int, default=10)
+    show = index_commands.add_parser(
+        "show", help="one thread as the fetch_issue_thread tool returns it"
+    )
+    show.add_argument("issue", metavar="<owner/name>#<number>")
+    show.add_argument("--page", type=int, default=1)
+    for query in (search, show):
+        cutoff = query.add_mutually_exclusive_group()
+        cutoff.add_argument("--as-of", help="cutoff time (ISO 8601 with time zone)")
+        cutoff.add_argument(
+            "--before",
+            type=int,
+            metavar="<number>",
+            help="cutoff at the creation time of this issue, as in its Replay",
+        )
+    search.set_defaults(handler=_index_search)
+    show.set_defaults(handler=_index_show)
     return parser
 
 
@@ -245,3 +278,83 @@ def _drafts(args: argparse.Namespace) -> int:
             f"  posts: {draft.posts}  latest review: {review}"
         )
     return 0
+
+
+def _index_sync(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError, NotInstalled
+    from kibitzbot.index.store import IndexStore
+    from kibitzbot.index.sync import IndexSync
+    from kibitzbot.service import index_reader, utc_now
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    config = _config(args)
+    reader = index_reader(config, Store(config.database))
+    sync = IndexSync(IndexStore(config.database), reader, utc_now)
+    started = time.monotonic()
+    try:
+        report = sync.reconcile(args.repo, full=args.full)
+    except NotInstalled:
+        print(
+            f"kibitz: {args.repo} is not covered by an App installation; list it in "
+            "[index] public_read_repos with public_read_installation, or install the App",
+            file=sys.stderr,
+        )
+        return 1
+    except GitHubError as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        reader.revoke_tokens()
+    kind = "complete" if report.complete else "incremental"
+    requests = ", ".join(f"{k} {v}" for k, v in sorted(reader.requests.items()))
+    print(
+        f"{report.repo}: {kind} sync, {report.fetched} fetched, {report.removed} removed; "
+        f"{time.monotonic() - started:.0f}s, requests: {requests}"
+    )
+    return 0
+
+
+def _index_tool(args: argparse.Namespace, repo: str, name: str, arguments: dict) -> int:
+    from kibitzbot.index.query import IssueIndex, index_tools
+    from kibitzbot.index.store import IndexStore
+
+    store = IndexStore(_config(args).database)
+    as_of = None
+    if args.as_of:
+        as_of = datetime.fromisoformat(args.as_of.replace("Z", "+00:00"))
+        if as_of.tzinfo is None:
+            print("kibitz: --as-of needs a time zone", file=sys.stderr)
+            return 2
+    elif args.before is not None:
+        anchor = store.get(repo, args.before)
+        if anchor is None:
+            print(f"kibitz: {repo}#{args.before} is not in the index", file=sys.stderr)
+            return 1
+        as_of = anchor.created_at
+    tool = {t.name: t for t in index_tools(IssueIndex(store).cut(repo, as_of))}[name]
+    result = tool.call(arguments)
+    print(f"as of: {as_of.isoformat() if as_of else 'latest sync'}")
+    print(result.text)
+    return 1 if result.is_error else 0
+
+
+def _index_search(args: argparse.Namespace) -> int:
+    return _index_tool(
+        args,
+        args.repo,
+        "search_issues",
+        {"query": args.query, "state": args.state, "limit": args.limit},
+    )
+
+
+def _index_show(args: argparse.Namespace) -> int:
+    match = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", args.issue)
+    if match is None:
+        print("kibitz: expected <owner/name>#<number>", file=sys.stderr)
+        return 2
+    return _index_tool(
+        args,
+        match.group(1),
+        "fetch_issue_thread",
+        {"number": int(match.group(2)), "page": args.page},
+    )
