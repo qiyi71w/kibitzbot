@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,22 @@ def test_sandbox_profile_is_valid_shadow_and_uses_default_labels() -> None:
     assert profile.repo == "qiyi71w/kibitzbot-sandbox"
     assert profile.write_stage is WriteStage.SHADOW
     assert missing_labels(profile, DEFAULT_LABELS) == []
+
+
+def test_committed_profiles_all_load_at_the_shadow_stage() -> None:
+    loaded = load_profiles(REPO_ROOT / "profiles")
+
+    assert loaded.errors == ()
+    assert sorted(loaded.profiles) == [
+        "qiyi71w/kibitzbot-sandbox",
+        "qiyi71w/readboard",
+        "wimi321/lizzieyzy-next",
+    ]
+    assert {p.write_stage for p in loaded.profiles.values()} == {WriteStage.SHADOW}
+    readboard = loaded.profiles["qiyi71w/readboard"]
+    assert not readboard.has_executable_platform
+    recorded = json.loads((REPO_ROOT / "tests/fixtures/github/readboard.json").read_text())
+    assert missing_labels(readboard, [label["name"] for label in recorded["labels"]]) == []
 
 
 def test_missing_labels_pause_the_project(env: Env) -> None:

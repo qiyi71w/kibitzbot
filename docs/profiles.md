@@ -133,8 +133,8 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 **标签映射的原则**
 
 - 只用仓库里已有的标签。仓库没有合适的标签时写 `null`，不要求维护者新建。
-- 每个标签最多对应一个键。Replay 打分时，真实的 Classification 由已关闭 issue 上的标签按这张表反推，没有映射标签的 issue 不计入一致率；两个键映射到同一个标签就无法反推。
-- 只映射表示 issue 类型或状态的标签。表示模块、平台、优先级或维护者工作流的标签（例如 `windows`、`ready-for-agent`、`good first issue`）不映射。
+- 多个键可以映射到同一个标签，例如仓库没有单独的提案标签时，`proposal` 和 `enhancement` 都映射到 `enhancement`。Replay 的一致率在标签空间里比较：bot 按这张表会打的标签和 issue 实际带的已映射标签是否一致；没有任何已映射标签的 issue 不计入。
+- 只映射表示 issue 类型或状态的标签。平台、模块、优先级和维护流程类的标签（例如 `windows`、`ready-for-agent`、`good first issue`）不放进 `label_map`，bot 也不打这类附加标签。
 - 留意 issue 模板自动加的标签（事实报告的“Issue templates”一节）：这类标签是报告者选模板时加上的，不一定是维护者分诊的结论，会影响 Replay 打分的参照。
 
 ### 3. 核对
@@ -151,7 +151,7 @@ docker build profiles/images/<镜像名>
 
 ### 4. Replay 冒烟
 
-启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay，全部通过才算冒烟通过。Replay 在指定的历史提交上重跑分诊，按 `label_map` 反推的真实 Classification 和 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像。
+启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay，全部通过才算冒烟通过。Replay 在指定的历史提交上重跑分诊，在标签空间里比较 bot 按 `label_map` 会打的标签和 issue 实际带的标签，并对照 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像。
 
 ### 5. 启用 Shadow mode
 
@@ -168,5 +168,3 @@ docker build profiles/images/<镜像名>
 | `qiyi71w/kibitzbot-sandbox` | linux | `python:3.12-slim` | shadow | 受控冒烟用的私有测试仓库 |
 | `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | shadow | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告 |
 | `wimi321/lizzieyzy-next` | linux | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay |
-
-`qiyi71w/readboard` 和 `wimi321/lizzieyzy-next` 的 `label_map` 正在等运营者确认，确认之前两个 profile 都无法通过核对，项目保持暂停。

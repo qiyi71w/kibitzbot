@@ -7,9 +7,16 @@
 repo: qiyi71w/readboard
 exec_image: readboard
 reproduction_platforms: [windows]
-# The label map awaits the operator's confirmation. Until it is set, this profile fails
-# validation and the project stays paused.
-label_map: {}
+label_map:
+  bug: bug
+  documentation: documentation
+  enhancement: enhancement
+  proposal: enhancement
+  question: question
+  wontfix: wontfix
+  invalid: invalid
+  duplicate: duplicate
+  needs-info: needs-info
 write_stage: shadow
 reply_language: null
 triage_maintainer_issues: false

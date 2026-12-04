@@ -405,7 +405,8 @@ def render_profile(facts: RepoFacts) -> str:
         "PENDING label_map: map each of "
         + ", ".join(sorted(LABEL_MAP_KEYS))
         + " to one of the repository's existing labels (listed in the facts report) or to "
-        "null. The operator confirms the mapping."
+        "null. Several keys may share a label; platform, module and workflow labels stay out "
+        "of the map. The operator confirms the mapping."
     )
     return f"""\
 # Project profile DRAFT for {facts.repo}, written by `kibitz profile draft` from
@@ -558,7 +559,9 @@ def render_report(facts: RepoFacts) -> str:
     out += [
         "- `label_map`: not derived from these facts. Map each of "
         + ", ".join(f"`{k}`" for k in sorted(LABEL_MAP_KEYS))
-        + " to an existing label above, or to null; the operator confirms the mapping.",
+        + " to an existing label above, or to null. Several keys may share a label (Replay "
+        "compares labels, not Classifications); platform, module and workflow labels stay out "
+        "of the map. The operator confirms the mapping.",
         "- `reproduction_platforms`: CI runner OS "
         + (", ".join(facts.runner_systems()) or "none found")
         + "; the platforms the project's issues need are a decision, not a fact.",
