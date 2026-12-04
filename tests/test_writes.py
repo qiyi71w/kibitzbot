@@ -289,6 +289,24 @@ def test_stage_lowered_during_a_publish_drafts_the_remaining_writes(env: Env) ->
     assert "### Executed writes" in draft["body"]
 
 
+def test_stage_lowered_while_the_issue_labels_are_read_drafts_the_label_write(
+    env: Env,
+) -> None:
+    env.set_profile(stage="labels")
+    handle = env.github.handle
+
+    def lower_while_reading_labels(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/repos/{TARGET}/issues/1/labels":
+            env.store.set_stage_override(TARGET, WriteStage.SHADOW, env.clock())
+        return handle(request)
+
+    env.github.handle = lower_while_reading_labels  # type: ignore[method-assign]
+    run(env, classification_verdict(needs_reproduction=False))
+
+    assert executed(env) == ["reaction"]  # 👀 on receipt stays
+    assert drafted(env) == ["labels", "comment"]
+
+
 def test_text_a_lowered_stage_would_draft_is_scanned_before_any_write(env: Env) -> None:
     secret = "ghs_" + "FAKE" * 9
     env.set_profile(stage="close-duplicates")

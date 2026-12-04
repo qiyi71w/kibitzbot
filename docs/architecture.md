@@ -83,7 +83,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 2. 否则依次执行：`classification_change`（重新打标签）、`rerun_reproduction`（续接会话跑 Reproduction，照常核查；profile 没有可执行平台时忽略并记录）、`reply_needed`（发回复）。重跑了 Reproduction 时总会发评论报告结果，issue 按结果进入 `reported` 或 `needs-info`；没有重跑时状态不变。
 3. `recorded_context`（平台、版本等）追加到 issue 的状态里。
 
-- **改判与标签**：新旧 Classification 按 profile 映射成标签后比较，映射到同一个标签（例如 `proposal` 和 `enhancement` 都映射到 `enhancement`）时不产生任何标签写操作。不同时，只移除 bot 自己按映射打上的旧分类标签：写入链路按写入记录核对，只有 bot 执行过添加、且之后没有移除过的标签才会被移除；执行添加时只把 issue 当时还没有的标签记为 bot 加的，issue 上已经有的同名标签（例如维护者先加的）不算；只在 Draft 里出现过的添加，移除也只出现在 Draft 里。`label_map` 以外的标签、维护者自己加的标签都不动。移除标签是一种写操作（`unlabel`），需要 `labels` 阶段，经过同一个阶段闸门和秘密扫描。
+- **改判与标签**：新旧 Classification 按 profile 映射成标签后比较，映射到同一个标签（例如 `proposal` 和 `enhancement` 都映射到 `enhancement`）时不产生任何标签写操作。不同时，只移除 bot 自己按映射打上的旧分类标签：写入链路按写入记录核对，只有 bot 执行过添加、且之后没有移除过的标签才会被移除；执行添加时只把 issue 当时还没有的标签记为 bot 加的，issue 上已经有的同名标签（例如维护者先加的）不算；这份归属在发出添加请求之前就记下，GitHub 已执行、但回包丢失而重试时仍算 bot 加的；只在 Draft 里出现过的添加，移除也只出现在 Draft 里。`label_map` 以外的标签、维护者自己加的标签都不动。移除标签是一种写操作（`unlabel`），需要 `labels` 阶段，经过同一个阶段闸门和秘密扫描。
 - **语言**：回复跟随最近一条人发评论（bot 账号的评论除外）的语言，profile 的 `reply_language` 可以强制指定，这时各阶段的提示词也要求 agent 用这个语言写说明段。kibitzbot 按文字所属的书写系统判断（汉字、假名、谚文、西里尔字母），拉丁字母的语言都按英文骨架处理。
 - **失败**：Follow-up 的阶段失败或写入被秘密扫描拦下时，不产生任何写操作，issue 保持原来的状态，失败原因记在 `last_error`；之后的评论照常触发 Follow-up。`auth_failed`、`quota_exhausted` 时运行回到队列，规则与分诊相同。
 - **会话已删除**：issue 的会话文件过了保留期被删除后（见[清理与持久数据](#清理与持久数据)），再触发的 Follow-up 改为从头重新分诊。
@@ -220,7 +220,7 @@ GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，�
 工作流在运行中计划写操作（👀、映射后的标签、评论、以 duplicate 关闭），运行成功结束后一并交给写入链路（`kibitzbot.writes.WritePublisher`），这是对 GitHub 写入的唯一入口：
 
 1. **标签核对**：标签名对照仓库此刻已有的标签，仓库里没有的去掉。GitHub 收到不存在的标签会新建它，所以这一步保证 bot 从不新建标签。
-2. **阶段闸门**：实际写入阶段 = min(profile 的 `write_stage`, 运行时覆盖)，每条写操作执行前都从 SQLite 重新读取，所以 `kibitz project stage` 改了覆盖之后，下一次写入就生效：已经发出的写入保留，其后超出新阶段的写入转成 Draft。需要的阶段不高于实际阶段的写操作直接执行，高于的转成 Draft；标记了“不再关闭”的 issue，以及 bot 关闭过（因而已被 reopen）的 issue，关闭操作一律拒绝。同一次运行已经执行过的写操作不再重复（崩溃后续跑时适用），👀 每个 issue 只加一次。
+2. **阶段闸门**：实际写入阶段 = min(profile 的 `write_stage`, 运行时覆盖)，每条写请求发出前都从 SQLite 重新读取（在这条写入需要的读取之后，例如加标签前读 issue 当前的标签），所以 `kibitz project stage` 改了覆盖之后，下一次写入就生效：已经发出的写入保留，其后超出新阶段的写入转成 Draft。需要的阶段不高于实际阶段的写操作直接执行，高于的转成 Draft；标记了“不再关闭”的 issue，以及 bot 关闭过（因而已被 reopen）的 issue，关闭操作一律拒绝。同一次运行已经执行过的写操作不再重复（崩溃后续跑时适用），👀 每个 issue 只加一次。
 3. **秘密扫描**（`kibitzbot.secret_scan`）：先扫描这次运行的全部对外文本，即要直接发出的评论、Draft（含渲染好的评论预览和 Verdict）；没有 Draft 时单独扫描 Verdict，所以结论不随写入阶段变化。有写操作要直接执行时，再扫描发布途中降档会转成的 Draft。命中时一条写操作都不执行，工作流把运行记为 `failed`，并通过告警接口（`kibitzbot.alerts`）发出只含模式名和位置的告警。告警对象构造时会对原因再做一次脱敏，任何告警都带不出秘密。
 4. **执行与 Draft**：逐条执行并记录，再把转成 Draft 的写操作发到 shadow 仓库：每个 issue 对应一个 Draft issue，之后的运行在它下面追加评论。新建 Draft issue 前先在 SQLite 记下这次尝试和发起它的任务，恢复时按标题找回已建好但未记录的 Draft issue，不重复新建：是本任务建的，就作为本任务的首帖登记；是别的任务建的（那个任务已被取代，例如 reopen 之后），就登记为那个任务的帖子，本任务的 Draft 照常追加在它下面。详见[运维](operations.md#写入阶段)。
 

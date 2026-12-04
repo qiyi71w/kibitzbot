@@ -5,15 +5,19 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
+import httpx
+import pytest
+
 from conftest import OPERATOR, SHADOW, TARGET, Env
 from kibitzbot.context import RunContext
 from kibitzbot.issue import Issue
 from kibitzbot.phases import Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.runner import PhaseOutcome, SessionRef
-from kibitzbot.store import ReviewDecision
+from kibitzbot.store import ReviewDecision, Store
 from kibitzbot.testing.fake_runner import FakePhaseRunner, classification_verdict, succeeded
 from kibitzbot.testing.webhooks import issue_comment
+from test_workflow import ProcessDied
 
 HOSTILE = "@maintainer see #12, example/other#3 and https://example.com/x ``` @everyone"
 
@@ -155,3 +159,48 @@ def test_reviews_delivered_out_of_order_keep_the_decision_made_last(env: Env) ->
     env.step()
 
     assert env.store.drafts()[0].review is ReviewDecision.WITHDRAW
+
+
+def test_review_made_while_the_opening_post_was_unrecorded_counts_for_it(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.start([(Phase.CLASSIFICATION, succeeded(classification_verdict(needs_reproduction=False)))])
+    env.open_issue(7)
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "record_draft_post", ProcessDied.raise_)
+        with pytest.raises(ProcessDied):
+            env.step()  # GitHub opened the Draft issue; the process died before recording it
+    opened = env.clock.now
+    env.clock.advance(timedelta(minutes=5))  # down meanwhile; the operator approved
+
+    orchestrator = env.start()
+    assert orchestrator.recover() == 1
+    env.step()  # the job resumes and records the Draft issue as its opening post
+    deliver_review(env, "可以", 50, opened + timedelta(minutes=1))  # redelivered
+    env.step()
+
+    [draft] = env.store.drafts()
+    assert (draft.posts, draft.review) == (1, ReviewDecision.APPROVE)
+
+
+def test_reply_to_a_post_not_yet_recorded_counts_for_that_post(env: Env) -> None:
+    make_draft(env)
+    handle = env.github.handle
+
+    def slow_comment_response(request: httpx.Request) -> httpx.Response:
+        response = handle(request)
+        if request.method == "POST" and request.url.path == f"/repos/{SHADOW}/issues/1/comments":
+            env.clock.advance(timedelta(minutes=1))  # the response takes a minute
+        return response
+
+    env.github.handle = slow_comment_response  # type: ignore[method-assign]
+    env.clock.advance(timedelta(minutes=1))
+    posted = env.clock.now
+    verdict = classification_verdict(needs_reproduction=False)
+    env.start([(Phase.CLASSIFICATION, succeeded(verdict))]).retry(TARGET, 7)
+    env.step()
+    deliver_review(env, "可以", 10**6, posted + timedelta(seconds=30))
+    env.step()
+
+    [draft] = env.store.drafts()
+    assert (draft.posts, draft.review) == (2, ReviewDecision.APPROVE)

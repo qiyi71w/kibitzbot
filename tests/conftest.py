@@ -271,5 +271,6 @@ def env(tmp_path: Path, app_key: tuple[str, str], remotes: Path) -> Env:
     (profiles / "widgets.yaml").write_text(profile_yaml(TARGET))
     (profiles / "desktop.yaml").write_text(profile_yaml(DESKTOP, "[windows, macos]"))
     result = Env(tmp_path, github, private, remotes)
+    github.clock = result.clock
     result.start()
     return result

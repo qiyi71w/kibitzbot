@@ -5,8 +5,10 @@
 1. resolves label names against the labels the repository has now, dropping any it does
    not have, so no label is ever created; keeps in a removal only labels kibitzbot itself
    added according to its write record (see ``_own_labels``), so a label someone else
-   added is never removed. An executed addition records only the labels the issue did not
-   have yet: one already there, e.g. set by a Maintainer first, stays theirs;
+   added is never removed. An addition counts as kibitzbot's only for the labels the issue
+   lacked when the job first went to add them, noted before the request so a retry after
+   a lost answer still knows them; one already there, e.g. set by a Maintainer first,
+   stays theirs;
 2. sorts each operation: already executed for this run (skipped), refused (closing an
    issue kibitzbot must not close, see ``refuses_close``), executed (needs a stage at or
    below the project's effective write stage) or drafted (needs a higher stage);
@@ -22,9 +24,10 @@
    lost) kibitzbot counts the issue as closed by it (``Store.bot_closed``), so it is not
    closed again and a reopen marks it never-close; a refusal by GitHub clears the note.
 
-The effective stage is ``min(profile stage, runtime override)`` read from the store before
-every write, so a changed override applies from the next write without a restart: writes
-already executed stay, and each later one above the lowered stage joins the Draft.
+The effective stage is ``min(profile stage, runtime override)`` read from the store right
+before each write request (after any read the write needs, such as the issue's labels), so
+a changed override applies from the next write without a restart: writes already executed
+stay, and each later one above the lowered stage joins the Draft.
 
 The Draft issue is opened at most once per target issue. Before opening it the store notes
 the attempt and its job; if that note is still there on a later publish (the process died,
@@ -50,6 +53,7 @@ import httpx
 
 from kibitzbot.alerts import Alert, Alerter, AlertKind
 from kibitzbot.drafts import (
+    DraftPost,
     DraftPublisher,
     PhaseRecord,
     WriteKind,
@@ -199,17 +203,17 @@ class WritePublisher:
 
         executed: list[WriteOp] = []
         for position, op in execute:
+            # What the write record keeps as done: an addition only the labels it adds.
+            done = self._labels_to_add(job, op) if op.kind is WriteKind.LABELS else op
             current = self.stage_for(profile)
             if op.kind.required_stage.rank > current.rank:
                 stage = current if current.rank < stage.rank else stage
                 drafted.append((position, op))
                 continue
+            if op.kind is WriteKind.LABELS:
+                self._store.note_label_additions(job.id, done.payload["labels"])
             if op.kind is WriteKind.CLOSE:
                 self._store.start_close(job.repo, job.number, self._clock())
-            # What the write record keeps as done: an addition only the labels it adds.
-            done = (
-                self._labels_to_add(job.repo, job.number, op) if op.kind is WriteKind.LABELS else op
-            )
             try:
                 self._execute(job.repo, job.number, op)
             except GitHubError as exc:
@@ -234,8 +238,10 @@ class WritePublisher:
         shown = [(op.kind.value, op.payload, WriteDisposition.DRAFTED) for _, op in drafted]
         shown += [(op.kind.value, op.payload, WriteDisposition.REFUSED) for op, _ in refused]
         if draft is not None:
-            shadow, comment_id = self._post_draft(job, draft)
-            self._store.record_draft_post(job, shadow, comment_id, shown, self._clock())
+            post = self._post_draft(job, draft)
+            self._store.record_draft_post(
+                job, post.shadow, post.comment_id, shown, self._clock(), post.created_at
+            )
         else:
             for op_name, payload, disposition in shown:
                 self._store.record_write(
@@ -250,7 +256,7 @@ class WritePublisher:
         record = self._store.get_issue(repo, number)
         return (record is not None and record.no_close) or self._store.bot_closed(repo, number)
 
-    def _post_draft(self, job: Job, draft: str) -> tuple[tuple[str, int], int | None]:
+    def _post_draft(self, job: Job, draft: str) -> DraftPost:
         """Post ``draft`` to the issue's Draft issue, opening it if it has none. A Draft
         issue this job's interrupted opening left unrecorded is this run's opening post;
         one another job's opening left is recorded as that job's, and ``draft`` appended."""
@@ -259,18 +265,26 @@ class WritePublisher:
         if opener is not None:
             found = self._drafts.find(job.repo, job.number)
             if found is not None and opener == job.id:
-                return found, None
+                return found
             if found is not None:
-                self._store.record_opening_post(job.repo, job.number, found)
-                existing = found
+                self._store.record_opening_post(
+                    job.repo, job.number, found.shadow, found.created_at
+                )
+                existing = found.shadow
         if existing is None:
             self._store.start_draft_opening(job, self._clock())
         return self._drafts.post(existing, job.repo, job.number, draft)
 
-    def _labels_to_add(self, repo: str, number: int, op: WriteOp) -> WriteOp:
-        """The labels of ``op`` the issue does not have yet: the ones this addition adds."""
-        present = {name.casefold() for name in self._github.issue_labels(repo, number)}
-        added = [name for name in op.payload["labels"] if name.casefold() not in present]
+    def _labels_to_add(self, job: Job, op: WriteOp) -> WriteOp:
+        """The labels of ``op`` this job adds: those the issue does not have now, and those
+        the job noted as its own additions before an earlier attempt of this write."""
+        present = {name.casefold() for name in self._github.issue_labels(job.repo, job.number)}
+        noted = self._store.label_additions(job.id)
+        added = [
+            name
+            for name in op.payload["labels"]
+            if name.casefold() not in present or name.casefold() in noted
+        ]
         return WriteOp(WriteKind.LABELS, {"labels": added})
 
     def _existing_labels(self, repo: str, op: WriteOp) -> WriteOp:

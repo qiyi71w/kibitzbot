@@ -117,6 +117,11 @@ class FakeGitHub:
         the rest of the data stays."""
         self._ids = iter(range(1000, 10**9))
         self._lock = threading.Lock()
+        self.clock: Callable[[], datetime] = lambda: datetime(2026, 12, 1, tzinfo=UTC)
+        """GitHub's time: the ``created_at`` of the issues and comments the App creates."""
+
+    def _created_at(self) -> str:
+        return self.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # Setup ----------------------------------------------------------------------------
 
@@ -457,8 +462,8 @@ class FakeGitHub:
                 "state": "open",
                 "user": {"login": "kibitzbot[bot]", "type": "Bot"},
                 "author_association": "NONE",
-                "created_at": "2026-12-01T00:00:00Z",
-                "updated_at": "2026-12-01T00:00:00Z",
+                "created_at": self._created_at(),
+                "updated_at": self._created_at(),
                 "labels": [],
             }
             repo.issues[number] = issue
@@ -516,7 +521,7 @@ class FakeGitHub:
                     "user": {"login": "kibitzbot[bot]", "type": "Bot"},
                     "author_association": "NONE",
                     "body": body["body"],
-                    "created_at": "2026-12-01T00:00:00Z",
+                    "created_at": self._created_at(),
                 }
                 repo.comments[number].append(comment)
                 return httpx.Response(201, json=comment)

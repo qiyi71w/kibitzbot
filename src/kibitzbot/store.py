@@ -127,6 +127,11 @@ CREATE TABLE IF NOT EXISTS writes (
     draft_post_id INTEGER,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS label_additions (
+    job_id INTEGER NOT NULL,
+    label TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (job_id, label)
+);
 CREATE TABLE IF NOT EXISTS reviews (
     comment_id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL COLLATE NOCASE,
@@ -952,24 +957,26 @@ class Store:
         )
         return int(rows[0]["job_id"]) if rows else None
 
-    def record_opening_post(self, repo: str, number: int, shadow: tuple[str, int]) -> None:
+    def record_opening_post(
+        self, repo: str, number: int, shadow: tuple[str, int], posted_at: datetime
+    ) -> None:
         """Record the Draft issue a pending opening left in the shadow repository as the
-        opening job's post, dated when the opening started; the writes it shows are not
+        opening job's post, opened on GitHub at ``posted_at``; the writes it shows are not
         known."""
         with self.transaction():
             [opening] = self._rows(
-                "SELECT job_id, started_at FROM draft_openings WHERE repo = ? AND number = ?",
+                "SELECT job_id FROM draft_openings WHERE repo = ? AND number = ?",
                 (repo, number),
             )
             self._conn().execute(
                 "INSERT OR IGNORE INTO drafts (repo, number, shadow_repo, shadow_number,"
                 " created_at) VALUES (?, ?, ?, ?, ?)",
-                (repo, number, shadow[0], shadow[1], opening["started_at"]),
+                (repo, number, shadow[0], shadow[1], _ts(posted_at)),
             )
             self._conn().execute(
                 "INSERT INTO draft_posts (repo, number, job_id, shadow_comment_id, created_at)"
                 " VALUES (?, ?, ?, NULL, ?)",
-                (repo, number, opening["job_id"], opening["started_at"]),
+                (repo, number, opening["job_id"], _ts(posted_at)),
             )
             self._conn().execute(
                 "DELETE FROM draft_openings WHERE repo = ? AND number = ?", (repo, number)
@@ -982,8 +989,10 @@ class Store:
         shadow_comment_id: int | None,
         writes: list[tuple[str, dict[str, Any], WriteDisposition]],
         now: datetime,
+        posted_at: datetime,
     ) -> int:
-        """Record a Draft post and the writes it shows; the first post creates the Draft."""
+        """Record a Draft post GitHub made at ``posted_at`` and the writes it shows; the
+        first post creates the Draft."""
         with self.transaction():
             self._conn().execute(
                 "INSERT OR IGNORE INTO drafts (repo, number, shadow_repo, shadow_number,"
@@ -999,7 +1008,7 @@ class Store:
                 .execute(
                     "INSERT INTO draft_posts (repo, number, job_id, shadow_comment_id,"
                     " created_at) VALUES (?, ?, ?, ?, ?)",
-                    (job.repo, job.number, job.id, shadow_comment_id, _ts(now)),
+                    (job.repo, job.number, job.id, shadow_comment_id, _ts(posted_at)),
                 )
                 .lastrowid
                 or 0
@@ -1035,6 +1044,22 @@ class Store:
                 _ts(now),
             ),
         )
+
+    def note_label_additions(self, job_id: int, labels: list[str]) -> None:
+        """Note, before the request, the labels ``job_id`` is about to add to its issue
+        because the issue lacks them: if GitHub applies the request but its answer is lost,
+        the retried write still knows they are kibitzbot's."""
+        with self.transaction():
+            for label in labels:
+                self._conn().execute(
+                    "INSERT OR IGNORE INTO label_additions (job_id, label) VALUES (?, ?)",
+                    (job_id, label),
+                )
+
+    def label_additions(self, job_id: int) -> set[str]:
+        """The labels ``note_label_additions`` noted for the job, casefolded."""
+        rows = self._rows("SELECT label FROM label_additions WHERE job_id = ?", (job_id,))
+        return {r["label"].casefold() for r in rows}
 
     def executed_ops(self, repo: str, number: int, job_id: int) -> set[str]:
         """Operations already executed for the job, plus a reaction from any earlier job:
@@ -1088,14 +1113,18 @@ class Store:
         decision: ReviewDecision,
         made_at: datetime,
     ) -> bool:
-        """Attach a review to the Draft post it answers: the latest post recorded by
+        """Attach a review to the Draft post it answers: the latest post GitHub made before
         ``made_at``, when the operator made the review comment, however late its webhook is
-        handled. ``False`` if already recorded or no post was there yet."""
+        handled. Within the same second (GitHub's precision) a comment post counts only if
+        its id is lower than the review's. ``False`` if already recorded or no post was
+        there yet."""
         with self.transaction():
+            made = _ts(made_at)
             post = self._rows(
-                "SELECT id FROM draft_posts WHERE repo = ? AND number = ? AND created_at <= ?"
+                "SELECT id FROM draft_posts WHERE repo = ? AND number = ? AND (created_at < ?"
+                " OR (created_at = ? AND (shadow_comment_id IS NULL OR shadow_comment_id < ?)))"
                 " ORDER BY id DESC LIMIT 1",
-                (repo, number, _ts(made_at)),
+                (repo, number, made, made, comment_id),
             )
             if not post:
                 return False

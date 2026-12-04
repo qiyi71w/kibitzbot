@@ -18,6 +18,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
@@ -172,6 +173,18 @@ def parse_review(body: str) -> bool | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class DraftPost:
+    """A post in a Draft issue, as GitHub has it."""
+
+    shadow: tuple[str, int]
+    """The Draft issue: shadow repository and issue number."""
+    comment_id: int | None
+    """``None`` for the opening post (the Draft issue's body)."""
+    created_at: datetime
+    """GitHub's time of the post, which operator reviews are compared with."""
+
+
 class DraftPublisher:
     """Posts Drafts to the shadow repository: the first run opens the Draft issue."""
 
@@ -181,23 +194,29 @@ class DraftPublisher:
 
     def post(
         self, existing: tuple[str, int] | None, repo: str, number: int, body: str
-    ) -> tuple[tuple[str, int], int | None]:
-        """Returns the Draft issue and the new comment id (``None`` when it opened the issue)."""
+    ) -> DraftPost:
+        """Post ``body`` as a comment on ``existing``, or open the Draft issue with it."""
         if existing is None:
-            shadow_number = self._github.create_issue(
+            shadow_number, created_at = self._github.create_issue(
                 self.shadow_repo, draft_title(repo, number), body
             )
-            return (self.shadow_repo, shadow_number), None
-        return existing, self._github.create_comment(existing[0], existing[1], body)
+            return DraftPost((self.shadow_repo, shadow_number), None, created_at)
+        comment_id, created_at = self._github.create_comment(existing[0], existing[1], body)
+        return DraftPost(existing, comment_id, created_at)
 
-    def find(self, repo: str, number: int) -> tuple[str, int] | None:
-        """The issue's Draft issue as the shadow repository has it, found by its title; the
-        oldest one if there are several. For recovery when the Draft issue may have been
-        opened without kibitzbot recording it."""
+    def find(self, repo: str, number: int) -> DraftPost | None:
+        """The opening post of the issue's Draft issue as the shadow repository has it,
+        found by its title; the oldest one if there are several. For recovery when the
+        Draft issue may have been opened without kibitzbot recording it."""
         title = draft_title(repo, number)
         found = [
-            int(issue["number"])
+            (int(issue["number"]), issue["created_at"])
             for issue in read_pages(self._github, self.shadow_repo, "/issues", {"state": "all"})
             if issue["title"] == title and "pull_request" not in issue
         ]
-        return (self.shadow_repo, min(found)) if found else None
+        if not found:
+            return None
+        shadow_number, created_at = min(found)
+        return DraftPost(
+            (self.shadow_repo, shadow_number), None, datetime.fromisoformat(created_at)
+        )

@@ -41,6 +41,7 @@ from kibitzbot.verdict import (
     Priority,
     ReproductionOutcome,
 )
+from test_writes import fail_once
 
 MAINTAINER = "maint"
 BYSTANDER = "bystander"
@@ -551,6 +552,29 @@ def test_change_keeps_the_label_a_maintainer_added_before_kibitzbot_did(env: Env
 
     assert env.github.labels_of(TARGET, 1) == ["bug", "enhancement"]
     assert [w for w in env.target_writes() if w.method == "DELETE"] == []
+
+
+@pytest.mark.parametrize("maintainer_first", [False, True])
+def test_label_add_whose_response_was_lost_keeps_its_owner(
+    env: Env, maintainer_first: bool
+) -> None:
+    env.set_profile(stage="comments")
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.open_issue(1)
+    if maintainer_first:
+        env.github.issues_of(TARGET)[1]["labels"].append({"name": "bug"})
+    fail_once(env, "POST", f"/repos/{TARGET}/issues/1/labels", lose_response=True)
+    env.step()  # GitHub adds the label; the response never arrives and the job goes back
+    env.step()  # the job resumes and retries the label write
+    assert env.state(TARGET, 1) == "reported"
+    assert env.github.labels_of(TARGET, 1) == ["bug"]
+    comment(env, REPORTER, "It is more of a feature request.")
+    change = ClassificationChange(Primary.ENHANCEMENT, Priority.NONE, 0, "")
+    env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict(classification_change=change)))])
+    release(env)
+
+    kept = ["bug"] if maintainer_first else []
+    assert env.github.labels_of(TARGET, 1) == [*kept, "enhancement"]
 
 
 def test_needs_info_then_reporter_reply_reruns_the_reproduction(env: Env) -> None:

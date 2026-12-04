@@ -331,15 +331,15 @@ class GitHubApp:
 
     # Writes (only ``kibitzbot.writes`` and the Draft publisher call these) ------------
 
-    def create_issue(self, repo: str, title: str, body: str) -> int:
-        return int(
-            self._repo("POST", repo, "/issues", json={"title": title, "body": body})["number"]
-        )
+    def create_issue(self, repo: str, title: str, body: str) -> tuple[int, datetime]:
+        """The new issue's number and GitHub's time of its creation."""
+        data = self._repo("POST", repo, "/issues", json={"title": title, "body": body})
+        return int(data["number"]), _time(data["created_at"])
 
-    def create_comment(self, repo: str, number: int, body: str) -> int:
-        return int(
-            self._repo("POST", repo, f"/issues/{number}/comments", json={"body": body})["id"]
-        )
+    def create_comment(self, repo: str, number: int, body: str) -> tuple[int, datetime]:
+        """The new comment's id and GitHub's time of its creation."""
+        data = self._repo("POST", repo, f"/issues/{number}/comments", json={"body": body})
+        return int(data["id"]), _time(data["created_at"])
 
     def add_reaction(self, repo: str, number: int, content: str) -> None:
         self._repo("POST", repo, f"/issues/{number}/reactions", json={"content": content})
