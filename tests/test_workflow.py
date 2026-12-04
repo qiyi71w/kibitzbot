@@ -245,6 +245,33 @@ def test_verdict_failing_the_schema_is_a_failure(env: Env) -> None:
     assert env.github.writes == []
 
 
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        reproduction_verdict(outcome=ReproductionOutcome.NEEDS_INFO, missing_info=()),
+        reproduction_verdict(
+            outcome=ReproductionOutcome.PLATFORM_UNAVAILABLE,
+            required_platform="",
+            static_findings="Only the Windows code path differs.",
+        ),
+    ],
+    ids=["needs-info-without-missing-info", "platform-unavailable-without-platform"],
+)
+def test_reproduction_outcome_without_its_fields_fails_without_writes(
+    env: Env, verdict: Any
+) -> None:
+    run_issue(
+        env,
+        [(Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)), (Phase.REPRODUCTION, succeeded(verdict))],
+    )
+
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert (record.state.value, record.last_error) == ("failed", "reproduction: schema_invalid")
+    assert env.github.writes == []
+    assert env.drafts() == {}
+
+
 @pytest.mark.parametrize("error_kind", [ErrorKind.AUTH_FAILED, ErrorKind.QUOTA_EXHAUSTED])
 def test_auth_and_quota_failures_requeue_and_keep_the_session(
     env: Env, error_kind: ErrorKind

@@ -4,6 +4,9 @@ Does what the run environment has to support: reads the generated HOME, complete
 MCP handshake through the relay, runs one command with ``exec_command``, rewrites the
 credential file in place (as agy does after a refresh), adds a turn to the conversation
 files and prints a stream-json result with a Classification Verdict.
+
+Given the Reproduction schema it first writes a scratch test into the checkout (as the
+agent's ``write_file`` does), runs it and claims the failure as reproduced.
 """
 
 import json
@@ -16,6 +19,9 @@ from pathlib import Path
 HOME = Path(os.environ["HOME"])
 CLI = HOME / ".gemini" / "antigravity-cli"
 COMMAND = "cat calc.py && id -u && (test -e /home/agy && echo home-visible || echo no-home)"
+REPRO_COMMAND = "python3 test_mean.py"
+REPRO_TEST = "import calc\nassert calc.mean([2, 4]) == 3.0, calc.mean([2, 4])\n"
+REPRO_EXCERPT = "AssertionError: 6.0"
 
 
 def option(args, name):
@@ -58,9 +64,15 @@ def main(args):
         return 1
     conversation = conversation or str(uuid.uuid4())
 
+    reproduction = "outcome" in json.loads(option(args, "--json-schema"))["properties"]
+    command = COMMAND
+    if reproduction:
+        Path("/work/test_mean.py").write_text(REPRO_TEST)
+        command = REPRO_COMMAND
+
     rpc(url, token, "initialize", {"protocolVersion": "2025-11-25"}, 1)
     result = rpc(
-        url, token, "tools/call", {"name": "exec_command", "arguments": {"command": COMMAND}}, 2
+        url, token, "tools/call", {"name": "exec_command", "arguments": {"command": command}}, 2
     )
     output = result["result"]["content"][0]["text"]
 
@@ -76,7 +88,7 @@ def main(args):
 
     emit({"event": "init", "conversation_id": conversation, "init": {}})
     step = {"step_index": 2, "step_type": "tool", "tool_name": "mcp_kibitz_exec_command"}
-    info = {"name": "mcp_kibitz_exec_command", "parameters": {"command": COMMAND}}
+    info = {"name": "mcp_kibitz_exec_command", "parameters": {"command": command}}
     emit({"event": "step_update", "step_update": {**step, "state": "ACTIVE", "tool_info": info}})
     emit(
         {
@@ -84,19 +96,37 @@ def main(args):
             "step_update": {**step, "state": "DONE", "tool_info": {**info, "output": output}},
         }
     )
-    verdict = {
-        "primary": "bug",
-        "rationale": "mean() divides by len - 1.",
-        "duplicate_of": 0,
-        "fixed_in": "",
-        "priority": "p2",
-        "needs_reproduction": False,
-        "reproduction_plan": "",
-        "reply_language": "en",
-        "code_refs": ["calc.py:2"],
-        "explanation": "This is a bug.",
-        "static_findings": "",
-    }
+    if reproduction:
+        exit_code = int(output.split("\n", 1)[0].removeprefix("exit_code: "))
+        verdict = {
+            "outcome": "reproduced",
+            "summary": "mean([2, 4]) returns 6.0.",
+            "observed": "6.0",
+            "expected": "3.0",
+            "commands": [
+                {"command": command, "exit_code": exit_code, "output_excerpt": REPRO_EXCERPT}
+            ],
+            "suspected_location": ["calc.py:2"],
+            "unable_reason": "",
+            "required_platform": "",
+            "static_findings": "",
+            "missing_info": [],
+            "explanation": "Reproduced.",
+        }
+    else:
+        verdict = {
+            "primary": "bug",
+            "rationale": "mean() divides by len - 1.",
+            "duplicate_of": 0,
+            "fixed_in": "",
+            "priority": "p2",
+            "needs_reproduction": False,
+            "reproduction_plan": "",
+            "reply_language": "en",
+            "code_refs": ["calc.py:2"],
+            "explanation": "This is a bug.",
+            "static_findings": "",
+        }
     emit(
         {
             "event": "result",

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,13 +22,20 @@ from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
 from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
-from kibitzbot.runner import SessionRef
+from kibitzbot.runner import PhaseOutcome, SessionRef
 from kibitzbot.runtime.docker import DockerError
-from kibitzbot.runtime.execution import ExecRecord
-from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RunSpec
+from kibitzbot.runtime.execution import Captured, ExecRecord
+from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RerunSpec, RunSpec
 from kibitzbot.testing.fake_agy import fake_agy_command
-from kibitzbot.testing.fake_runner import classification_verdict
-from kibitzbot.verdict import ClassificationVerdict, Primary
+from kibitzbot.testing.fake_runner import classification_verdict, reproduction_verdict
+from kibitzbot.verdict import (
+    ClassificationVerdict,
+    Primary,
+    ReproductionCommand,
+    ReproductionOutcome,
+    ReproductionVerdict,
+    Verdict,
+)
 
 RECORDINGS = Path(__file__).parent / "fixtures" / "agy"
 CONVERSATION = "00000000-0000-4000-8000-0000000005a1"
@@ -71,16 +78,9 @@ def source(tmp_path: Path) -> tuple[Path, str]:
     return repo, first
 
 
-def _recording(
-    directory: Path, verdict: ClassificationVerdict, steps: Sequence[Mapping[str, Any]] = ()
-) -> Path:
+def _recording(directory: Path, verdict: Verdict, steps: Sequence[Mapping[str, Any]] = ()) -> Path:
     directory.mkdir(parents=True)
-    output = {
-        **asdict(verdict),
-        "primary": verdict.primary.value,
-        "priority": verdict.priority.value,
-        "code_refs": list(verdict.code_refs),
-    }
+    output = json.loads(json.dumps(asdict(verdict)))
     events: list[dict[str, Any]] = [{"event": "init", "conversation_id": CONVERSATION, "init": {}}]
     for index, step in enumerate(steps, start=2):
         events.append({"event": "step_update", "step_update": {"step_index": index, **step}})
@@ -150,6 +150,28 @@ class FakeEnvironment:
         self.closed = True
 
 
+class FakeSandbox:
+    """The re-run's Exec container: returns a canned result per command."""
+
+    def __init__(self, spec: RerunSpec, results: Mapping[str, Captured]) -> None:
+        self.spec = spec
+        self.files = {
+            str(p.relative_to(spec.worktree)): p.read_text()
+            for p in spec.worktree.rglob("*")
+            if p.is_file() and ".git" not in p.relative_to(spec.worktree).parts
+        }
+        self._results = results
+        self.ran: list[tuple[str, str]] = []
+        self.closed = False
+
+    def run(self, command: str, cwd: str) -> Captured:
+        self.ran.append((command, cwd))
+        return self._results[command]
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class FakeBackend:
     def __init__(
         self,
@@ -159,15 +181,20 @@ class FakeBackend:
         initialized: bool = True,
         records: Sequence[ExecRecord] = (),
         error: Exception | None = None,
+        agent_files: Mapping[str, str] | None = None,
+        rerun: Mapping[str, Captured] | Exception | None = None,
     ) -> None:
         self._recording = recording
         self._invocation = invocation
         self._initialized = initialized
         self._records = records
         self._error = error
+        self._agent_files = agent_files or {}
+        self._rerun = rerun
         self.specs: list[RunSpec] = []
         self.checked_out: dict[str, str] = {}
         self.environments: list[FakeEnvironment] = []
+        self.sandboxes: list[FakeSandbox] = []
         self.removed: list[Path] = []
 
     def open(self, spec: RunSpec) -> FakeEnvironment:
@@ -175,12 +202,24 @@ class FakeBackend:
         self.checked_out = {p.name: p.read_text() for p in spec.worktree.iterdir() if p.is_file()}
         if self._error is not None:
             raise self._error
+        # What the agent writes into the checkout during the phase.
+        for name, text in self._agent_files.items():
+            (spec.worktree / name).parent.mkdir(parents=True, exist_ok=True)
+            (spec.worktree / name).write_text(text)
         with (spec.record_dir / "exec.jsonl").open("a") as f:
             for record in self._records:
                 f.write(json.dumps(asdict(record)) + "\n")
         environment = FakeEnvironment(spec, self._recording, self._invocation, self._initialized)
         self.environments.append(environment)
         return environment
+
+    def open_exec(self, spec: RerunSpec) -> FakeSandbox:
+        if isinstance(self._rerun, Exception):
+            raise self._rerun
+        assert self._rerun is not None, "no re-run expected"
+        sandbox = FakeSandbox(spec, self._rerun)
+        self.sandboxes.append(sandbox)
+        return sandbox
 
     def remove(self, path: Path) -> None:
         self.removed.append(path)
@@ -377,3 +416,220 @@ def test_static_evidence_audit_runs_when_no_executable_platform_can_reproduce(
 
     assert outcome.error_kind is None
     assert outcome.audit is audit
+
+
+REPRO_COMMAND = "python3 test_mean.py"
+REPRO_TEST = "import calc\nassert calc.mean([2, 4]) == 3.0, calc.mean([2, 4])\n"
+ASSERTION = (
+    'Traceback (most recent call last):\n  File "test_mean.py", line 2\nAssertionError: 6.0\n'
+)
+X11 = "Error: Can't connect to X11 window server using ':0'\n"
+REPRODUCED = reproduction_verdict(
+    commands=(ReproductionCommand(REPRO_COMMAND, 1, "AssertionError: 6.0"),),
+    suspected_location=("calc.py:mean",),
+)
+
+
+def _exec_record(stderr: str = ASSERTION) -> ExecRecord:
+    return ExecRecord(REPRO_COMMAND, ".", 1, False, "", stderr, 0.2, "t")
+
+
+def _reproduction(
+    tmp_path: Path,
+    verdict: ReproductionVerdict = REPRODUCED,
+    *,
+    records: Sequence[ExecRecord] = (),
+    rerun: Mapping[str, Captured] | Exception | None = None,
+) -> FakeBackend:
+    return FakeBackend(
+        _recording(tmp_path / "rec", verdict),
+        tmp_path / "invocation.json",
+        records=records,
+        agent_files={"test_mean.py": REPRO_TEST},
+        rerun=rerun,
+    )
+
+
+def _run_reproduction(tmp_path: Path, backend: FakeBackend, ctx: RunContext) -> PhaseOutcome:
+    return _runner(tmp_path, backend).run(
+        ctx, ISSUE, Phase.REPRODUCTION, _profile(), SessionRef(CONVERSATION)
+    )
+
+
+def test_replay_reproduction_passes_both_audit_steps(
+    tmp_path: Path, source: tuple[Path, str]
+) -> None:
+    repo, first = source
+    backend = _reproduction(
+        tmp_path,
+        records=[_exec_record()],
+        rerun={REPRO_COMMAND: Captured(1, False, "", ASSERTION, 0.2)},
+    )
+
+    outcome = _run_reproduction(tmp_path, backend, _replay(repo, first))
+
+    assert outcome.error_kind is None
+    assert outcome.audit is AuditStatus.PASSED
+    assert outcome.result.verdict == REPRODUCED
+    # The Classification's conversation continues, with this run's whitelisted agent.
+    argv = json.loads((tmp_path / "invocation.json").read_text())["argv"]
+    assert argv[argv.index("--conversation") + 1] == CONVERSATION
+    assert argv[argv.index("--agent") + 1] == f"kibitz-{backend.specs[0].run_id}"
+    assert "--model" not in argv
+    # The re-run: a clean checkout of the same commit plus the agent's file, a new sandbox.
+    [sandbox] = backend.sandboxes
+    assert sandbox.files == {
+        "calc.py": "def mean(v):\n    return sum(v) / (len(v) - 1)\n",
+        "test_mean.py": REPRO_TEST,
+    }
+    assert sandbox.ran == [(REPRO_COMMAND, ".")]
+    assert sandbox.closed
+    assert backend.environments[0].closed
+    assert sandbox.spec.worktree.is_relative_to(backend.specs[0].run_dir)
+    assert list((tmp_path / "runs").iterdir()) == []
+    summary = _summary(tmp_path)
+    assert (summary["audit_first_step"], summary["audit"]) == ("passed", "passed")
+    record_dir = tmp_path / "records" / backend.specs[0].run_id
+    assert b"test_mean.py" in (record_dir / "workspace.patch").read_bytes()
+    [rerun] = [json.loads(line) for line in (record_dir / "rerun.jsonl").read_text().splitlines()]
+    assert (rerun["command"], rerun["exit_code"]) == (REPRO_COMMAND, 1)
+
+
+def test_replay_rerun_failing_differently_downgrades_to_not_reproduced(
+    tmp_path: Path, source: tuple[Path, str]
+) -> None:
+    repo, first = source
+    backend = _reproduction(
+        tmp_path,
+        records=[_exec_record()],
+        rerun={REPRO_COMMAND: Captured(1, False, "", X11, 0.2)},
+    )
+
+    outcome = _run_reproduction(tmp_path, backend, _replay(repo, first))
+
+    assert outcome.error_kind is None
+    assert outcome.audit is AuditStatus.FAILED
+    assert outcome.result.verdict.outcome is ReproductionOutcome.NOT_REPRODUCED
+    assert outcome.result.verdict.commands == REPRODUCED.commands
+    summary = _summary(tmp_path)
+    assert summary["downgraded"] is True
+    assert summary["audit_problems"] == [
+        "re-run of command 1 lacks excerpt line 'AssertionError: 6.0'"
+    ]
+
+
+def test_replay_rerun_that_cannot_start_fails_the_audit_not_the_phase(
+    tmp_path: Path, source: tuple[Path, str]
+) -> None:
+    repo, first = source
+    backend = _reproduction(
+        tmp_path, records=[_exec_record()], rerun=DockerError("network create failed")
+    )
+
+    outcome = _run_reproduction(tmp_path, backend, _replay(repo, first))
+
+    assert outcome.error_kind is None
+    assert outcome.audit is AuditStatus.FAILED
+    assert outcome.result.verdict.outcome is ReproductionOutcome.NOT_REPRODUCED
+    assert "network create failed" in _summary(tmp_path)["rerun_error"]
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("records", "audit", "outcome"),
+    [
+        ([_exec_record()], AuditStatus.PASSED, ReproductionOutcome.REPRODUCED),
+        ([], AuditStatus.FAILED, ReproductionOutcome.NOT_REPRODUCED),
+        ([_exec_record(stderr=X11)], AuditStatus.FAILED, ReproductionOutcome.NOT_REPRODUCED),
+    ],
+    ids=["confirmed", "no-execution-record", "same-exit-code-other-error"],
+)
+def test_live_reproduction_is_audited_against_the_execution_record_only(
+    tmp_path: Path,
+    source: tuple[Path, str],
+    records: list[ExecRecord],
+    audit: AuditStatus,
+    outcome: ReproductionOutcome,
+) -> None:
+    repo, first = source
+    backend = _reproduction(tmp_path, records=records)
+
+    result = _run_reproduction(tmp_path, backend, RunContext.live("example/calc", first, repo))
+
+    assert result.error_kind is None
+    assert result.audit is audit
+    assert result.result.verdict.outcome is outcome
+    assert backend.sandboxes == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "error_kind"),
+    [
+        pytest.param({}, None, id="reproduced"),
+        pytest.param(
+            {
+                "outcome": ReproductionOutcome.NOT_REPRODUCED,
+                "commands": (),
+                "unable_reason": "The reporter's file was not attached.",
+            },
+            None,
+            id="not-reproduced",
+        ),
+        pytest.param(
+            {
+                "outcome": ReproductionOutcome.PLATFORM_UNAVAILABLE,
+                "commands": (),
+                "required_platform": "windows",
+                "static_findings": "Only the Windows registry path is affected.",
+            },
+            None,
+            id="platform-unavailable",
+        ),
+        pytest.param(
+            {"outcome": ReproductionOutcome.NEEDS_INFO, "commands": (), "missing_info": ("SGF",)},
+            None,
+            id="needs-info",
+        ),
+        pytest.param(
+            {
+                "outcome": ReproductionOutcome.PLATFORM_UNAVAILABLE,
+                "commands": (),
+                "static_findings": "Only the Windows registry path is affected.",
+            },
+            ErrorKind.SCHEMA_INVALID,
+            id="platform-unavailable-without-platform",
+        ),
+        pytest.param(
+            {
+                "outcome": ReproductionOutcome.PLATFORM_UNAVAILABLE,
+                "commands": (),
+                "required_platform": "windows",
+                "static_findings": " ",
+            },
+            ErrorKind.SCHEMA_INVALID,
+            id="platform-unavailable-without-findings",
+        ),
+        pytest.param(
+            {"outcome": ReproductionOutcome.NEEDS_INFO, "commands": (), "missing_info": ("",)},
+            ErrorKind.SCHEMA_INVALID,
+            id="needs-info-without-missing-info",
+        ),
+    ],
+)
+def test_each_outcome_validates_with_the_fields_it_needs(
+    tmp_path: Path,
+    source: tuple[Path, str],
+    changes: dict[str, Any],
+    error_kind: ErrorKind | None,
+) -> None:
+    repo, first = source
+    verdict = replace(REPRODUCED, **changes)
+    backend = _reproduction(tmp_path, verdict, records=[_exec_record()])
+
+    outcome = _run_reproduction(tmp_path, backend, RunContext.live("example/calc", first, repo))
+
+    assert outcome.error_kind is error_kind
+    if error_kind is None:
+        assert outcome.result.verdict.outcome is verdict.outcome
+    else:
+        assert outcome.result.verdict is None

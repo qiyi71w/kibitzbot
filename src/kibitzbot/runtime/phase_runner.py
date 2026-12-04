@@ -10,12 +10,20 @@ fails as ``runtime_error``; a Harness failure is copied from ``PhaseResult``; a 
 agy never completed the MCP handshake fails as ``harness_error`` (agy keeps running
 without the tools in that case, so its own result cannot show it).
 
-Phases are described by ``PhasePlan`` (prompt and audit); ``PHASE_PLANS`` holds the
-Classification plan, and other phases are added the same way.
+Phases are described by ``PhasePlan`` (prompt, audit, and what a failed audit does to the
+Verdict); ``PHASE_PLANS`` holds the Classification and Reproduction plans.
+
+A Reproduction's claims are audited against the MCP execution record. In a Replay run a
+passing first step is followed by the second: after the run's own environment is gone,
+the agent's workspace changes are taken as a patch (kept with the run record), applied to a
+clean checkout from the same ``RunContext.source``, and the claimed commands are re-run
+there in a new Exec container. A failed audit, at either step, never fails the phase: the
+Verdict is downgraded to ``not_reproduced`` and the problems go into the run record.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import secrets
 import subprocess
@@ -34,12 +42,29 @@ from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.runner import PhaseOutcome, SessionRef
-from kibitzbot.runtime.audit import AuditResult, static_evidence_audit
+from kibitzbot.runtime.audit import (
+    AuditResult,
+    Claim,
+    execution_audit,
+    rerun_audit,
+    static_evidence_audit,
+)
 from kibitzbot.runtime.docker import DockerError
-from kibitzbot.runtime.execution import ExecRecord, read_records
+from kibitzbot.runtime.execution import Captured, ExecRecord, read_records
 from kibitzbot.runtime.settings import repository_agent_names
-from kibitzbot.runtime.worktree import WorktreeError, create_worktree
-from kibitzbot.verdict import ClassificationVerdict, Verdict, schema_for
+from kibitzbot.runtime.worktree import (
+    WorktreeError,
+    apply_patch,
+    create_worktree,
+    workspace_patch,
+)
+from kibitzbot.verdict import (
+    ClassificationVerdict,
+    ReproductionVerdict,
+    Verdict,
+    downgrade_unaudited,
+    schema_for,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +85,15 @@ class RunSpec:
         return self.run_dir / "work"
 
 
+@dataclass(frozen=True, slots=True)
+class RerunSpec:
+    """A clean checkout with the agent's changes applied, for the Replay re-run."""
+
+    run_id: str
+    worktree: Path
+    profile: ProjectProfile
+
+
 class Environment(Protocol):
     agent: str
     log_dir: Path
@@ -71,6 +105,14 @@ class Environment(Protocol):
     def close(self) -> None: ...
 
 
+class CommandSandbox(Protocol):
+    def run(self, command: str, cwd: str) -> Captured:
+        """Run a command in the checkout like ``exec_command`` does (``cwd`` relative)."""
+        ...
+
+    def close(self) -> None: ...
+
+
 class Backend(Protocol):
     def open(self, spec: RunSpec) -> Environment:
         """Start the run's environment around the existing worktree."""
@@ -78,6 +120,10 @@ class Backend(Protocol):
 
     def remove(self, path: Path) -> None:
         """Delete a run directory, including files the containers created."""
+        ...
+
+    def open_exec(self, spec: RerunSpec) -> CommandSandbox:
+        """Start a new Exec container, without a Harness, around an existing worktree."""
         ...
 
 
@@ -103,6 +149,9 @@ class PhasePlan:
     prompt: Callable[[RunContext, Issue, ProjectProfile, str], str]
     """``(ctx, issue, profile, duplicate candidates) -> prompt``."""
     audit: Callable[[Verdict, ProjectProfile, PhaseEvidence], AuditResult]
+    downgrade: Callable[[Verdict], Verdict] | None = None
+    """The Verdict to hand on when the audit fails; ``None`` hands on the Verdict as is
+    and leaves the consequence to the workflow."""
 
 
 def classification_prompt(
@@ -143,8 +192,44 @@ def classification_audit(
     return static_evidence_audit(verdict, evidence.worktree, evidence.steps, evidence.records)
 
 
+def reproduction_prompt(
+    ctx: RunContext, issue: Issue, profile: ProjectProfile, candidates: str
+) -> str:
+    language = (
+        f"`{profile.reply_language}`"
+        if profile.reply_language
+        else "the `reply_language` of your classification"
+    )
+    return prompts.render(
+        Phase.REPRODUCTION,
+        {
+            "number": issue.number,
+            "project_notes": profile.build_hints or "(none)",
+            "reply_language": language,
+        },
+    )
+
+
+def reproduction_audit(
+    verdict: Verdict, profile: ProjectProfile, evidence: PhaseEvidence
+) -> AuditResult:
+    """First audit step: the claimed commands against the MCP execution record."""
+    if not isinstance(verdict, ReproductionVerdict):
+        raise TypeError(f"expected a Reproduction Verdict, got {type(verdict).__name__}")
+    return execution_audit(verdict, evidence.records)
+
+
+def _downgrade_reproduction(verdict: Verdict) -> Verdict:
+    if not isinstance(verdict, ReproductionVerdict):
+        raise TypeError(f"expected a Reproduction Verdict, got {type(verdict).__name__}")
+    return downgrade_unaudited(verdict)
+
+
 PHASE_PLANS: dict[Phase, PhasePlan] = {
     Phase.CLASSIFICATION: PhasePlan(classification_prompt, classification_audit),
+    Phase.REPRODUCTION: PhasePlan(
+        reproduction_prompt, reproduction_audit, downgrade=_downgrade_reproduction
+    ),
 }
 
 
@@ -252,14 +337,57 @@ class ContainerPhaseRunner:
                 audit = plan.audit(
                     result.verdict, profile, PhaseEvidence(spec.worktree, steps, records)
                 )
+            self._copy_logs(environment.log_dir, record_dir)
+            environment.close()
+            environment = None
+            if audit.rerun and ctx.mode is RunMode.REPLAY:
+                summary["audit_first_step"] = audit.status.value
+                audit = self._rerun(spec, audit.rerun, summary)
             summary["audit"] = audit.status.value
             summary["audit_problems"] = list(audit.problems)
-            self._copy_logs(environment.log_dir, record_dir)
+            if (
+                audit.status is AuditStatus.FAILED
+                and plan.downgrade is not None
+                and result.verdict is not None
+            ):
+                summary["downgraded"] = True
+                result = dataclasses.replace(result, verdict=plan.downgrade(result.verdict))
             return self._finish(summary, record_dir, result, error_kind, audit.status)
         finally:
             if environment is not None:
                 environment.close()
             self.backend.remove(run_dir)
+
+    def _rerun(
+        self, spec: RunSpec, claims: Sequence[Claim], summary: dict[str, Any]
+    ) -> AuditResult:
+        """Second audit step: the claimed commands again, in a new Exec container on a clean
+        checkout of the run's source and commit with the agent's workspace changes."""
+        started = time.monotonic()
+        worktree = spec.run_dir / "rerun" / "work"
+        sandbox: CommandSandbox | None = None
+        results: list[Captured] = []
+        try:
+            patch = workspace_patch(spec.worktree)
+            (spec.record_dir / "workspace.patch").write_bytes(patch)
+            create_worktree(spec.ctx.source, spec.ctx.commit, worktree)
+            apply_patch(worktree, patch)
+            sandbox = self.backend.open_exec(
+                RerunSpec(f"{spec.run_id}-rerun", worktree, spec.profile)
+            )
+            for claim in claims:
+                results.append(sandbox.run(claim.command, claim.cwd))
+        except (WorktreeError, DockerError, OSError, subprocess.SubprocessError) as exc:
+            summary["rerun_error"] = f"{type(exc).__name__}: {exc}"
+            return AuditResult(
+                AuditStatus.FAILED, (f"the re-run could not be done: {type(exc).__name__}",)
+            )
+        finally:
+            if sandbox is not None:
+                sandbox.close()
+            summary["rerun_seconds"] = round(time.monotonic() - started, 1)
+            _write_rerun_record(spec.record_dir / "rerun.jsonl", claims, results)
+        return rerun_audit(claims, results)
 
     def _finish(
         self,
@@ -302,3 +430,19 @@ def _step_counts(steps: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         key = f"{step.get('tool_name')}:{step.get('state')}"
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _write_rerun_record(path: Path, claims: Sequence[Claim], results: Sequence[Captured]) -> None:
+    """The re-runs in the execution record's format, next to it."""
+    with path.open("w", encoding="utf-8") as f:
+        for claim, result in zip(claims, results, strict=False):
+            entry = {
+                "command": claim.command,
+                "cwd": claim.cwd,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "duration": round(result.duration, 3),
+            }
+            f.write(json.dumps(entry) + "\n")

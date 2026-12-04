@@ -225,6 +225,28 @@ def validation_errors(schema: Mapping[str, Any], data: object) -> list[str]:
     ]
 
 
+def outcome_problems(phase: Phase, data: Mapping[str, Any]) -> list[str]:
+    """Fields a schema-conforming Verdict leaves empty although its outcome needs them.
+
+    The schema given to the Harness only lists required properties; these conditions are
+    checked next to it: ``platform_unavailable`` needs ``required_platform`` and
+    ``static_findings``, ``needs_info`` needs ``missing_info``.
+    """
+    if phase is not Phase.REPRODUCTION:
+        return []
+    outcome = data.get("outcome")
+    problems: list[str] = []
+    if outcome == ReproductionOutcome.PLATFORM_UNAVAILABLE:
+        for name in ("required_platform", "static_findings"):
+            if not str(data.get(name, "")).strip():
+                problems.append(f"{name}: empty although outcome is {outcome}")
+    elif outcome == ReproductionOutcome.NEEDS_INFO and not any(
+        str(item).strip() for item in data.get("missing_info") or ()
+    ):
+        problems.append(f"missing_info: empty although outcome is {outcome}")
+    return problems
+
+
 def parse_verdict(phase: Phase, data: Mapping[str, Any]) -> Verdict:
     """Build the phase's Verdict from an object that already passed ``schema_for(phase)``.
 

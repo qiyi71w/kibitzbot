@@ -1,14 +1,25 @@
-"""Static evidence audit of a Classification that cannot be reproduced on Linux.
+"""Evidence audits of a phase's Verdict against what actually happened in the run.
 
-When the profile has no executable platform and the Classification asks for a
-reproduction, the issue is reported as ``platform_unavailable`` on the strength of the
-Verdict's static analysis alone. The audit checks that this analysis rests on code the
-agent actually looked at in this run, before the worktree is removed:
+**Static evidence audit** of a Classification that cannot be reproduced on Linux. When the
+profile has no executable platform and the Classification asks for a reproduction, the
+issue is reported as ``platform_unavailable`` on the strength of the Verdict's static
+analysis alone. The audit checks that this analysis rests on code the agent actually
+looked at in this run, before the worktree is removed:
 
 1. ``static_findings`` is not empty and ``code_refs`` has at least one entry;
 2. every code ref names a file that exists in the run's worktree;
 3. every such file was read in this phase, by a successful ``read_file`` step of the
    Harness or by a command in the MCP execution record that names it.
+
+**Reproduction audit**, in two steps:
+
+1. ``execution_audit``: every command the Verdict claims is in the MCP execution record
+   with the claimed exit code, and every non-empty line of its ``output_excerpt`` occurs
+   in that record's output. A ``reproduced`` claim also needs at least one claimed command
+   and at least one excerpt line: an exit code alone cannot tell an environment error
+   from the reported failure (both are often exit 1).
+2. ``rerun_audit`` (Replay only): the same commands, re-run in a clean checkout with the
+   agent's workspace changes, give the same exit codes and excerpt lines.
 """
 
 from __future__ import annotations
@@ -21,17 +32,36 @@ from pathlib import Path
 from typing import Any
 
 from kibitzbot.phases import AuditStatus
-from kibitzbot.runtime.execution import ExecRecord
+from kibitzbot.runtime.execution import Captured, ExecRecord
 from kibitzbot.runtime.settings import WORKDIR
-from kibitzbot.verdict import ClassificationVerdict
+from kibitzbot.verdict import (
+    ClassificationVerdict,
+    ReproductionCommand,
+    ReproductionOutcome,
+    ReproductionVerdict,
+)
 
 _REF_PATH = re.compile(r"^[^\s:#()]+")
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """A command the Verdict says it ran, located in the execution record."""
+
+    command: str
+    cwd: str
+    """Directory it ran in, from the execution record."""
+    exit_code: int
+    output_excerpt: str
 
 
 @dataclass(frozen=True, slots=True)
 class AuditResult:
     status: AuditStatus
     problems: tuple[str, ...] = ()
+    rerun: tuple[Claim, ...] = ()
+    """Commands a Replay run must re-run in a clean checkout before the audit passes
+    (the audit's second step); empty when there is no second step."""
 
 
 def ref_path(ref: str) -> str | None:
@@ -93,3 +123,79 @@ def static_evidence_audit(
         if path not in read and not any(_named_by(r, path) for r in records):
             problems.append(f"code ref {ref!r} was not read in this phase")
     return AuditResult(AuditStatus.FAILED if problems else AuditStatus.PASSED, tuple(problems))
+
+
+def excerpt_lines(excerpt: str) -> list[str]:
+    """The non-empty lines of an output excerpt, without surrounding whitespace."""
+    return [line.strip() for line in excerpt.splitlines() if line.strip()]
+
+
+def missing_lines(excerpt: str, stdout: str, stderr: str) -> list[str]:
+    """Excerpt lines that occur in neither stream."""
+    return [line for line in excerpt_lines(excerpt) if line not in stdout and line not in stderr]
+
+
+def execution_audit(verdict: ReproductionVerdict, records: Sequence[ExecRecord]) -> AuditResult:
+    """First step: the claimed commands against the run's MCP execution record.
+
+    Applies to ``reproduced`` and ``not_reproduced``; the other outcomes rest on no
+    command. A passing ``reproduced`` audit lists the claims for the Replay re-run.
+    """
+    reproduced = verdict.outcome is ReproductionOutcome.REPRODUCED
+    if not reproduced and verdict.outcome is not ReproductionOutcome.NOT_REPRODUCED:
+        return AuditResult(AuditStatus.NOT_APPLICABLE)
+    problems: list[str] = []
+    if reproduced and not verdict.commands:
+        problems.append("no command supports the reproduction")
+    elif reproduced and not any(excerpt_lines(c.output_excerpt) for c in verdict.commands):
+        problems.append("no output excerpt supports the reproduction")
+    claims: list[Claim] = []
+    for index, claimed in enumerate(verdict.commands, start=1):
+        same = [r for r in records if r.command.strip() == claimed.command.strip()]
+        if not same:
+            problems.append(f"command {index} is not in the execution record: {claimed.command!r}")
+            continue
+        match = next(
+            (
+                r
+                for r in same
+                if r.exit_code == claimed.exit_code
+                and not missing_lines(claimed.output_excerpt, r.stdout, r.stderr)
+            ),
+            None,
+        )
+        if match is None:
+            problems.append(f"command {index}: {_mismatch(claimed, same)}")
+            continue
+        claims.append(Claim(match.command, match.cwd, claimed.exit_code, claimed.output_excerpt))
+    if problems:
+        return AuditResult(AuditStatus.FAILED, tuple(problems))
+    return AuditResult(AuditStatus.PASSED, rerun=tuple(claims) if reproduced else ())
+
+
+def rerun_audit(claims: Sequence[Claim], results: Sequence[Captured]) -> AuditResult:
+    """Second step: the claims against their re-runs, in the same order."""
+    problems: list[str] = []
+    for index, (claim, result) in enumerate(zip(claims, results, strict=True), start=1):
+        if result.timed_out:
+            problems.append(f"re-run of command {index} timed out")
+        elif result.exit_code != claim.exit_code:
+            problems.append(
+                f"re-run of command {index} exited {result.exit_code}, claimed {claim.exit_code}"
+            )
+        else:
+            missing = missing_lines(claim.output_excerpt, result.stdout, result.stderr)
+            if missing:
+                problems.append(f"re-run of command {index} lacks excerpt line {missing[0]!r}")
+    return AuditResult(AuditStatus.FAILED if problems else AuditStatus.PASSED, tuple(problems))
+
+
+def _mismatch(claimed: ReproductionCommand, records: Sequence[ExecRecord]) -> str:
+    """Why none of the records with the claimed command confirms the claim."""
+    same_exit = [r for r in records if r.exit_code == claimed.exit_code]
+    if not same_exit:
+        seen = ", ".join(str(r.exit_code) for r in records)
+        return f"exit code {claimed.exit_code} claimed, the record has {seen}"
+    record = same_exit[-1]
+    missing = missing_lines(claimed.output_excerpt, record.stdout, record.stderr)
+    return f"excerpt line {missing[0]!r} is not in its output"

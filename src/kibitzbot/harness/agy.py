@@ -37,7 +37,7 @@ from kibitzbot.harness import (
     TokenUsage,
 )
 from kibitzbot.phases import ErrorKind, Phase
-from kibitzbot.verdict import parse_verdict, validation_errors
+from kibitzbot.verdict import outcome_problems, parse_verdict, validation_errors
 
 DEFAULT_PRINT_TIMEOUTS: Mapping[Phase, float] = {
     Phase.CLASSIFICATION: 15 * 60,
@@ -370,7 +370,11 @@ def _interpret(
     if not succeeded:
         return done(ErrorKind.HARNESS_ERROR)
     output = result.get("structured_output") if result is not None else None
-    if not isinstance(output, dict) or validation_errors(schema, output):
+    if (
+        not isinstance(output, dict)
+        or validation_errors(schema, output)
+        or outcome_problems(phase, output)
+    ):
         return done(ErrorKind.SCHEMA_INVALID)
     try:
         verdict = parse_verdict(phase, output)

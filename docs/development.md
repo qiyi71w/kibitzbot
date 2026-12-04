@@ -14,7 +14,7 @@
 | `src/kibitzbot/verdict.py` | 三种 Verdict 的数据类、JSON Schema 与解析 |
 | `src/kibitzbot/harness/` | Harness 接缝 `run_phase` / `PhaseResult`，`agy.py` 是 agy 的实现 |
 | `src/kibitzbot/runner.py` | Phase runner 接缝 `run` / `PhaseOutcome` |
-| `src/kibitzbot/runtime/` | 真实的 Phase runner 与运行环境：容器、MCP 服务与执行记录、生成的 agy 配置、镜像定义（`images/`）、清理、静态证据核查 |
+| `src/kibitzbot/runtime/` | 真实的 Phase runner 与运行环境：容器、MCP 服务与执行记录、生成的 agy 配置、镜像定义（`images/`）、清理、静态证据核查与复现核查 |
 | `src/kibitzbot/prompts/` | 各阶段提示词模板 |
 | `src/kibitzbot/service.py` | webhook 接收、事件路由、运行队列、`serve` |
 | `src/kibitzbot/trigger.py` | 触发策略（纯函数） |
@@ -47,7 +47,7 @@ uv run pytest
 
 ### 容器运行环境
 
-`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接，以及运行结束后不留下容器、网络和运行目录。不调用模型，只需要基础镜像 `python:3.12-slim`。
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。不调用模型，只需要基础镜像 `python:3.12-slim`。
 
 ## 两种 fake
 
@@ -122,7 +122,7 @@ uv run pytest -s tests/test_real_agy.py
 
 ## 真实运行环境测试
 
-`tests/test_real_runtime.py` 在本机 Docker 上用构建出的镜像、真实的 agy 和真实的出网检查运行环境，默认跳过。其中三个用例各启动一个 `agy -p`（消耗额度）：内置命令执行被拒绝、live 运行能用 `search_web` 而没有子代理、以及 lizzieyzy-next #262 的 Replay（Classification 判为 `bug`，命令都经 MCP 执行）；其余用例不调用模型：Harness 镜像的 agy 版本、安装目录权限和自动更新开关，Exec container 读不到凭据且只能访问白名单主机，Maven 经代理解析依赖，Harness container 无法访问任意主机。
+`tests/test_real_runtime.py` 在本机 Docker 上用构建出的镜像、真实的 agy 和真实的出网检查运行环境，默认跳过。docstring 标了 `quota` 的用例启动 `agy -p`、消耗额度：内置命令执行被拒绝、live 运行能用 `search_web` 而没有子代理、lizzieyzy-next #262 的 Replay Classification（判为 `bug`，命令都经 MCP 执行），以及 #262 的 Classification 加续接会话的 Reproduction（两次 `agy -p`，结论 `reproduced`，两步复现核查都通过）；其余用例不调用模型：Harness 镜像的 agy 版本、安装目录权限和自动更新开关，Exec container 读不到凭据且只能访问白名单主机，Maven 经代理解析依赖，Harness container 无法访问任意主机。
 
 ```bash
 KIBITZ_REAL_RUNTIME=1 \
