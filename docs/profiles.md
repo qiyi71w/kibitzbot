@@ -175,30 +175,49 @@ $K index sync <owner/name>              # 第一次是回填：把仓库的历�
 sudo systemctl stop kibitz.service      # 跑冒烟时停服务
 $K replay run <owner/name> <number> <number> <number> <number> <number>
 $K replay report <owner/name>
-sudo systemctl start kibitz.service
 ```
+
+冒烟通过后，**服务保持停着**，直接做第 5 步：先把 profile 装进服务的 `profiles_dir`，再启动服务。
 
 - Replay 只从本地 issue 索引选样本，索引里没有的 issue 列为排除（`not in the issue index`），所以先同步索引。索引的保留和对账见[运维](operations.md#issue-索引)。
 - **通过的标准**：报告第二行的 `<n> evaluated on both versions` 至少为 5。一个样本算进去，要求它修复前、修复后两个版本在当前选定的提交上最新的结果都成功；当前版本失败、还在排队（例如被 Quota reserve 挡住）或者还没有结果的样本都不算。
 - 有版本失败时，再执行一次同样的 `replay run`：失败的版本会重新入队，已经成功的不重跑。重跑成功后这个样本就算进去，明细里仍列出早先失败的那次，只作参考，不影响是否通过。命令的细节见[开发与测试](development.md#replay)。
-- 冒烟没跑完或没通过时，可以先启动服务，下次再停服务接着跑：新 profile 还不在服务的 `profiles_dir` 里，服务不会处理这个仓库。
+- 冒烟没跑完或没通过时，也可以先 `sudo systemctl start kibitz.service`，下次再停服务接着跑，但有代价。服务启动后马上处理库里已收到、还没路由的投递，这时新 profile 还不在服务的 `profiles_dir` 里，这个仓库的投递都记为 `ignored: no profile`，算已处理，以后启用、重投都不会再处理它们（同一个投递只处理一次）。启用后，这些 issue 里需要分诊的要用 `kibitz retry <owner/name>#<n>` 补。冒烟期间先停服务，就是为了不在这时启动它。
 
 **停机期间的投递**：服务停着时，GitHub 发来的投递都会失败（主机的 openresty 连不上服务，返回 502），GitHub 不会自动重投，这段时间新开的 issue 和新评论都不会被分诊。冒烟占用的就是这段停机时间，所以挑接入的各仓库都不太活跃的时段做。冒烟结束、服务重新启动之后，到 App 设置页的 Advanced → Recent Deliveries 里，把停机期间失败的投递逐个 Redeliver；也可以用 `kibitz webhook deliveries` 列出状态码不是 202 的投递，再对每个运行 `kibitz webhook redeliver <编号>`。重投的投递沿用原来的 `X-GitHub-Delivery`。kibitzbot 收到投递、验签通过后，先按这个值把投递存进状态库（这个值是主键，存过的投递不会被删），存过的再到达时直接返回 200 `duplicate delivery`，不会再处理一次；所以多点了一次 Redeliver，或者重投了一个其实已经收到的投递，都不会造成重复分诊。
 
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
-2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 装进服务的 `profiles_dir`，属主和权限与已有的 profile 相同（root 所有，组 `kibitz`，文件 0640，目录 0750），然后重启服务（profile 在服务启动时加载）。profile 引用的是外部镜像、没有镜像目录时，跳过 `images` 那两行：
+2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 装进服务的 `profiles_dir`，属主和权限与已有的 profile 相同（root 所有，组 `kibitz`，文件 0640，目录 0750），然后启动服务（profile 在服务启动时加载）。工作区归 `kibitz`、权限 0700，所以路径都写在 `sudo sh -c` 里面，由 root 去读，不靠调用者的 shell 展开。先装 profile：
 
    ```bash
-   sudo install -d -o root -g kibitz -m 0750 /etc/kibitz/profiles/<owner>
-   sudo install -o root -g kibitz -m 0640 $S/profiles/<owner>/<name>.yaml /etc/kibitz/profiles/<owner>/
-   sudo install -d -o root -g kibitz -m 0750 /etc/kibitz/profiles/images/<镜像名>
-   sudo install -o root -g kibitz -m 0640 $S/profiles/images/<镜像名>/* /etc/kibitz/profiles/images/<镜像名>/
-   sudo systemctl restart kibitz.service
+   sudo sh -c 'set -e
+   S=/var/lib/kibitz/onboarding/profiles D=/etc/kibitz/profiles
+   install -d -o root -g kibitz -m 0750 "$D/<owner>"
+   install -o root -g kibitz -m 0640 "$S/<owner>/<name>.yaml" "$D/<owner>/"'
    ```
 
-   事实报告（`.facts.md`）不用装。服务停机时已经收下、还没处理的投递，在这次重启后按已启用的 profile 处理。启用之前服务处理过的这个仓库的投递都按“没有 profile”忽略了，重投也不会再处理（同一个投递只处理一次）；需要分诊的 issue 用 `kibitz retry <owner/name>#<n>` 排一次。
+   profile 有自己的镜像目录时，再把整个目录原样复制过去。服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录，复制后再统一设属主和权限。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
+
+   ```bash
+   sudo sh -c 'set -e
+   S=/var/lib/kibitz/onboarding/profiles D=/etc/kibitz/profiles I=<镜像名>
+   [ -d "$D/images" ] || install -d -o root -g kibitz -m 0750 "$D/images"
+   test ! -e "$D/images/$I" || { echo "$D/images/$I already exists" >&2; exit 1; }
+   cp -rT "$S/images/$I" "$D/images/$I"
+   chown -R root:kibitz "$D/images/$I"
+   find "$D/images/$I" -type d -exec chmod 0750 {} + -o -type f -exec chmod 0640 {} +
+   diff -r "$S/images/$I" "$D/images/$I"'
+   ```
+
+   最后的 `diff -r` 没有输出，说明部署目录和工作区的构建输入一致。然后启动服务（服务已经在运行时，改用 `restart`）：
+
+   ```bash
+   sudo systemctl start kibitz.service
+   ```
+
+   事实报告（`.facts.md`）不用装。冒烟期间服务一直停着的话，停服务前已经收下、还没路由的这个仓库的投递，在这次启动时按已启用的 profile 处理一次，不需要 `retry`。冒烟没完成时启动过服务、或者启用之前服务已经处理过的这个仓库的投递，都记为 `ignored: no profile`，重投也不会再处理（同一个投递只处理一次）；这些 issue 里需要分诊的，用 `kibitz retry <owner/name>#<n>` 排一次。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
 
 此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。提高写入阶段之前要先达到[升档门槛](operations.md#升档门槛)，是否以及何时提高由运营者决定。
