@@ -197,13 +197,16 @@ _LINK_DEFINITION = re.compile(
 _BRACKETED = re.compile(_LABEL)
 _HTML_COMMENT = re.compile(r"<!--(?:.*?-->|.*)", re.DOTALL)
 """An HTML comment; one never closed runs to the end of the text."""
-_HTML_TAG = re.compile(r"<(/?)(a|img|source)\b", re.IGNORECASE)
-"""Start of an HTML tag that links (``<a>``) or shows an image (``<img>``, ``<source>`` in
-``<picture>``)."""
-_HREF = re.compile(r"""\bhref\s*=\s*["']?([^"'\s>]*)""", re.IGNORECASE)
+_HTML_TAG = re.compile(r"</?(?:a|img|source)\b", re.IGNORECASE)
+"""Start of an HTML tag that links (``<a>``, ``</a>``) or shows an image (``<img>``,
+``<source>`` in ``<picture>``)."""
 _DESTINATION = re.compile(r"\s*(?:<([^<>\n]*)>|(\S*))")
 """The URL opening an inline link's ``(...)`` part, before any title."""
-_AUTOLINK = re.compile(r"<((?:https?://|www\.)[^<>\s]*)>", re.IGNORECASE)
+_BRACKET = re.compile(r"[\[\]]")
+_AUTOLINK = re.compile(r"<((?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|www\.)[^<>\x00-\x20]*)>", re.IGNORECASE)
+"""An autolink of any scheme (CommonMark 0.29, 6.5), and ``<www....>``."""
+_EMAIL_AUTOLINK = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>")
+"""An email autolink (CommonMark 0.29, 6.5), with a looser domain."""
 _BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.IGNORECASE)
 _MENTION = re.compile(
     r"(?:@|&#0*64;|&#[xX]0*40;|&commat;)++([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)?)?"
@@ -230,9 +233,10 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
     definitions only they used, and HTML); keeps the text of links pointing outside
     ``repo`` and drops the link, judging each link by its destination whatever its text
     holds (paired brackets included) and wherever its definition stands (block quotes,
-    list items); drops HTML link tags pointing outside ``repo``, closed or not, and closing
-    tags of no kept link; removes ``@`` from every mention except the Reporter's, wherever
-    it stands and however it is written; turns references to other repositories
+    list items); keeps no link whose parentheses hold brackets past its destination;
+    drops every HTML link tag, keeping its text; drops autolinks of any scheme outside
+    ``repo`` and email autolinks; removes ``@`` from every mention except the Reporter's,
+    wherever it stands and however it is written; turns references to other repositories
     (``owner/name#12``) into code; then cuts to ``limit`` characters.
 
     Removing one construct can join the text around it into another (``[@](x)bob``), so
@@ -255,11 +259,12 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
         cleaned = _HTML_COMMENT.sub("", text)
         cleaned = _inline_links(cleaned, keep)
         cleaned = _drop_image_references(cleaned)
-        cleaned = _html_tags(cleaned, keep)
+        cleaned = _html_tags(cleaned)
         cleaned = _LINK_DEFINITION.sub(
             lambda m: m.group(0) if keep(m[1].strip("<>")) else "", cleaned
         )
         cleaned = _AUTOLINK.sub(lambda m: m.group(0) if keep(m[1]) else "", cleaned)
+        cleaned = _EMAIL_AUTOLINK.sub("", cleaned)
         cleaned = _BARE_URL.sub(lambda m: m.group(0) if keep(m[0]) else "", cleaned)
         cleaned = _MENTION.sub(mention, cleaned)
         if cleaned == text:
@@ -282,6 +287,9 @@ def _inline_links(text: str, keep: Callable[[str], bool]) -> str:
     opens at the ``[`` balancing it, and an unescaped ``!`` before that makes an image.
     A ``](`` with no such ``[`` loses its destination unless ``keep`` takes it, so no
     link survives whatever bracket nesting or code span Markdown would read around it.
+    A link whose ``(...)`` holds a bracket is not kept, whatever its destination: what
+    follows the destination there may be no title, so Markdown makes no link of it and
+    reads the brackets as links of their own.
 
     One scan pairs the brackets and parentheses; each ``](`` is then judged once, and
     what goes is marked and dropped together at the end.
@@ -330,7 +338,7 @@ def _inline_links(text: str, keep: Callable[[str], bool]) -> str:
         opener = openers.get(close)
         if opener and text[opener - 1] == "!" and not _escaped(text, opener - 1):
             mark(opener - 1, end)
-        elif keep(url):
+        elif keep(url) and not _BRACKET.search(text, close + 2, end):
             pass
         elif opener is None:
             mark(close + 1, end)
@@ -359,12 +367,10 @@ def _url(match: re.Match[str]) -> str:
     return match.group(1) if match.group(1) is not None else match.group(2)
 
 
-def _html_tags(text: str, keep: Callable[[str], bool]) -> str:
-    """``text`` without HTML image tags, without the ``<a>`` tags whose ``href`` ``keep``
-    refuses (closed or not), and without the ``</a>`` closing no kept one. A tag runs to
-    the next ``>``; without one it is not a tag."""
+def _html_tags(text: str) -> str:
+    """``text`` without HTML link and image tags. A tag runs to the next ``>``; without
+    one it is not a tag."""
     parts: list[str] = []
-    open_links: list[bool] = []
     done = 0
     for match in _HTML_TAG.finditer(text):
         if match.start() < done:
@@ -372,18 +378,8 @@ def _html_tags(text: str, keep: Callable[[str], bool]) -> str:
         end = text.find(">", match.end())
         if end < 0:
             break
-        closing, name = match.group(1), match.group(2).lower()
-        if name != "a":
-            kept = False
-        elif closing:
-            kept = bool(open_links) and open_links.pop()
-        else:
-            href = _HREF.search(text, match.end(), end)
-            kept = href is not None and keep(href.group(1))
-            open_links.append(kept)
-        if not kept:
-            parts.append(text[done : match.start()])
-            done = end + 1
+        parts.append(text[done : match.start()])
+        done = end + 1
     return "".join(parts) + text[done:] if parts else text
 
 

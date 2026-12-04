@@ -309,9 +309,37 @@ def test_heading_language(
         ('Read <a href="//evil.example/">the docs first.', "Read the docs first."),
         ("Read <a href=//evil.example/>the <a>docs</a></a> first.", "Read the docs first."),
         ("Read the docs</a> first.", "Read the docs first."),
+        # Every HTML link goes, its text kept, whatever its attributes hold: only a
+        # Markdown link may stay.
+        (f'Read <a href="{GUIDE}">the guide</a>.', "Read the guide."),
         (
-            f'Read <a href="{GUIDE}">the guide</a>.',
-            f'Read <a href="{GUIDE}">the guide</a>.',
+            "<a data-href=https://github.com/example/widgets/ href=//evil.example/>x</a>",
+            "x",
+        ),
+        (
+            '<a title="y href=https://github.com/example/widgets/ z" href="//evil.example/">x</a>',
+            "x",
+        ),
+        # A link kept for its destination holds nothing more inside its parentheses.
+        (
+            "Read [a](https://github.com/example/widgets/x [b](//evil.example/)) first.",
+            "Read a first.",
+        ),
+        (
+            "Read [a](<https://github.com/example/widgets/x> ![i](//evil.example/p.png)) first.",
+            "Read a first.",
+        ),
+        (
+            'See [#3](https://github.com/example/widgets/issues/3 "the bug").',
+            'See [#3](https://github.com/example/widgets/issues/3 "the bug").',
+        ),
+        # Autolinks of any scheme, and email autolinks, outside the repository go.
+        ("Read <http:evil.example> and <HTTP:evil.example/x> first.", "Read  and  first."),
+        ("Mail <mailto:bob@evil.example> or <bob@evil.example> now.", "Mail  or  now."),
+        ("Chat on <irc://evil.example/room>.", "Chat on ."),
+        (
+            "See <https://github.com/example/widgets/issues/3>.",
+            "See <https://github.com/example/widgets/issues/3>.",
         ),
         # A GitHub URL whose path leaves the repository once normalized is outside it.
         ("Read [a](https://github.com/example/widgets/../../evil/x) first.", "Read a first."),
@@ -343,6 +371,9 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         '<a href="//e">' * 20000,
         "<<!---->!---->" * 5000,
         "> " * 50000 + "[x]",
+        "<http:" * 50000,
+        "<bob@" * 50000,
+        "[a](https://github.com/example/widgets/" * 20000,
     ],
     ids=[
         "at-run",
@@ -355,6 +386,9 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         "unclosed-html-links",
         "nested-comments",
         "deep-quote",
+        "scheme-openers",
+        "email-openers",
+        "kept-unclosed-links",
     ],
 )
 def test_sanitizing_hostile_input_stays_fast(text: str) -> None:
