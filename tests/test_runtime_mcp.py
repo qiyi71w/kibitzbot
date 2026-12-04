@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 
+from kibitzbot.phases import AuditStatus
+from kibitzbot.runtime.audit import execution_audit, rerun_audit
 from kibitzbot.runtime.execution import (
     Captured,
     ExecLimits,
@@ -23,6 +25,10 @@ from kibitzbot.runtime.execution import (
     read_records,
 )
 from kibitzbot.runtime.mcp import McpServer
+from kibitzbot.testing.fake_runner import reproduction_verdict
+from kibitzbot.verdict import ReproductionCommand
+
+RESPONSE_CAP = 600
 
 RUN_ID = "run1"
 TOKEN = "per-run-token"  # noqa: S105 - synthetic
@@ -83,6 +89,7 @@ def server(tmp_path: Path) -> Iterator[tuple[McpServer, Client, Path]]:
         socket_path=tmp_path / "mcp.sock",
         journal=tmp_path / "mcp.jsonl",
         tools=[exec_command_tool(local_runner(work), record, limits)],
+        response_cap=RESPONSE_CAP,
     )
     mcp.start()
     try:
@@ -164,6 +171,74 @@ def test_output_beyond_the_cap_keeps_head_and_tail(server) -> None:
     assert entry.stdout.endswith("\nTAIL\n")
     assert "bytes omitted ..." in entry.stdout
     assert len(entry.stdout.encode()) < 1100
+
+
+def _shown_lines(text: str) -> list[str]:
+    """Output lines the agent was shown, without the tool's own header and marker lines."""
+    return [
+        line
+        for line in text.splitlines()
+        if line.strip() and not line.startswith(("exit_code:", "--- std", "[... "))
+    ]
+
+
+def test_the_agent_sees_a_capped_cut_of_the_recorded_output(server) -> None:
+    _, client, record = server
+
+    result = client.exec(
+        command="printf 'HEAD\\n'; head -c 800 /dev/zero | tr '\\0' x; printf '\\nTAIL\\n'; "
+        "echo warning >&2"
+    )
+
+    [entry] = read_records(record)
+    assert len(entry.stdout) > 800
+    text = result["content"][0]["text"]
+    assert len(text.encode()) <= RESPONSE_CAP
+    assert text.startswith("exit_code: 0\n--- stdout ---\nHEAD\n")
+    assert text.endswith("TAIL\n\n--- stderr ---\nwarning\n")
+    assert "bytes not shown" in text
+    assert "structuredContent" not in result
+    for line in _shown_lines(text):
+        assert line in entry.stdout or line in entry.stderr
+
+
+def test_multibyte_output_is_capped_in_bytes_on_character_boundaries(server) -> None:
+    _, client, record = server
+
+    result = client.exec(
+        command='for i in $(seq 1 60); do echo "第$i行 贴目应为 0.5 实际为 50"; done'
+    )
+
+    [entry] = read_records(record)
+    text = result["content"][0]["text"]
+    assert len(text.encode()) <= RESPONSE_CAP
+    assert "\ufffd" not in text
+    assert "第60行 贴目应为 0.5 实际为 50" in text
+    for line in _shown_lines(text):
+        assert line in entry.stdout
+
+
+def test_a_failure_line_at_the_end_of_long_output_passes_both_audit_steps(
+    server, tmp_path: Path
+) -> None:
+    _, client, record = server
+    command = (
+        'for i in $(seq 1 400); do echo "[INFO] building module $i"; done; '
+        "echo '[ERROR] KomiTest.fox:12 expected: <0.5> but was: <50.0>'; exit 1"
+    )
+
+    result = client.exec(command=command)
+
+    text = result["content"][0]["text"]
+    shown = [line for line in _shown_lines(text) if "[ERROR]" in line]
+    assert shown == ["[ERROR] KomiTest.fox:12 expected: <0.5> but was: <50.0>"]
+    claim = ReproductionCommand(command, 1, f"[INFO] building module 400\n{shown[0]}")
+    first = execution_audit(reproduction_verdict(commands=(claim,)), read_records(record))
+    assert first.status is AuditStatus.PASSED, first.problems
+    limits = ExecLimits(output_cap=1000)
+    rerun = local_runner(tmp_path / "work")(command, ".", 30, limits.output_cap)
+    second = rerun_audit(first.rerun, [rerun])
+    assert second.status is AuditStatus.PASSED, second.problems
 
 
 def test_requested_timeout_is_limited_to_the_maximum(tmp_path: Path) -> None:

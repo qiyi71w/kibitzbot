@@ -14,7 +14,8 @@ Harness network (internal)                   Exec network (internal)
 Only the two proxies are also attached to the default bridge. The Harness container
 holds the credential and the issue's conversation; the Exec container holds neither.
 Neither container gets the Docker socket. The MCP server runs in the Orchestrator and
-executes commands with ``docker exec`` in the Exec container.
+executes commands with ``docker exec`` in the Exec container. The right-hand side alone is
+an ``ExecSandbox``; a Replay re-run of claimed commands starts one around a clean worktree.
 
 On the host, ``StateLayout`` keeps the persistent stores (credential, conversations,
 shared caches, run records) and each run's scratch directory (worktree, HOME, agy log),
@@ -52,7 +53,8 @@ from kibitzbot.runtime.images import ExecImage
 from kibitzbot.runtime.mcp import McpServer, McpTool
 
 if TYPE_CHECKING:
-    from kibitzbot.runtime.phase_runner import RunSpec
+    from kibitzbot.profile import ProjectProfile
+    from kibitzbot.runtime.phase_runner import RerunSpec, RunSpec
 
 HARNESS_EGRESS = (
     "daily-cloudcode-pa.googleapis.com",
@@ -190,6 +192,157 @@ def docker_exec_runner(docker: Docker, container: str) -> CommandRunner:
     return run
 
 
+def hardening() -> list[str]:
+    """``docker run`` options every kibitzbot container gets."""
+    return [
+        "--user",
+        str(CONTAINER_UID),
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--label",
+        f"{MANAGED_LABEL}=true",
+    ]
+
+
+def runtime_args(config: RuntimeConfig) -> list[str]:
+    runtime = config.container_runtime
+    return ["--runtime", runtime] if runtime else []
+
+
+def start_proxy(
+    config: RuntimeConfig, infra_image: str, name: str, network: str, allow: Sequence[str]
+) -> None:
+    """An egress proxy on ``network`` (alias ``egress-proxy``) that only reaches ``allow``."""
+    docker = config.docker
+    docker(
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--network",
+        network,
+        "--network-alias",
+        PROXY_ALIAS,
+        *hardening(),
+        "--env",
+        f"PROXY_ALLOW={','.join(allow)}",
+        "--env",
+        f"PROXY_PORT={PROXY_PORT}",
+        infra_image,
+        "/app/proxy.py",
+    )
+    docker("network", "connect", "bridge", name)
+    wait_log(docker, name, '"event": "start"')
+
+
+def wait_running(docker: Docker, names: Sequence[str], timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    for name in names:
+        while True:
+            state = docker(
+                "inspect", "--format", "{{.State.Running}}", name, check=False
+            ).stdout.strip()
+            if state == b"true":
+                break
+            if time.monotonic() > deadline:
+                raise DockerError(f"container {name} did not start")
+            time.sleep(0.2)
+
+
+def wait_log(docker: Docker, name: str, marker: str, timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while marker not in docker("logs", name, check=False).stdout.decode(errors="replace"):
+        if time.monotonic() > deadline:
+            raise DockerError(f"container {name} did not become ready")
+        time.sleep(0.2)
+
+
+class ExecSandbox:
+    """An Exec container around one worktree: its internal network, the egress proxy for
+    the image's package repositories and the container itself (ADR 0006).
+
+    Part of every run environment; started on its own for the Replay re-run of claimed
+    commands. ``close`` removes the containers and the network.
+    """
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        *,
+        run_id: str,
+        worktree: Path,
+        infra_image: str,
+        exec_image: ExecImage,
+        cache_dir: Path,
+    ) -> None:
+        self.config = config
+        self.worktree = worktree
+        self._infra_image = infra_image
+        self._exec_image = exec_image
+        self._cache_dir = cache_dir
+        p = config.prefix
+        self.network = f"{p}-e-{run_id}"
+        self.names = {role: f"{p}-{role}-{run_id}" for role in ("exec", "xproxy")}
+
+    def start(self) -> None:
+        d = self.config.docker
+        d("network", "create", "--internal", "--label", f"{MANAGED_LABEL}=true", self.network)
+        env = ["--env", "HOME=/tmp", "--env", "NO_PROXY=localhost,127.0.0.1"]
+        if self._exec_image.egress:
+            start_proxy(
+                self.config,
+                self._infra_image,
+                self.names["xproxy"],
+                self.network,
+                self._exec_image.egress,
+            )
+            proxy = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env += ["--env", f"{key}={proxy}"]
+        d(
+            "run",
+            "--detach",
+            "--name",
+            self.names["exec"],
+            "--network",
+            self.network,
+            *hardening(),
+            *self.config.exec_resources.args(),
+            "--tmpfs",
+            "/tmp:rw,exec,nosuid,nodev,size=2g",  # noqa: S108 - the container's private tmpfs
+            *runtime_args(self.config),
+            *env,
+            "--mount",
+            f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
+            "--mount",
+            f"type=bind,src={self._cache_dir.resolve()},dst={CACHE_MOUNT}",
+            "--entrypoint",
+            "sleep",
+            self._exec_image.ref,
+            "infinity",
+        )
+        wait_running(d, [self.names["exec"]])
+
+    def runner(self) -> CommandRunner:
+        return docker_exec_runner(self.config.docker, self.names["exec"])
+
+    def run(self, command: str, cwd: str) -> Captured:
+        """Run one command like ``exec_command`` does, with the longest allowed timeout."""
+        limits = self.config.exec_limits
+        return self.runner()(command, cwd, limits.max_timeout, limits.output_cap)
+
+    @property
+    def image_ref(self) -> str:
+        return self._exec_image.ref
+
+    def close(self) -> None:
+        self.config.docker.remove_containers(self.names.values())
+        self.config.docker.remove_networks([self.network])
+
+
 class RunEnvironment:
     """Containers, networks and MCP server of one run; ``close`` removes all of them."""
 
@@ -220,17 +373,25 @@ class RunEnvironment:
         self._docker = config.docker
         self._harness_image = harness_image
         self._infra_image = infra_image
-        self._exec_image = exec_image
-        self._cache_dir = cache_dir
         self._credentials = credentials
         self._sessions_volume = sessions_volume
         self._session_dir = session_dir
         self._extra_tools = extra_tools
+        self._cache_dir = cache_dir
+        self.exec = ExecSandbox(
+            config,
+            run_id=run_id,
+            worktree=self.worktree,
+            infra_image=infra_image,
+            exec_image=exec_image,
+            cache_dir=cache_dir,
+        )
         p = config.prefix
         self.harness_network = f"{p}-h-{run_id}"
-        self.exec_network = f"{p}-e-{run_id}"
+        self.exec_network = self.exec.network
         self.names = {
-            role: f"{p}-{role}-{run_id}" for role in ("agy", "mcp", "hproxy", "exec", "xproxy")
+            **{role: f"{p}-{role}-{run_id}" for role in ("agy", "mcp", "hproxy")},
+            **self.exec.names,
         }
         self.mcp: McpServer | None = None
         self._credential_before: str | None = None
@@ -270,11 +431,7 @@ class RunEnvironment:
             path.mkdir(parents=True, exist_ok=True)
         token = secrets.token_urlsafe(32)
         tools = [
-            exec_command_tool(
-                docker_exec_runner(self._docker, self.names["exec"]),
-                self.exec_record,
-                self.config.exec_limits,
-            ),
+            exec_command_tool(self.exec.runner(), self.exec_record, self.config.exec_limits),
             *self._extra_tools,
         ]
         mcp_url = f"http://{MCP_ALIAS}:{RELAY_PORT}/mcp/{self.run_id}"
@@ -311,10 +468,13 @@ class RunEnvironment:
             f"{MANAGED_LABEL}=true",
             self.harness_network,
         )
-        d("network", "create", "--internal", "--label", f"{MANAGED_LABEL}=true", self.exec_network)
-        self._proxy(self.names["hproxy"], self.harness_network, self.config.harness_egress)
-        if self._exec_image.egress:
-            self._proxy(self.names["xproxy"], self.exec_network, self._exec_image.egress)
+        start_proxy(
+            self.config,
+            self._infra_image,
+            self.names["hproxy"],
+            self.harness_network,
+            self.config.harness_egress,
+        )
         d(
             "run",
             "--detach",
@@ -324,7 +484,7 @@ class RunEnvironment:
             self.harness_network,
             "--network-alias",
             MCP_ALIAS,
-            *self._hardening(),
+            *hardening(),
             "--mount",
             f"type=bind,src={(self.run_dir / 'mcp').resolve()},dst=/sock",
             "--env",
@@ -334,35 +494,8 @@ class RunEnvironment:
             self._infra_image,
             "/app/relay.py",
         )
-        exec_env = ["--env", "HOME=/tmp", "--env", "NO_PROXY=localhost,127.0.0.1"]
-        if self._exec_image.egress:
-            proxy = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
-            for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                exec_env += ["--env", f"{key}={proxy}"]
-        d(
-            "run",
-            "--detach",
-            "--name",
-            self.names["exec"],
-            "--network",
-            self.exec_network,
-            *self._hardening(),
-            *self.config.exec_resources.args(),
-            "--tmpfs",
-            "/tmp:rw,exec,nosuid,nodev,size=2g",  # noqa: S108 - the container's private tmpfs
-            *self._runtime(),
-            *exec_env,
-            "--mount",
-            f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
-            "--mount",
-            f"type=bind,src={self._cache_dir.resolve()},dst={CACHE_MOUNT}",
-            "--entrypoint",
-            "sleep",
-            self._exec_image.ref,
-            "infinity",
-        )
-        self._wait_running([self.names["exec"]])
-        self._wait_log(self.names["mcp"], "relay ready")
+        self.exec.start()
+        wait_log(d, self.names["mcp"], "relay ready")
 
     def agy_command(self) -> tuple[str, ...]:
         """``agy_command`` for ``AgyHarness``: the launcher with this run's spec."""
@@ -405,11 +538,11 @@ class RunEnvironment:
             self.names["agy"],
             "--network",
             self.harness_network,
-            *self._hardening(),
+            *hardening(),
             *self.config.harness_resources.args(),
             "--tmpfs",
             "/tmp:rw,nosuid,nodev,size=512m",  # noqa: S108 - the container's private tmpfs
-            *self._runtime(),
+            *runtime_args(self.config),
             "--env",
             "AGY_CLI_DISABLE_AUTO_UPDATE=true",
         ]
@@ -419,64 +552,6 @@ class RunEnvironment:
         for mount in mounts:
             args += ["--mount", mount]
         return [*args, self._harness_image]
-
-    def _hardening(self) -> list[str]:
-        return [
-            "--user",
-            str(CONTAINER_UID),
-            "--read-only",
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--label",
-            f"{MANAGED_LABEL}=true",
-        ]
-
-    def _runtime(self) -> list[str]:
-        runtime = self.config.container_runtime
-        return ["--runtime", runtime] if runtime else []
-
-    def _proxy(self, name: str, network: str, allow: Sequence[str]) -> None:
-        self._docker(
-            "run",
-            "--detach",
-            "--name",
-            name,
-            "--network",
-            network,
-            "--network-alias",
-            PROXY_ALIAS,
-            *self._hardening(),
-            "--env",
-            f"PROXY_ALLOW={','.join(allow)}",
-            "--env",
-            f"PROXY_PORT={PROXY_PORT}",
-            self._infra_image,
-            "/app/proxy.py",
-        )
-        self._docker("network", "connect", "bridge", name)
-        self._wait_log(name, '"event": "start"')
-
-    def _wait_running(self, names: Sequence[str], timeout: float = 30) -> None:
-        deadline = time.monotonic() + timeout
-        for name in names:
-            while True:
-                state = self._docker(
-                    "inspect", "--format", "{{.State.Running}}", name, check=False
-                ).stdout.strip()
-                if state == b"true":
-                    break
-                if time.monotonic() > deadline:
-                    raise DockerError(f"container {name} did not start")
-                time.sleep(0.2)
-
-    def _wait_log(self, name: str, marker: str, timeout: float = 30) -> None:
-        deadline = time.monotonic() + timeout
-        while marker not in self._docker("logs", name, check=False).stdout.decode(errors="replace"):
-            if time.monotonic() > deadline:
-                raise DockerError(f"container {name} did not become ready")
-            time.sleep(0.2)
 
     def mcp_initialized(self) -> bool:
         return self.mcp is not None and self.mcp.initialized()
@@ -496,7 +571,7 @@ class RunEnvironment:
             "images": {
                 "harness": self._harness_image,
                 "infra": self._infra_image,
-                "exec": self._exec_image.ref,
+                "exec": self.exec.image_ref,
             },
             "credential": {
                 "present": after is not None,
@@ -576,15 +651,28 @@ class DockerBackend:
         ]
         return {d.tag for d in definitions}
 
-    def open(self, spec: RunSpec) -> RunEnvironment:
-        harness = self.harness_image
+    @property
+    def infra_image(self) -> str:
         if self._infra_image is None:
             self._infra_image = images.ensure(self._docker, images.infra_definition())
-        exec_image = images.exec_image(spec.profile.exec_image, self.config.profiles_dir)
+        return self._infra_image
+
+    def _exec_image(self, profile: ProjectProfile) -> ExecImage:
+        exec_image = images.exec_image(profile.exec_image, self.config.profiles_dir)
         if exec_image.definition is not None:
             images.ensure(self._docker, exec_image.definition)
+        return exec_image
+
+    @staticmethod
+    def _cache_name(profile: ProjectProfile) -> str:
+        return profile.exec_image.replace("/", "_").replace(":", "_")
+
+    def open(self, spec: RunSpec) -> RunEnvironment:
+        harness = self.harness_image
+        infra = self.infra_image
+        exec_image = self._exec_image(spec.profile)
         self.pruner().maybe_prune(self.current_images())
-        cache_name = spec.profile.exec_image.replace("/", "_").replace(":", "_")
+        cache_name = self._cache_name(spec.profile)
         caches = self.caches()
         cache_dir = caches.acquire(cache_name)
         caches.enforce(in_use={cache_name})
@@ -597,7 +685,7 @@ class DockerBackend:
             run_dir=spec.run_dir,
             record_dir=spec.record_dir,
             harness_image=harness,
-            infra_image=self._infra_image,
+            infra_image=infra,
             exec_image=exec_image,
             cache_dir=cache_dir,
             credentials=credentials,
@@ -613,6 +701,30 @@ class DockerBackend:
             environment.close()
             raise
         return environment
+
+    def open_exec(self, spec: RerunSpec) -> ExecSandbox:
+        """A fresh Exec container around an existing worktree, with no Harness: for the
+        Replay re-run of the commands a Reproduction claims."""
+        infra = self.infra_image
+        exec_image = self._exec_image(spec.profile)
+        cache_dir = self.caches().acquire(self._cache_name(spec.profile))
+        helper = self.helper
+        helper.own(spec.worktree.parent, [spec.worktree.name])
+        helper.own(cache_dir.parent, [cache_dir.name])
+        sandbox = ExecSandbox(
+            self.config,
+            run_id=spec.run_id,
+            worktree=spec.worktree,
+            infra_image=infra,
+            exec_image=exec_image,
+            cache_dir=cache_dir,
+        )
+        try:
+            sandbox.start()
+        except BaseException:
+            sandbox.close()
+            raise
+        return sandbox
 
     def remove(self, path: Path) -> None:
         self.helper.remove(path)

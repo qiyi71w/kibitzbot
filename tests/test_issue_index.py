@@ -18,11 +18,11 @@ from conftest import APP_ID, TARGET, Env, profile_yaml, write_config
 from kibitzbot.cli import main
 from kibitzbot.context import RunContext
 from kibitzbot.github import GitHubApp, GitHubError
-from kibitzbot.index.query import OUTPUT_BUDGET, IssueIndex, index_tools
+from kibitzbot.index.query import IssueIndex, index_tools
 from kibitzbot.index.store import IndexStore
 from kibitzbot.index.sync import IndexSync
 from kibitzbot.issue import Issue
-from kibitzbot.runtime.mcp import McpServer
+from kibitzbot.runtime.mcp import RESPONSE_CAP, McpServer
 from kibitzbot.runtime.phase_runner import classification_prompt
 from kibitzbot.service import ProjectRegistry
 from kibitzbot.testing.fake_github import DEFAULT_LABELS, serve_http
@@ -310,11 +310,13 @@ class Tools:
         return reply["result"]
 
     def json(self, name: str, **arguments: Any) -> dict[str, Any]:
+        """A successful reply, which must fit the server's cap without being cut."""
         result = self.call(name, **arguments)
         assert result["isError"] is False
         text = result["content"][0]["text"]
-        assert len(text) <= OUTPUT_BUDGET
-        return json.loads(text)
+        structured = json.dumps(result.get("structuredContent", ""), ensure_ascii=False)
+        assert len(text.encode()) + len(structured.encode()) <= RESPONSE_CAP
+        return json.loads(text)  # a reply the server had to cut is no longer JSON
 
     def thread(self, number: int) -> dict[str, Any]:
         """Every page of a thread, put back together: header fields, ``body`` and
@@ -705,20 +707,46 @@ def test_prompt_candidates_stay_within_the_budget(env: Env, index) -> None:
             TARGET,
             _issue(
                 n,
-                "SGF crash " * 40,
-                "SGF comments crash loader " * 200,
+                "SGF 棋谱崩溃 " * 40,
+                "打开带评论的 SGF 时加载器崩溃 " * 200,
                 "2026-03-01T00:00:00Z",
                 "2026-03-01T00:00:00Z",
             ),
             [],
-            _node("SGF comments crash loader " * 200),
+            _node("打开带评论的 SGF 时加载器崩溃 " * 200),
         )
         sync.refresh(TARGET, n)
 
     text = issue_index.duplicate_candidates(_replay(), TARGET_ISSUE)
 
-    assert len(text) <= OUTPUT_BUDGET
+    assert len(text.encode()) <= RESPONSE_CAP
     assert text.count("\n- #") + text.startswith("- #") == 5
+
+
+def test_a_header_with_long_lists_shows_fewer_items_instead_of_overflowing(env: Env, index) -> None:
+    sync, issue_index = index
+    labels = tuple(f"标签{n} " + "很长的分类名称" * 12 for n in range(20))
+    env.github.put_item(
+        TARGET,
+        _issue(
+            70,
+            "标题" * 200,
+            "正文",
+            "2026-03-01T00:00:00Z",
+            "2026-03-01T00:00:00Z",
+            labels=labels,
+        ),
+        [],
+        _node("正文"),
+    )
+    sync.refresh(TARGET, 70)
+    fetch = {t.name: t for t in index_tools(issue_index.cut(TARGET, None))}["fetch_issue_thread"]
+
+    reply = fetch.call({"number": 70})
+
+    assert len(reply.text.encode()) <= RESPONSE_CAP
+    header = json.loads(reply.text)["header"]
+    assert len(header["labels"]) + header["labels_not_shown"] == len(labels)
 
 
 def test_reads_pause_while_a_rate_limit_budget_is_below_the_floor(env: Env) -> None:

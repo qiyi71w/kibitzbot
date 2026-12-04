@@ -54,9 +54,9 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
 任一阶段失败 ─▶ failed，或者回到 queued（auth_failed、quota_exhausted，或失败后重读额度发现某个池为 0）
 ```
 
-- Reproduction 续接 Classification 的会话。
+- Reproduction 续接 Classification 的会话，只在 profile 声明了可执行平台时进入。agent 判断这个 issue 只会出现在别的平台上时，结论是 `platform_unavailable`，必须写明 `required_platform` 和 `static_findings`；`needs_info` 必须列出 `missing_info`。缺这些字段的 Verdict 按 `schema_invalid` 处理（`kibitzbot.verdict.outcome_problems`）。
 - **profile 没有可执行平台**（v1 只有 `linux` 可以执行）而 Classification 认为需要复现时，不进入 Reproduction：所需平台取 profile 声明的平台，静态内容取 Classification 的 `static_findings` 和 `code_refs`。只有 Phase runner 交来的静态证据核对（`audit`）为 `passed` 时才出 `platform_unavailable` 报告；否则 issue 进入 `failed`，不产生任何写操作。
-- **复现核查不通过**时，Verdict 已降级为 `not_reproduced`，照常出报告，核查结论记录在运行记录里。
+- **复现核查不通过**时，Verdict 已降级为 `not_reproduced`，照常出报告（不列命令），核查结论记录在运行记录里。核查规则见[复现核查](#复现核查)。
 - **阶段失败**只看 `PhaseOutcome.error_kind`。失败的运行不产生任何写操作或 Draft：
   - `auth_failed`、`quota_exhausted`：事件不终结，运行回到队列，issue 回到 `queued`，会话保留，下次从未完成的阶段继续；同时队列暂停，直到重新登录或额度重置；
   - 其他错误（超时、Soft denial、schema 不符、运行环境错误等）：先立即重读一次额度。某个池为 0（或读额度时提示登录）时按上一条处理，因为额度耗尽时 agy 的错误文本未知，判断不依赖文本；否则 issue 进入 `failed`，失败原因记录下来，可以用 `kibitz retry` 重跑。判定点是 `kibitzbot.workflow.failure_disposition`。
@@ -76,8 +76,8 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
 
 1. 从 `RunContext.source` 建出本次的 worktree：一个自包含的 clone（独立对象库，不配置 remote），以分离 HEAD 检出 `RunContext.commit`。git 不读宿主的全局和系统配置，宿主上配置的过滤器和 hook 不作用于仓库内容。live 运行的 source 是 clone 池里的仓库；Replay 的 source 是调用方准备的受限 clone（只含该提交及其祖先，没有 remote）。
 2. 启动下面的容器和网络，Orchestrator 里起本次运行的 MCP 服务。
-3. 经 `AgyHarness` 跑一个 `agy -p` 进程，做该阶段的证据核查，写运行记录。
-4. 不论成败，删除容器、网络、worktree、HOME 和构建产物。
+3. 经 `AgyHarness` 跑一个 `agy -p` 进程，做该阶段的证据核查，写运行记录。Replay 的 Reproduction 在这些容器关闭后，还要在新的 worktree 和新的 Exec container 里重跑声称的命令（见[复现核查](#复现核查)）。
+4. 不论成败，删除容器、网络、worktree（包括重跑用的）、HOME 和构建产物。
 
 ```text
 Harness 网络（internal）                        Exec 网络（internal）
@@ -107,9 +107,10 @@ Harness 网络（internal）                        Exec 网络（internal）
 - **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs。没有凭据、没有 Harness 的 HOME。
 - **MCP 服务**在 Orchestrator 进程里运行，监听本次运行目录下的 Unix socket；Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
-- **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒），stdout 和 stderr 各自有长度上限，超出时保留开头和结尾，中间注明省略的字节数。
+- **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
+- **返回给 agent 的输出有上限，执行记录完整保存**：MCP 服务对每个工具返回给 agent 的结果统一设上限，按 UTF-8 计 4000 字节；超出时只返回开头和结尾，中间注明省略的字节数，`structuredContent` 放不下时不返回。返回的内容从工具自己保存的文本（对 `exec_command` 就是执行记录里的那份）截取，agent 看到的每一行都在执行记录里，复现核查因此不受影响。原因：agy 1.5.23 会把过长的工具结果换成预览，再让 agent 去读 agy HOME 里的完整输出文件，而 settings 禁止读那个目录，这次读取会让整个阶段按 Soft denial 作废。实测约 6.6 KB 的结果原样到达、约 16 KB 的被换成预览；agy 按字符、字节还是 token 计数未确认，4000 字节在多字节文字下也留有余量。
 - **执行记录**：每条命令写一条 `{command, cwd, exit_code, timed_out, stdout, stderr, duration, started_at}`，超时的命令 `exit_code` 为空。记录由 Orchestrator 写，不在 Exec container 里，命令改不了它；它是复现核查的权威依据。
-- **issue 索引查询工具**：同一个 MCP 服务还提供只读的 `search_issues` 和 `fetch_issue_thread`（`DockerBackend(run_tools=...)` 按运行注入），数据只来自本地索引，工具不持有 GitHub 凭据，见 [issue 索引](#issue-索引)。
+- **issue 索引查询工具**：同一个 MCP 服务还提供只读的 `search_issues` 和 `fetch_issue_thread`（`DockerBackend(run_tools=...)` 按运行注入），数据只来自本地索引，工具不持有 GitHub 凭据。它们自己分页，每次返回连同 `structuredContent` 都在上述 4000 字节以内，不靠服务的截断，见 [issue 索引](#issue-索引)。
 
 ### 阶段失败与证据核查
 
@@ -117,9 +118,18 @@ Harness 网络（internal）                        Exec 网络（internal）
 - Soft denial 判定在四条依据之外还有两条：任何运行出现子代理步骤（`step_type=subagent`），或者 Replay 运行出现 `search_web` 步骤，该阶段都按 `soft_denied` 作废。第 4 条“命令类步骤 `DONE` 但没有 output”同样适用于 MCP 执行工具（`mcp_<server>_exec_command`）。live 运行的 `search_web` 查询记进运行记录。
 - **静态证据核查**：profile 没有可执行的平台、Classification 又认为需要复现时，runner 在删除 worktree 之前核对：`static_findings` 不为空、`code_refs` 至少一条；每条 `code_refs` 指向 worktree 里存在的文件；这些文件在本阶段被 Harness 的 `read_file` 成功读过，或者在执行记录的某条命令里出现过。结论写进 `PhaseOutcome.audit`。
 
+### 复现核查
+
+Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和 `not_reproduced` 两种结论都要核对；`platform_unavailable` 和 `needs_info` 不依赖命令，不做这项核对。
+
+1. **对照执行记录**（live 和 Replay 都做）：Verdict 里的每条命令，都要在本阶段的 MCP 执行记录里找到命令字符串相同的一条，退出码相同，`output_excerpt` 的每个非空行都出现在那条记录的 stdout 或 stderr 里。同一条命令跑过多次时，有一次符合即可。`reproduced` 还要求至少列出一条命令、至少有一行摘录：只看退出码分不清环境错误和目标断言失败（例如 X11 报错和断言失败都是 exit 1）。没有执行记录就不可能得出 `reproduced`。
+2. **重跑**（只在 Replay 的 `reproduced` 结论上做，第一步通过之后）：本次运行的容器关闭后，把 agent 对 worktree 的改动（新建的测试、小程序等，`.gitignore` 忽略的构建产物不算）取成补丁，存进运行记录（`workspace.patch`）；再从同一个 `RunContext.source` 新建一个干净的 worktree，检出同一个提交，应用补丁，新开一个 Exec container（没有 Harness），按 Verdict 列出的顺序、在执行记录里的工作目录下重跑这些命令，超时取执行工具的上限。每条命令的退出码和摘录行都要和声称的一致。重跑结果写进运行记录（`rerun.jsonl`）。补丁只用于这次重跑，不推送，也不提交到目标仓库。
+
+任一步不通过（包括重跑本身没能启动），`audit` 为 `failed`，Verdict 的 `outcome` 降级为 `not_reproduced`，`error_kind` 保持为空：这不算阶段失败。不通过的原因和降级记在运行摘要（`run.json` 的 `audit_problems`、`downgraded`）里。
+
 ### 清理与持久数据
 
-- 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要）另存，agy 日志含账号邮箱，只留本地。
+- 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要，Replay 重跑时还有 agent 的工作区补丁和重跑记录）另存，agy 日志含账号邮箱，只留本地。
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
 - 镜像按周期清理（默认每天一次）：kibitzbot 标记的镜像里，标签不是当前定义的（旧版本）和悬空的层被删除。
 
@@ -165,7 +175,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 
 ### 输出大小
 
-agy 会截断过长的工具输出，所以工具的每次返回和提示词候选都不超过 4000 字符。`search_issues` 最多返回 10 条；`fetch_issue_thread` 分页：第 1 页是标题、状态、标签和关联，后面依次是正文和评论，过长的文字分成几段，每页写明总页数、之后还有多少条评论和下一页怎么取。
+两个查询工具的每次返回都在 MCP 服务的上限（UTF-8 4000 字节）以内，不靠服务截断：返回只有 JSON 文本、不带 `structuredContent`。`search_issues` 最多返回 10 条，放不下的不返回；`fetch_issue_thread` 分页：第 1 页是标题、状态、标签和关联（列表太长时少列几项，并写明没列出的条数），后面依次是正文和评论，过长的文字分成几段，每页写明总页数、之后还有多少条评论和下一页怎么取。提示词里的重复候选也不超过 4000 字节，每个候选分得同样的篇幅，正文摘录按篇幅缩短。
 
 ## 写操作与 Draft
 

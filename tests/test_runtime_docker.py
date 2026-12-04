@@ -7,6 +7,7 @@ daemon's base image ``python:3.12-slim``.
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import subprocess
@@ -19,14 +20,14 @@ import pytest
 from kibitzbot.context import RunContext
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
 from kibitzbot.issue import Issue
-from kibitzbot.phases import Phase
+from kibitzbot.phases import AuditStatus, Phase
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.runner import SessionRef
 from kibitzbot.runtime.docker import Docker
 from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig, session_key
 from kibitzbot.runtime.execution import read_records
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner
-from kibitzbot.verdict import Primary
+from kibitzbot.verdict import Primary, ReproductionOutcome
 
 pytestmark = [
     pytest.mark.docker,
@@ -128,3 +129,43 @@ def test_runs_persist_credential_and_conversation_and_record_commands(
     assert second.result.conversation_id == conversation
     assert second.result.cumulative.num_turns == 2
     assert second.result.usage_delta.num_turns == 1
+
+
+def test_replay_reproduction_reruns_the_claim_in_a_new_exec_container(
+    tmp_path: Path, backend: FakeHarnessBackend, source: tuple[Path, str]
+) -> None:
+    repo, commit = source
+    (tmp_path / "token").write_bytes(b"synthetic-credential\n")
+    (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
+    backend.credentials.install(tmp_path / "token", tmp_path / "scope")
+    runner = ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+    )
+    ctx = RunContext.replay(PROFILE.repo, commit, datetime.now(UTC), repo)
+    first = runner.run(ctx, ISSUE, Phase.CLASSIFICATION, PROFILE, SessionRef())
+    assert first.error_kind is None, first
+
+    outcome = runner.run(
+        ctx,
+        ISSUE,
+        Phase.REPRODUCTION,
+        PROFILE,
+        SessionRef(first.result.conversation_id, first.result.cumulative),
+    )
+
+    assert outcome.error_kind is None, outcome
+    assert outcome.audit is AuditStatus.PASSED
+    assert outcome.result.verdict.outcome is ReproductionOutcome.REPRODUCED
+    assert outcome.result.conversation_id == first.result.conversation_id
+    record_dir = Path(outcome.exec_log_ref or "").parent
+    summary = json.loads((record_dir / "run.json").read_text())
+    assert (summary["audit_first_step"], summary["audit"]) == ("passed", "passed")
+    # The scratch test the agent wrote as the container user made it into the patch.
+    assert b"+++ b/test_mean.py" in (record_dir / "workspace.patch").read_bytes()
+    [rerun] = [json.loads(line) for line in (record_dir / "rerun.jsonl").read_text().splitlines()]
+    assert rerun["exit_code"] == 1
+    assert "AssertionError: 6.0" in rerun["stderr"]
+    assert list(backend.layout.runs.iterdir()) == []

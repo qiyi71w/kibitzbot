@@ -55,6 +55,7 @@ from kibitzbot.verdict import (
     ReproductionOutcome,
     ReproductionVerdict,
     Verdict,
+    outcome_problems,
     parse_verdict,
     schema_for,
     validation_errors,
@@ -409,7 +410,9 @@ _VERDICT_TYPES: dict[Phase, type] = {
 
 
 def _schema_problems(phase: Phase, verdict: Verdict | None) -> list[str]:
-    """Why the Verdict is unusable for ``phase``: wrong type or schema violations."""
+    """Why the Verdict is unusable for ``phase``: wrong type, schema violations or fields
+    its outcome needs left empty."""
     if not isinstance(verdict, _VERDICT_TYPES[phase]):
         return [f"{type(verdict).__name__} is not a {phase.value} Verdict"]
-    return validation_errors(schema_for(phase), _as_json(cast(Verdict, verdict)))
+    data = _as_json(cast(Verdict, verdict))
+    return validation_errors(schema_for(phase), data) or outcome_problems(phase, data)

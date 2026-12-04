@@ -21,7 +21,7 @@ from kibitzbot.index.records import WITHHELD, ItemView, reconstruct
 from kibitzbot.index.search import Hit, rank
 from kibitzbot.index.store import IndexStore
 from kibitzbot.issue import Issue
-from kibitzbot.runtime.mcp import McpTool, ToolResult
+from kibitzbot.runtime.mcp import RESPONSE_CAP, McpTool, ToolResult
 
 if TYPE_CHECKING:
     from kibitzbot.runtime.phase_runner import RunSpec
@@ -30,13 +30,14 @@ SEARCH_TOOL = "search_issues"
 THREAD_TOOL = "fetch_issue_thread"
 MAX_RESULTS = 10
 CANDIDATES = 5
-OUTPUT_BUDGET = 4000
-"""Most characters in one tool reply or in the prompt's candidate list. agy cuts tool output
-beyond about 10k characters (and the agent then trips the HOME read deny), and the MCP
-server caps replies at a lower bound by cutting their middle; long threads are paged
-instead."""
+OUTPUT_BUDGET = RESPONSE_CAP
+"""Most UTF-8 bytes in one tool reply or in the prompt's candidate list: the MCP server's
+cap on a tool result (see ``kibitzbot.runtime.mcp.RESPONSE_CAP``). Replies carry no
+``structuredContent``, so the text is the whole result; long threads are paged so the
+server never has to cut a reply."""
 _PIECE = 1200
-"""Longest slice of one text in a thread page; longer texts continue on the next entries."""
+"""Most UTF-8 bytes of one slice of a text in a thread page, as written in the reply's JSON
+(escapes included); longer texts continue on the next entries."""
 _TITLE = 120
 _SNIPPET = 300
 _LIST = 10
@@ -128,6 +129,24 @@ def _dump(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
+def _size(text: str) -> int:
+    return len(text.encode())
+
+
+def _slices(text: str) -> list[str]:
+    """``text`` cut on character boundaries into slices of at most ``_PIECE`` bytes of
+    JSON."""
+    pieces, start, used = [], 0, 0
+    for i, ch in enumerate(text):
+        width = _size(_dump(ch)) - 2
+        if used + width > _PIECE:
+            pieces.append(text[start:i])
+            start, used = i, 0
+        used += width
+    pieces.append(text[start:])
+    return pieces
+
+
 def summary_line(view: ItemView) -> str:
     labels = f"; labels: {', '.join(view.labels[:_LIST])}" if view.labels else ""
     return (
@@ -136,14 +155,15 @@ def summary_line(view: ItemView) -> str:
     )
 
 
-def _capped(items: list[Any], key: str) -> dict[str, Any]:
-    data: dict[str, Any] = {key: items[:_LIST]}
-    if len(items) > _LIST:
-        data[f"{key}_not_shown"] = len(items) - _LIST
+def _capped(items: list[Any], key: str, limit: int = _LIST) -> dict[str, Any]:
+    data: dict[str, Any] = {key: items[:limit]}
+    if len(items) > limit:
+        data[f"{key}_not_shown"] = len(items) - limit
     return data
 
 
-def _header(view: ItemView) -> dict[str, Any]:
+def _header(view: ItemView, limit: int = _LIST) -> dict[str, Any]:
+    """The thread's header; ``limit`` caps each of its lists."""
     data: dict[str, Any] = {
         "kind": "pull_request" if view.is_pull_request else "issue",
         "title": _one_line(view.title, 300),
@@ -152,7 +172,7 @@ def _header(view: ItemView) -> dict[str, Any]:
         "state": view.state,
         "state_reason": view.state_reason,
         "closed_at": _iso(view.closed_at),
-        **_capped(list(view.labels), "labels"),
+        **_capped(list(view.labels), "labels", limit),
         **_capped(
             [
                 {
@@ -165,9 +185,10 @@ def _header(view: ItemView) -> dict[str, Any]:
                 for p in view.linked_pull_requests
             ],
             "linked_pull_requests",
+            limit,
         ),
         "closed_by_commit": view.closed_by_commit or None,
-        **_capped(list(view.referencing_commits), "referencing_commits"),
+        **_capped(list(view.referencing_commits), "referencing_commits", limit),
     }
     if view.is_pull_request:
         data["merged_at"] = _iso(view.merged_at)
@@ -180,7 +201,7 @@ def _text_entries(base: dict[str, Any], text: str | None) -> list[dict[str, Any]
     """One entry per slice of ``text``; a withheld text is one entry saying so."""
     if text is None:
         return [{**base, "withheld": WITHHELD}]
-    pieces = [text[i : i + _PIECE] for i in range(0, len(text), _PIECE)] or [""]
+    pieces = _slices(text)
     if len(pieces) == 1:
         return [{**base, "text": pieces[0]}]
     return [
@@ -190,8 +211,9 @@ def _text_entries(base: dict[str, Any], text: str | None) -> list[dict[str, Any]
 
 
 def thread_pages(view: ItemView) -> list[dict[str, Any]]:
-    """The thread as pages of at most ``OUTPUT_BUDGET`` characters (as JSON): the first
-    page has the header; then the body and the comments in order, long texts in slices."""
+    """The thread as pages of at most ``OUTPUT_BUDGET`` bytes (as JSON): the first page has
+    the header; then the body and the comments in order, long texts in slices. A header
+    whose lists would not fit shows fewer of each and says how many are not shown."""
     entries = _text_entries({"part": "body"}, view.body)
     for n, c in enumerate(view.comments, start=1):
         base = {
@@ -210,11 +232,20 @@ def thread_pages(view: ItemView) -> list[dict[str, Any]]:
         "comments_after_this_page": len(view.comments),
         "next": f"call {THREAD_TOOL} with number={view.number} and page=000",
     }
-    pages: list[dict[str, Any]] = [{"header": _header(view), "entries": []}]
+    headers = [_header(view, limit) for limit in (_LIST, 5, 2)]
+    header = next(
+        (
+            h
+            for h in headers
+            if _size(_dump({**envelope, "header": h, "entries": []})) <= OUTPUT_BUDGET
+        ),
+        _header(view, 0),
+    )
+    pages: list[dict[str, Any]] = [{"header": header, "entries": []}]
     for entry in entries:
         page = pages[-1]
         grown = {**envelope, **page, "entries": [*page["entries"], entry]}
-        if len(_dump(grown)) > OUTPUT_BUDGET and (page["entries"] or "header" in page):
+        if _size(_dump(grown)) > OUTPUT_BUDGET and (page["entries"] or "header" in page):
             pages.append({"entries": [entry]})
         else:
             page["entries"].append(entry)
@@ -245,7 +276,7 @@ def thread_pages(view: ItemView) -> list[dict[str, Any]]:
 def candidates_text(cut: IndexCut, issue: Issue) -> str:
     """Duplicate candidates for ``issue``: earlier items only (a live run has no cutoff, so
     items filed after the issue are left out here as well). At most ``OUTPUT_BUDGET``
-    characters."""
+    bytes: each candidate gets an equal share, its body snippet shortened to fit."""
     hits = cut.search(
         f"{issue.title}\n{issue.body}",
         limit=CANDIDATES,
@@ -258,15 +289,19 @@ def candidates_text(cut: IndexCut, issue: Issue) -> str:
         f"\nUse `{SEARCH_TOOL}` and `{THREAD_TOOL}` of the `kibitz` MCP server to search "
         "further or read a whole thread."
     )
+    share = (OUTPUT_BUDGET - _size(footer)) // len(hits) - 1
     blocks = []
     for hit in hits:
         view = hit.view
         block = f"- {summary_line(view)}"
         if view.body is None:
             block += "\n  > (body withheld: edited after the cutoff)"
-        elif view.body.strip():
-            block += f"\n  > {_one_line(view.body, _SNIPPET)}"
-        if len("\n".join([*blocks, block])) + len(footer) > OUTPUT_BUDGET:
+        elif view.body.strip() and (room := share - _size(block) - len("\n  > ")) > _size("…"):
+            snippet = _one_line(view.body, _SNIPPET)
+            while _size(snippet) > room:  # strictly shorter each time, and "…" fits
+                snippet = snippet[: max(len(snippet) * room // _size(snippet) - 1, 0)] + "…"
+            block += f"\n  > {snippet}"
+        if _size("\n".join([*blocks, block])) + _size(footer) > OUTPUT_BUDGET:
             break
         blocks.append(block)
     return "\n".join([*blocks, footer])
@@ -292,7 +327,7 @@ def _positive(value: Any) -> bool:
 
 def index_tools(cut: IndexCut) -> list[McpTool]:
     """``search_issues`` and ``fetch_issue_thread`` over ``cut``. Replies are JSON text of
-    at most ``OUTPUT_BUDGET`` characters."""
+    at most ``OUTPUT_BUDGET`` bytes."""
 
     def search(arguments: Mapping[str, Any]) -> ToolResult:
         if (error := _unexpected(arguments, ("query", "state", "limit"))) is not None:
@@ -318,7 +353,7 @@ def index_tools(cut: IndexCut) -> list[McpTool]:
                 "created_at": _iso(view.created_at),
                 "labels": list(view.labels[:_LIST]),
             }
-            if len(_dump({**reply, "results": [*reply["results"], result]})) > OUTPUT_BUDGET:
+            if _size(_dump({**reply, "results": [*reply["results"], result]})) > OUTPUT_BUDGET:
                 break
             reply["results"].append(result)
         return ToolResult(_dump(reply))

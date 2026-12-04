@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, cast
 
-from kibitzbot.runtime.mcp import Journal, McpTool, ToolResult
+from kibitzbot.runtime.mcp import RESPONSE_CAP, Journal, McpTool, ToolResult
 from kibitzbot.runtime.settings import WORKDIR
 
 EXEC_TOOL = "exec_command"
@@ -113,7 +113,8 @@ def exec_command_tool(runner: CommandRunner, record: Path, limits: ExecLimits) -
             "Run a shell command (bash -c) in the repository checkout inside the isolated "
             "execution container and return its exit code, stdout and stderr. This is the only "
             "way to run commands. The container has no network access except package "
-            f"repositories. Output beyond {limits.output_cap} bytes per stream is shortened."
+            f"repositories. Output longer than {RESPONSE_CAP} bytes is shown cut to its "
+            "beginning and end; rerun with a filter (grep, tail) to see other parts."
         ),
         input_schema={
             "type": "object",

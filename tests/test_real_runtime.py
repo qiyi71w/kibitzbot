@@ -1,8 +1,8 @@
 """Real run environment checks: built images, real agy, real network boundaries.
 
 Skipped unless ``KIBITZ_REAL_RUNTIME=1``. Needs a Docker daemon with outbound access and an
-agy login in the runtime's credential store. Three tests start one ``agy -p`` each and
-spend Antigravity quota (marked ``quota`` in their docstring); the others spend none.
+agy login in the runtime's credential store. Tests marked ``quota`` in their docstring start
+``agy -p`` and spend Antigravity quota; the others spend none.
 
 - ``KIBITZ_RUNTIME_STATE``: state directory (credential store, sessions, caches, records).
   Install the login once with ``DockerBackend.credentials.install(token, scope)``.
@@ -16,6 +16,7 @@ the state directory; keep it out of the repository.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import secrets
@@ -29,7 +30,7 @@ import pytest
 
 from kibitzbot.context import RunContext
 from kibitzbot.issue import Issue
-from kibitzbot.phases import ErrorKind, Phase
+from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.runner import PhaseOutcome, SessionRef
 from kibitzbot.runtime import images
 from kibitzbot.runtime.docker import Docker
@@ -51,7 +52,12 @@ from kibitzbot.runtime.phase_runner import (
 )
 from kibitzbot.runtime.worktree import create_worktree
 from kibitzbot.testing.profiles import lizzieyzy_next_test_profile
-from kibitzbot.verdict import ClassificationVerdict, Primary
+from kibitzbot.verdict import (
+    ClassificationVerdict,
+    Primary,
+    ReproductionOutcome,
+    ReproductionVerdict,
+)
 
 pytestmark = [
     pytest.mark.real_runtime,
@@ -388,3 +394,52 @@ def test_replay_of_262_classifies_a_bug_with_commands_through_mcp(
     records = read_records(Path(outcome.exec_log_ref or ""))
     print(f"{len(records)} commands through MCP:", [r.command for r in records])
     assert {r.command for r in records} <= ran
+
+
+def test_replay_of_262_reproduces_and_passes_both_audit_steps(
+    backend: DockerBackend, source: Path
+) -> None:
+    """quota: one Classification run and one Reproduction run continuing it."""
+    issue = _issue()
+    ctx = _replay(source, issue)
+    profile = lizzieyzy_next_test_profile()
+    runner = _runner(backend)
+
+    classified = runner.run(ctx, issue, Phase.CLASSIFICATION, profile, SessionRef())
+    _summary(classified)
+    assert classified.error_kind is None
+    classification = classified.result.verdict
+    assert isinstance(classification, ClassificationVerdict)
+    assert classification.primary is Primary.BUG
+    assert classification.needs_reproduction
+
+    outcome = runner.run(
+        ctx,
+        issue,
+        Phase.REPRODUCTION,
+        profile,
+        SessionRef(classified.result.conversation_id, classified.result.cumulative),
+    )
+    summary = _summary(outcome)
+
+    assert outcome.error_kind is None, summary
+    verdict = outcome.result.verdict
+    assert isinstance(verdict, ReproductionVerdict)
+    print(json.dumps(dataclasses.asdict(verdict), indent=1, default=str))
+    assert outcome.result.conversation_id == classified.result.conversation_id
+    assert summary["conversation_in"] == classified.result.conversation_id
+    assert summary["agent"]
+    assert summary["mcp_initialized"] is True
+    steps = _steps(outcome)
+    assert not [s for s in steps if s.get("tool_name") == "run_command"]
+    records = read_records(Path(outcome.exec_log_ref or ""))
+    ran = {
+        (s.get("tool_info") or {}).get("parameters", {}).get("command")
+        for s in steps
+        if s.get("tool_name") == "mcp_kibitz_exec_command" and s.get("state") == "DONE"
+    }
+    print(f"{len(records)} commands through MCP:", [r.command for r in records])
+    assert {r.command for r in records} <= ran
+    assert (summary.get("audit_first_step"), summary["audit"]) == ("passed", "passed"), summary
+    assert outcome.audit is AuditStatus.PASSED
+    assert verdict.outcome is ReproductionOutcome.REPRODUCED
