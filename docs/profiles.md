@@ -153,6 +153,14 @@ docker build profiles/images/<镜像名>
 
 启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay，全部通过才算冒烟通过。Replay 在指定的历史提交上重跑分诊，在标签空间里比较 bot 按 `label_map` 会打的标签和 issue 实际带的标签，并对照 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像。
 
+```bash
+sudo systemctl stop kibitz.service      # 冒烟期间先停服务
+kibitz replay run <owner/name> <number> <number> <number> <number> <number>
+kibitz replay report <owner/name>
+```
+
+冒烟要在服务停着的时候跑：`kibitz serve` 只在启动时加载 profile，运行期间又占着运行锁，这时 `replay run` 只把任务排进队列，交给不认识这个 profile 的服务去跑，任务会失败。服务停着时，`replay run` 自己跑完队列；profile 已经在 `profiles_dir` 里，冒烟通过之前不要启动服务。冒烟没通过、又要恢复其他项目的处理时，先把这个 profile 移出 `profiles_dir` 再启动服务。命令的细节见[开发与测试](development.md#replay)。
+
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。

@@ -5,7 +5,8 @@
 # ([port] in kibitz.toml, default 8787).
 #
 # First install only the port-80 server (the certificate does not exist yet), test, reload,
-# obtain the certificate with the webroot, then install the whole file, test and reload.
+# obtain the certificate with the webroot, copy it to <cert-dir> (run the certbot deploy hook
+# once by hand), then install the whole file, test and reload.
 
 server {
     listen 80;

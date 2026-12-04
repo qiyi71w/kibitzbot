@@ -4,7 +4,8 @@
 # /etc/letsencrypt/renewal-hooks/deploy/<name>.sh (root, 0755). Replace <webhook-domain>,
 # <cert-dir> (host path of the site's certificate directory), <test-command> and
 # <reload-command> (for a containerized openresty: docker exec <container> openresty -t /
-# openresty -s reload).
+# openresty -s reload). certbot runs it after renewals only: after the first issuance run it
+# once by hand, RENEWED_LINEAGE=/etc/letsencrypt/live/<webhook-domain> <this hook>.
 set -eu
 [ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/<webhook-domain> ] || exit 0
 install -d -m 755 <cert-dir>
