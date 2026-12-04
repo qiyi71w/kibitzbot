@@ -19,11 +19,13 @@ Reads stay within the App's Issues (read) and Metadata permissions. Per item:
   When GraphQL has no record of an item or a comment, a text counts as possibly edited up
   to the item's (or comment's) ``updated_at`` and has no history, so it is withheld for any
   earlier cutoff; so is a text whose edit history cannot be read to its end. An item whose
-  first GraphQL query fails (errors and no data), or whose close and link events cannot be
-  read to the end, is not stored: the fetch fails and the item is fetched again later.
+  first GraphQL query reports errors and lacks its close and link events (the item, its
+  repository or its timeline nulled), or whose close and link events cannot be read to the
+  end, is not stored: the fetch fails and the item is fetched again later.
 
 An App without the Pull requests permission does not see pull requests in the issues
-listing, so reconciliation fetches the numbers the listing skips one by one.
+listing, so reconciliation fetches the numbers the listing skips one by one, and past its
+last number up to one that does not exist (or ``TAIL_PROBE_FAILURES`` failures in a row).
 
 Each record carries the time its REST data was read. A record never replaces one read
 later (or one with a later ``updated_at``), so a reconciliation working from an older
@@ -60,6 +62,12 @@ log = logging.getLogger(__name__)
 
 RECONCILE_MARGIN = timedelta(minutes=10)
 """Incremental reconciliation re-reads items updated this long before the last one began."""
+TAIL_PROBE_FAILURES = 5
+"""Reconciliation probes the numbers past the listing (pull requests it does not show) up
+to the first that does not exist, or until this many in a row fail. One item that keeps
+failing (marked, like every failure) then does not hide the ones after it, while a lost
+connection costs a handful of failed requests and marks rather than an endless probe; the
+numbers past the run are probed again at the next reconciliation."""
 
 
 class IndexReader(RepoReader, Protocol):
@@ -225,37 +233,37 @@ def _thread(reader: IndexReader, repo: str, number: int) -> _Thread | None:
     owner, name = repo.split("/", 1)
     item_variables = {"owner": owner, "name": name, "number": number}
 
-    def query(
-        text: str, variables: Mapping[str, Any], *, required: bool = False
-    ) -> Mapping[str, Any]:
-        response = reader.graphql(repo, text, variables)
-        if not response:
-            return {}
-        if response.get("errors"):
-            log.warning("%s#%s: GraphQL errors: %s", repo, number, response["errors"])
-            if required and not response.get("data"):
-                raise GitHubError(
-                    f"{repo}#{number}: GraphQL answered with errors and no data; "
-                    "the item is fetched again later"
-                )
-        return response.get("data") or {}
+    def query(text: str, variables: Mapping[str, Any]) -> tuple[Mapping[str, Any], bool]:
+        """The response's data and whether it reported errors."""
+        response = reader.graphql(repo, text, variables) or {}
+        errors = response.get("errors")
+        if errors:
+            log.warning("%s#%s: GraphQL errors: %s", repo, number, errors)
+        return response.get("data") or {}, bool(errors)
 
-    def item(text: str, after: str | None = None, *, required: bool = False) -> Mapping[str, Any]:
+    def item(text: str, after: str | None = None) -> tuple[Mapping[str, Any], bool]:
         variables = item_variables if after is None else {**item_variables, "after": after}
-        data = query(text, variables, required=required)
-        return ((data.get("repository") or {}).get("issueOrPullRequest")) or {}
+        data, failed = query(text, variables)
+        return ((data.get("repository") or {}).get("issueOrPullRequest")) or {}, failed
 
     def item_page(text: str, field: str) -> Page:
-        return lambda after: item(text, after).get(field)
+        return lambda after: item(text, after)[0].get(field)
 
     def comment_edits_page(node_id: str | None) -> Page:
         if not node_id:
             return lambda after: None
         return lambda after: (
-            query(COMMENT_EDITS_PAGE, {"id": node_id, "after": after}).get("node") or {}
+            query(COMMENT_EDITS_PAGE, {"id": node_id, "after": after})[0].get("node") or {}
         ).get("userContentEdits")
 
-    first = item(THREAD_QUERY, required=True)
+    first, failed = item(THREAD_QUERY)
+    if failed and first.get("timelineItems") is None:
+        # GitHub nulls the nearest nullable parent of a field it fails to resolve: the
+        # item, its repository or (at most) the connection itself.
+        raise GitHubError(
+            f"{repo}#{number}: GraphQL answered with errors and without the item's close "
+            "and link events; the item is fetched again later"
+        )
     if not first:
         return None
     timeline, complete = _all_nodes(
@@ -569,9 +577,16 @@ class IndexSync:
                 fetched += 1
             elif found is False and number in known:
                 removed += 1
-        number = top + 1
-        while self._isolated(repo, number, lambda n=number: self._refresh(reader, repo, n)):
-            fetched += 1
+        number, failures = top + 1, 0
+        while failures < TAIL_PROBE_FAILURES:
+            found = self._isolated(repo, number, lambda n=number: self._refresh(reader, repo, n))
+            if found is False:
+                break
+            if found:
+                fetched += 1
+                failures = 0
+            else:
+                failures += 1
             number += 1
         self.store.set_synced(repo, started, complete=complete)
         return SyncReport(repo, complete, fetched, removed)

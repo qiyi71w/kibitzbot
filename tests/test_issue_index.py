@@ -8,17 +8,20 @@ the index is synced through the real ``IndexSync`` and read through the run's MC
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from conftest import APP_ID, DESKTOP, TARGET, Env, profile_yaml, write_config
 from kibitzbot.cli import main
 from kibitzbot.context import RunContext
 from kibitzbot.github import APP_SOURCE, GitHubApp, GitHubError
+from kibitzbot.index import sync as sync_module
 from kibitzbot.index.query import IssueIndex, index_tools
 from kibitzbot.index.store import IndexStore
 from kibitzbot.index.sync import IndexSync
@@ -724,14 +727,27 @@ def test_history_graphql_cannot_page_through_is_withheld_or_not_indexed(env: Env
     assert issue_index.view(TARGET, 80, None) is None
 
 
-def test_a_failed_first_thread_query_keeps_the_stored_item_and_its_mark(env: Env, index) -> None:
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"graphql_unavailable": {"Thread"}},
+        {"graphql_nulled": {"Thread": "repository"}},
+        {"graphql_nulled": {"Thread": "issueOrPullRequest"}},
+        {"graphql_nulled": {"Thread": "timelineItems"}},
+    ],
+    ids=["no-data", "repository-nulled", "item-nulled", "timeline-nulled"],
+)
+def test_a_failed_first_thread_query_keeps_the_stored_item_and_its_mark(
+    env: Env, index, failure: dict[str, Any]
+) -> None:
     sync, issue_index = index
     _closed_long_ago_thread(env)
     sync.refresh(TARGET, 80)
 
     env.clock.advance(timedelta(minutes=1))
     sync.mark(TARGET, 80)
-    env.github.graphql_unavailable = {"Thread"}
+    for name, value in failure.items():
+        setattr(env.github, name, value)
     sync.refresh_marked()
 
     view = issue_index.view(TARGET, 80, AS_OF)
@@ -741,6 +757,7 @@ def test_a_failed_first_thread_query_keeps_the_stored_item_and_its_mark(env: Env
     assert sync.store.marked() == [(TARGET, 80)]
 
     env.github.graphql_unavailable = set()
+    env.github.graphql_nulled = {}
     env.clock.advance(timedelta(minutes=1))
     sync.refresh_marked()
     assert sync.store.marked() == []
@@ -784,6 +801,85 @@ def test_an_item_that_keeps_failing_does_not_stop_reconciliation(env: Env, index
     assert renamed is not None
     assert renamed.title == "Renamed"
     assert sync.store.marked() == [(TARGET, 80)]
+
+
+def _tail_pull_requests(env: Env) -> None:
+    """Past the listing's last number (22): pull request 23, whose later timeline page
+    keeps failing, and pull request 24; 25 does not exist."""
+    env.github.graphql_page_size = 2
+    changed = "2026-12-01T12:30:00Z"
+    links = [
+        {
+            "__typename": "ConnectedEvent",
+            "createdAt": changed,
+            "subject": {
+                "number": n,
+                "repository": {"nameWithOwner": TARGET},
+                "mergedAt": None,
+                "closedAt": None,
+            },
+        }
+        for n in (5, 6, 20)
+    ]
+    env.github.put_item(
+        TARGET,
+        _issue(23, "Failing pull request", "a", changed, changed, pull_request=True),
+        [],
+        {**_node("a"), "timelineItems": {"nodes": links}},
+    )
+    env.github.put_item(
+        TARGET,
+        _issue(24, "Healthy pull request", "b", changed, changed, pull_request=True),
+        [],
+        _node("b"),
+    )
+    env.github.graphql_unavailable = {"ThreadTimeline"}
+
+
+def test_a_failing_tail_pull_request_does_not_hide_the_next_one(env: Env, index) -> None:
+    sync, issue_index = index
+    _tail_pull_requests(env)
+    env.clock.advance(timedelta(hours=1))
+    env.github.requests.clear()
+
+    sync.reconcile(TARGET)
+
+    assert issue_index.view(TARGET, 23, None) is None
+    healthy = issue_index.view(TARGET, 24, None)
+    assert healthy is not None
+    assert healthy.title == "Healthy pull request"
+    assert sync.store.marked() == [(TARGET, 23)]
+    probed = [p for m, p in env.github.requests if m == "GET" and p.count("/") == 5]
+    assert probed[-1] == f"/repos/{TARGET}/issues/25"  # gone: probing stops there
+
+
+class _OfflineReader:
+    """The network drops right after the issues listing: every single-item read fails."""
+
+    def __init__(self, reader: GitHubApp) -> None:
+        self._reader = reader
+        self.attempts: list[int] = []
+
+    def get(self, repo: str, path: str, params: Any = None) -> Any:
+        if m := re.fullmatch(r"/issues/(\d+)", path):
+            self.attempts.append(int(m.group(1)))
+            raise httpx.ConnectError("network is unreachable")
+        return self._reader.get(repo, path, params)
+
+    def graphql(self, repo: str, query: str, variables: Any) -> Any:
+        return self._reader.graphql(repo, query, variables)
+
+
+def test_tail_probing_stops_after_a_bounded_run_of_failures(env: Env, index) -> None:
+    sync, _ = index
+    env.clock.advance(timedelta(hours=1))
+    reader = _OfflineReader(sync.reader)
+
+    IndexSync(sync.store, reader, env.clock).reconcile(TARGET)
+
+    limit = sync_module.TAIL_PROBE_FAILURES
+    assert reader.attempts == list(range(23, 23 + limit))
+    assert sync.store.marked() == [(TARGET, n) for n in reader.attempts]
 
 
 class _InterleavedReader:

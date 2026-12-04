@@ -108,6 +108,11 @@ class FakeGitHub:
         self.graphql_unavailable: set[str] = set()
         """GraphQL operations (``Thread``, ``ThreadComments``, ``ThreadTimeline``,
         ``ThreadEdits``, ``CommentEdits``) answered with errors and no data."""
+        self.graphql_nulled: dict[str, str] = {}
+        """Per item operation (``Thread``, ``ThreadComments``...): the field GitHub nulled
+        because resolving it failed (``repository``, ``issueOrPullRequest`` or a field of
+        the item such as ``timelineItems``), answered as ``null`` along with an error while
+        the rest of the data stays."""
         self._ids = iter(range(1000, 10**9))
         self._lock = threading.Lock()
 
@@ -324,7 +329,21 @@ class FakeGitHub:
             item = {"userContentEdits": self._page(thread.get("userContentEdits"), after)}
         else:
             return _status(400)
-        return httpx.Response(200, json={"data": {"repository": {"issueOrPullRequest": item}}})
+        data: dict[str, Any] = {"repository": {"issueOrPullRequest": item}}
+        nulled = self.graphql_nulled.get(operation)
+        if nulled is None:
+            return httpx.Response(200, json={"data": data})
+        if nulled == "repository":
+            data["repository"] = None
+            path = ["repository"]
+        elif nulled == "issueOrPullRequest" or item is None:
+            data["repository"]["issueOrPullRequest"] = None
+            path = ["repository", "issueOrPullRequest"]
+        else:
+            item[nulled] = None
+            path = ["repository", "issueOrPullRequest", nulled]
+        errors = [{"message": f"resolving {nulled} failed", "path": path}]
+        return httpx.Response(200, json={"data": data, "errors": errors})
 
     def _page(
         self,
