@@ -59,7 +59,7 @@ pr_review: false
 `images/<镜像名>/` 用 `Dockerfile` 定义 Exec container 的镜像，服务第一次需要时构建，标签带定义内容的哈希，改了定义就会重新构建。镜像要满足运行环境的约定：
 
 - 提供 `bash` 和 coreutils（`sleep`、`timeout`）；
-- 以 uid 10001 运行，根文件系统只读，HOME 是可写的 `/tmp`，worktree 挂载在 `/work`，共享缓存挂载在 `/cache`；
+- 以 uid 10001 运行，根文件系统只读，HOME 是可写的 `/tmp`，worktree 挂载在 `/work`，共享缓存挂载在 `/cache`；worktree 根目录的 `.agents`、`.agent`、`_agents`、`_agent` 是只读的空目录（[ADR 0008](adr/0008-hide-workspace-customizations-from-agy.md)），构建不能依赖它们；
 - 不含任何凭据。
 
 Exec container 默认不能出网。构建需要下载依赖时，在 `egress.txt` 里每行写一个主机名（`#` 开始注释），容器经出网代理只能访问这些主机的 443 端口；镜像里的构建工具要配置走代理（例如 Maven 的 `settings.xml`，见 `images/lizzieyzy-next/`）。

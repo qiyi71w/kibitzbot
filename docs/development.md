@@ -51,7 +51,7 @@ uv run pytest
 
 ### 容器运行环境
 
-`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。还检查容器里读额度（凭据存储为空时 agy 提示登录）和 `credentials install --from-volume` 的复制。不调用模型，只需要基础镜像 `python:3.12-slim`。运行环境相关的用例各跑两种布局：服务自己的 Docker，以及服务和 rootless daemon 分属两个用户、运行区经组共享（`shared_group`）；后者只在 rootless daemon 上跑，rootful Docker 上跳过，部署时的跑法见[安装](install.md#9-隔离检查)。
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），工作区定制目录在两个容器里都是删不掉、改不了名、写不进的空挂载点（checkout 里这些路径是符号链接、文件或带内容的目录时也一样），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。还检查容器里读额度（凭据存储为空时 agy 提示登录）和 `credentials install --from-volume` 的复制。不调用模型，只需要基础镜像 `python:3.12-slim`。运行环境相关的用例各跑两种布局：服务自己的 Docker，以及服务和 rootless daemon 分属两个用户、运行区经组共享（`shared_group`）；后者只在 rootless daemon 上跑，rootful Docker 上跳过，部署时的跑法见[安装](install.md#9-隔离检查)。
 
 ## 两种 fake
 
@@ -128,7 +128,7 @@ uv run pytest -s tests/test_real_agy.py
 
 ## 真实运行环境测试
 
-`tests/test_real_runtime.py` 在本机 Docker 上用构建出的镜像、真实的 agy 和真实的出网检查运行环境，默认跳过。docstring 标了 `quota` 的用例启动 `agy -p`、消耗额度：内置命令执行被拒绝、live 运行能用 `search_web` 而没有子代理、lizzieyzy-next #262 的 Replay Classification（判为 `bug`，命令都经 MCP 执行），以及 #262 的 Classification 加续接会话的 Reproduction（两次 `agy -p`，结论 `reproduced`，两步复现核查都通过）；其余用例不调用模型：Harness 镜像的 agy 版本、安装目录权限和自动更新开关，Exec container 读不到凭据且只能访问白名单主机，Maven 经代理解析依赖，Harness container 无法访问任意主机。
+`tests/test_real_runtime.py` 在本机 Docker 上用构建出的镜像、真实的 agy 和真实的出网检查运行环境，默认跳过。docstring 标了 `quota` 的用例启动 `agy -p`、消耗额度：内置命令执行被拒绝、live 运行能用 `search_web` 而没有子代理、checkout 里的工作区定制（四个定制目录里的 hooks、stdio MCP server、rules、skills、plugins，以及运行中经 Exec 删除、改名、重写这些目录的尝试）都不会被 agy 加载而根目录的 `AGENTS.md`/`GEMINI.md` 仍然生效、lizzieyzy-next #262 的 Replay Classification（判为 `bug`，命令都经 MCP 执行），以及 #262 的 Classification 加续接会话的 Reproduction（两次 `agy -p`，结论 `reproduced`，两步复现核查都通过）；其余用例不调用模型：Harness 镜像的 agy 版本、安装目录权限和自动更新开关，Exec container 读不到凭据且只能访问白名单主机，Maven 经代理解析依赖，Harness container 无法访问任意主机。
 
 ```bash
 KIBITZ_REAL_RUNTIME=1 \

@@ -130,13 +130,14 @@ Harness 网络（internal）                        Exec 网络（internal）
 - **会话**：每个 issue 在会话存储里有自己的 `conversations/` 和 `brain/`，挂到 HOME 的对应位置，后续阶段和 Follow-up 用 `--conversation` 续接。
 - **出网**：只经代理到 `daily-cloudcode-pa.googleapis.com`、`oauth2.googleapis.com`、`www.googleapis.com`；没有外部 DNS。`NO_PROXY` 含 MCP 中继的名字，MCP 请求不经代理。
 - **生成的 settings**：固定 default 模式和 `toolPermission: request-review`；deny `command(*)`、`read_url(*)`、`execute_url(*)`、`download_url(*)` 以及读取 `~/.gemini`、`~/.config/antigravity`（读的 deny 同时禁止写）；allow 工作区 `/work` 的读写和 `mcp(kibitz/*)`。agy 启动时会改写这个文件，所以每次运行重新生成。
-- **工具集**：每次运行生成一个自定义主 agent（`--agent`），它的工具白名单就是 Harness 的全部内置工具：`finish`、`read_file`、`write_file`、`edit_file`，live 运行另加 `search_web`；MCP 工具经 `inheritMcp` 继承。内置的命令执行、子代理、网页抓取都不在工具集里，上面的 deny 规则是第二层。agent 名称每次不同，并避开目标仓库 `.agents/agents/` 里已有的名字。决策见 [ADR 0007](adr/0007-whitelist-harness-tool-set.md)。
-- 目标仓库自带的 `AGENTS.md`、`GEMINI.md` 原样保留（agy 会自动读取），提示词声明 bot 的指令优先；Project profile 的说明只放进提示词，不写进 checkout。
+- **工具集**：每次运行生成一个自定义主 agent（`--agent`），它的工具白名单就是 Harness 的全部内置工具：`finish`、`read_file`、`write_file`、`edit_file`，live 运行另加 `search_web`；MCP 工具经 `inheritMcp` 继承。内置的命令执行、子代理、网页抓取都不在工具集里，上面的 deny 规则是第二层。agent 名称每次不同。决策见 [ADR 0007](adr/0007-whitelist-harness-tool-set.md)。
+- 目标仓库只有根目录的 `AGENTS.md`、`GEMINI.md` 原样保留（agy 会自动读取），提示词声明 bot 的指令优先；Project profile 的说明只放进提示词，不写进 checkout。
+- **工作区定制**：agy 会从工作区根目录的 `.agents/`、`.agent/`、`_agents/`、`_agent/` 加载 rules、skills、agents、hooks、MCP server 和 plugins，并自己执行其中的 hooks 和 stdio MCP server。这四个目录在 Harness 和 Exec 两个容器里都挂成只读的空 tmpfs，仓库里带的、运行中写的都到不了 agy。宿主在起容器之前，先把这四个路径整理成空的真实目录：符号链接、文件和带内容的目录一律删除，不跟随链接，也不读取内容。挂载目标因此不会是符号链接，tmpfs 不会被带到容器里别的路径上。决策见 [ADR 0008](adr/0008-hide-workspace-customizations-from-agy.md)。
 
 ### Exec container 与 MCP 执行工具
 
 - **镜像**：profile 的 `exec_image` 指向 `profiles/images/` 下的一个目录时，从该目录构建（标签带定义内容的哈希），目录里的 `egress.txt` 列出 Exec container 可以经代理访问的主机；否则把它当作镜像引用直接使用，不开放任何出网。第一个镜像是 `profiles/images/lizzieyzy-next/`（Java 21、Maven、Xvfb、CJK 字体，可多架构构建），Maven 经 `egress-proxy:3128` 解析依赖，本地仓库放在共享缓存里。镜像需要提供 `bash` 和 coreutils 的 `timeout`，uid 10001 的 HOME 要可写（运行时设为 `/tmp`）。
-- **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs。没有凭据、没有 Harness 的 HOME。
+- **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs；四个工作区定制目录和 Harness 一样是只读的空挂载点（见上），容器里删不掉、改不了名、写不进。没有凭据、没有 Harness 的 HOME。
 - **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在固定的 `/tmp` 下一个只有 Orchestrator 用户可进入的目录里，`shared_group` 时改为状态目录的组、权限 0710，只有中继容器经组进入；只把放 socket 的那一层挂进中继容器；运行结束即删除。父目录固定且很短，不随状态目录或 `TMPDIR` 变化，所以两者再长，socket 地址也不会超过 `AF_UNIX` 的长度上限；万一完整路径超限，启动 MCP 服务时就明确报错）；运行记录仍写在状态目录里。Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
@@ -155,7 +156,9 @@ Harness 网络（internal）                        Exec 网络（internal）
 Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出的命令不论结论是什么都要核对；`platform_unavailable` 和 `needs_info` 不列命令时不依赖命令，不做这项核对。
 
 1. **对照执行记录**（live 和 Replay 都做）：Verdict 里的每条命令，都要在本阶段的 MCP 执行记录里找到命令字符串相同的一条，退出码相同，`output_excerpt` 的每个非空行都出现在那条记录的 stdout 或 stderr 里。同一条命令跑过多次时，有一次符合即可。`reproduced` 还要求至少列出一条命令、至少有一行摘录：只看退出码分不清环境错误和目标断言失败（例如 X11 报错和断言失败都是 exit 1）。没有执行记录就不可能得出 `reproduced`。
-2. **重跑**（只在 Replay 的 `reproduced` 结论上做，第一步通过之后）：本次运行的容器关闭后，把 agent 对 worktree 的改动（新建的测试、小程序等，`.gitignore` 忽略的构建产物不算）取成补丁，存进运行记录（`workspace.patch`）；再从同一个 `RunContext.source` 新建一个干净的 worktree，检出同一个提交，应用补丁，新开一个 Exec container（没有 Harness），按 Verdict 列出的顺序、在执行记录里的工作目录下重跑这些命令，超时取执行工具的上限。每条命令的退出码和摘录行都要和声称的一致。重跑结果写进运行记录（`rerun.jsonl`）。补丁只用于这次重跑，不推送，也不提交到目标仓库。
+2. **重跑**（只在 Replay 的 `reproduced` 结论上做，第一步通过之后）：本次运行的容器关闭后，把 agent 对 worktree 的改动（新建的测试、小程序等，`.gitignore` 忽略的构建产物和四个工作区定制目录不算）取成补丁，存进运行记录（`workspace.patch`）；再从同一个 `RunContext.source` 新建一个干净的 worktree，检出同一个提交，应用补丁，新开一个 Exec container（没有 Harness），按 Verdict 列出的顺序、在执行记录里的工作目录下重跑这些命令，超时取执行工具的上限。每条命令的退出码和摘录行都要和声称的一致。重跑结果写进运行记录（`rerun.jsonl`）。补丁只用于这次重跑，不推送，也不提交到目标仓库。
+
+   容器关闭后，worktree 连同其中的 `.git` 都只当作数据：取补丁时，git 用的是临时新建的私有仓库（自己的配置、索引和新对象，借用 `RunContext.source` 的对象），以 worktree 作工作区，并以本次运行的提交为基准。容器写进 `.git` 的过滤器驱动、fsmonitor hook 和其他配置都不会生效，worktree 里的属性文件在没有配置驱动时也不执行任何命令。应用补丁用的是宿主新建的干净 worktree，`git apply` 拒绝写进 `.git`、写到 worktree 之外或经符号链接写出去的路径。宿主读 Harness 日志目录时不跟随符号链接，也不读非普通文件。
 
 任一步不通过（包括重跑本身没能启动），`audit` 为 `failed`，Verdict 的 `outcome` 降级为 `not_reproduced`，`error_kind` 保持为空：这不算阶段失败。不通过的原因和降级记在运行摘要（`run.json` 的 `audit_problems`、`downgraded`）里。
 

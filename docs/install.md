@@ -211,7 +211,7 @@ sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml \
   --deny <主机的私网地址:端口> <主机的公网地址:端口> <只监听 0.0.0.0 的服务端口> ...
 ```
 
-它按一次真实运行的方式起容器，检查：Exec 直连任何地址都失败（云元数据、私网、CGNAT、公网和 `--deny` 列出的主机地址），经代理能到 `--allow` 列出的包仓库、到不了别的主机；Exec 里找不到凭据文件和状态目录，挂载只有 worktree 和共享缓存；Harness 经代理只能到 agy 的主机，直连失败。每项一行 JSON，最后一行是汇总，全部通过时退出码为 0。加 `--memory` 还会检查 Exec 用满内存上限时被杀、之后能正常起新容器。Exec 镜像里只需要 bash 和 coreutils。
+它按一次真实运行的方式起容器，检查：Exec 直连任何地址都失败（云元数据、私网、CGNAT、公网和 `--deny` 列出的主机地址），经代理能到 `--allow` 列出的包仓库、到不了别的主机；Exec 里找不到凭据文件和状态目录，挂载只有 worktree、共享缓存，以及 worktree 里四个工作区定制目录的只读空挂载点，这四个目录在 Exec 里删不掉、改不了名、写不进；Harness 经代理只能到 agy 的主机，直连失败。每项一行 JSON，最后一行是汇总，全部通过时退出码为 0。加 `--memory` 还会检查 Exec 用满内存上限时被杀、之后能正常起新容器。Exec 镜像里只需要 bash 和 coreutils。
 
 另外，运行区共享组的布局（`shared_group`）要在部署主机的 rootless daemon 上、用 gVisor 跑一次 Docker 集成测试（在本机的 rootful Docker 上这部分会跳过；不共享组的那一半在部署主机上没有意义，用 `-k shared-group` 只跑共享组的）。在服务用户能写的一份单独检出里装上开发依赖运行，不要动 `/opt/kibitzbot/current`；`--basetemp` 要在状态目录（setgid、属组 `kibitz-run`）下面的一个子目录里：
 

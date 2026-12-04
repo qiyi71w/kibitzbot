@@ -14,6 +14,6 @@ Replay 不开放 web search 的主要原因是时间截断。Replay 用历史 is
 
 - 兜底检测仍然保留：任何运行出现子代理步骤，或者 Replay 运行出现 `search_web` 步骤，该阶段按 `soft_denied` 作废。live 运行的 `search_web` 查询记入运行记录，方便日后核对。
 - Replay 的分数衡量的是不带 web search 的配置；带 web search 的 live 配置靠 Shadow mode 下的 Draft 评审来评估。
-- agent 名称每次运行都不同，并避开目标仓库 `.agents/agents/` 里已有的名字，仓库不能用同名 agent 替换它。
+- agent 名称每次运行都不同。仓库不能用同名 agent 替换它：checkout 里的工作区定制目录（含 `.agents/agents/`）对 agy 不可见，见 [ADR 0008](0008-hide-workspace-customizations-from-agy.md)。
 - 白名单收窄了 agy 的默认工具集（没有目录列举和搜索工具，这些操作改经 MCP 执行工具完成），Verdict 质量要用 Replay 重新评估。
 - agy 升级可能改变工具名称或白名单的语义，升级时要重新验证这套配置。
