@@ -40,6 +40,11 @@ kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push �
 [index]
 # reconcile_hours = 6                 # issue 索引的对账间隔
 # rate_floor = 1000                   # GitHub 剩余额度低于此数时暂停索引读取，等额度重置
+
+[retention]
+# state_dir = "/srv/kibitz-run/state" # 运行环境的状态目录；不写时不清理，见[保留期](#保留期)
+# session_days = 30                   # issue 关闭后保留 agy 会话文件的天数
+# agy_log_days = 14                   # 运行记录里 agy 日志的保留天数
 ```
 
 App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。Kuma push 地址文件的权限不是 600（组或其他用户可读）时，服务拒绝启动。
@@ -145,7 +150,7 @@ f − R × (t_reset ÷ T) ≥ c
 - c 是这类运行预计消耗的比例，按运行类型、按池分别计算：最近 10 次实测消耗的平均值。还没有实测时用初始值：Replay 修复前 weekly 0.62pp、5h 2.49pp；修复后 0.07pp、0.29pp；第三方 Follow-up 按完整运行取 0.62pp、2.49pp。
 - 例：c = 0.62pp 时，weekly 池距重置还有 7 天要求剩余约 61%，3.5 天约 31%，1 天约 9%。
 
-新 issue、`retry`，以及 Reporter、Maintainer 触发的 Follow-up 不受 Quota reserve 约束。
+新 issue、`retry`，以及 Reporter、Maintainer 触发的 Follow-up 不受 Quota reserve 约束。第三方 Follow-up 的批次在合并窗口结束时先按最新读数判一次：不满足就降级忽略（不运行、不回复、不扣作者次数，事件记为 degraded）；满足才入队，调度时照常再判一次。
 
 **何时读额度**：每次运行前读一次（同时作为闸门的输入），运行后再读一次；另外每 `read_interval_seconds`（默认 5 分钟）定时读一次，供心跳和恢复判断使用。被闸门挡住的运行留在队列里，排在它后面、能开跑的运行照常执行；之后某次读数满足条件时，它自动开跑。
 
@@ -158,6 +163,25 @@ f − R × (t_reset ÷ T) ≥ c
 - 阶段以 `auth_failed` 以外的其他错误结束（例如文本未知的 `harness_error`），随后立即重读的额度里某个池为 0：这次失败不终结 issue，按第一种情况处理。issue 的失败原因写成 `<阶段>: <错误> (quota exhausted: gemini-5h at 0%)`，运行记录的备注写 `treated as quota exhausted: …`，服务日志有一条 `WARNING`。
 
 暂停期间新 issue 也只排队不运行，重置后自动按顺序继续，并续接原来的会话。额度耗尽时 agy 输出的错误文本目前未知。第一次遇到时，按上面的日志或运行记录找到时间和运行，再到这次运行的 agy 日志（每次运行单独的 `--log-file`）里查看原文；agy 日志含账号邮箱，只留在本机，摘录前先去掉邮箱、凭据和本机路径。
+
+## Follow-up
+
+已分诊的 issue 上有人评论、编辑评论，或者 Reporter 编辑正文时，kibitzbot 等 10 分钟没有新变化（合并窗口），再把这段时间的变化合成一次 Follow-up，续接这个 issue 的会话。规则见[架构](architecture.md#follow-up)，运营时需要知道的是：
+
+- **限流**：非 Maintainer 每人滚动 1 小时最多 3 次（与新 issue 共用、跨仓库合计），每个 issue 滚动 24 小时最多 6 次 Follow-up 运行。超出的事件不运行、不回复，只在 SQLite 的 `follow_up_events` 表里记为 `throttled`（`note` 写明哪一项限流）。Maintainer（OWNER、MEMBER、COLLABORATOR）两项都豁免，他们的批次排在其他 Follow-up 和新 issue 之前。
+- **停止**：Maintainer 明确表示“有意设计”或“不是问题”，并且能在他本批的评论里原样找到依据时，issue 改为 `wontfix` 或 `invalid` 对应的映射标签，进入 `stopped`，发一条附有原话的确认，之后不再处理。模型误判时，运营者用 `kibitz retry <owner/name>#<n>` 让它重新分诊。停止信号没通过核实时，运行记录的备注写 `stop not accepted: <原因>`。
+- **标签**：改判只移除 kibitzbot 自己加过的旧分类标签，维护者加的标签不动；新旧分类映射到同一个标签时不写标签。
+- **失败**：Follow-up 失败不把 issue 改成 `failed`，原分诊结果保留，原因写在 `last_error`。
+
+## 保留期
+
+`[retention] state_dir` 指向运行环境的状态目录（会话存储 `sessions/`、运行记录 `records/`）。配置后，`serve` 每小时清理一次：
+
+- issue 关闭 `session_days`（默认 30）天后，删除它的 agy 会话文件，并忘掉 issue 上的会话 ID；这期间被 reopen 的不删。之后再有 Follow-up 时，从头重新分诊。关闭时间来自 `issues.closed` webhook。
+- 运行记录里的 agy 日志（`agy.log`，含账号邮箱）在写入 `agy_log_days`（默认 14）天后删除。
+- MCP 执行记录、运行摘要和其余运行记录不随会话删除，跟着运行记录保存。
+
+删除只在这个状态目录里进行：会话目录由仓库名和 issue 编号算出，必须落在 `sessions/` 之内；运行记录里只删名为 `agy.log` 的普通文件。会话文件属于容器用户，用运行环境同样的方式（一个临时的辅助容器）删除，所以服务需要能调用 Docker。不配置 `state_dir` 时不做任何清理。
 
 ## 告警
 

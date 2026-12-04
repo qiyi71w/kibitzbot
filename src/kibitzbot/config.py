@@ -70,6 +70,17 @@ class AlertsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RetentionConfig:
+    state_dir: Path | None = None
+    """Run environment state directory whose session store (``sessions/``) and run records
+    (``records/``) are swept; ``None`` sweeps nothing."""
+    session_after_close: timedelta = timedelta(days=30)
+    """How long an issue's agy conversation files are kept after the issue was closed."""
+    agy_logs: timedelta = timedelta(days=14)
+    """How long agy logs (they hold the account e-mail) are kept in the run records."""
+
+
+@dataclass(frozen=True, slots=True)
 class IndexConfig:
     reconcile_interval: timedelta = timedelta(hours=6)
     """How often ``serve`` reconciles the issue index with GitHub."""
@@ -97,6 +108,7 @@ class Config:
     alerts: AlertsConfig | None = None
     """``None``: alerts are only logged and no heartbeat is pushed."""
     heartbeat_seconds: float = 300.0
+    retention: RetentionConfig = RetentionConfig()
     index: IndexConfig = IndexConfig()
 
     @property
@@ -147,6 +159,21 @@ def load_config(path: Path) -> Config:
     if "alerts" in data:
         table = _require(data, "alerts", dict, "config")
         alerts = AlertsConfig(kuma_push_url_file=file(table, "kuma_push_url_file", "alerts"))
+    retention = RetentionConfig()
+    if "retention" in data:
+        table = _require(data, "retention", dict, "config")
+        days = {}
+        for key in ("session_days", "agy_log_days"):
+            if key in table:
+                value = _require(table, key, (int, float), "retention")
+                if value <= 0:
+                    raise ConfigError(f"retention: {key!r} must be positive")
+                days[key] = timedelta(days=value)
+        retention = RetentionConfig(
+            state_dir=file(table, "state_dir", "retention") if "state_dir" in table else None,
+            session_after_close=days.get("session_days", retention.session_after_close),
+            agy_logs=days.get("agy_log_days", retention.agy_logs),
+        )
     index = _index_config(data.get("index", {}))
     return Config(
         database=file(data, "database", "config"),
@@ -171,6 +198,7 @@ def load_config(path: Path) -> Config:
         quota=quota,
         alerts=alerts,
         heartbeat_seconds=float(data.get("heartbeat_seconds", 300.0)),
+        retention=retention,
         index=index,
     )
 

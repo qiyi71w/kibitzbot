@@ -392,6 +392,15 @@ class FakeGitHub:
                 if name.casefold() not in {la["name"].casefold() for la in issue["labels"]}:
                     issue["labels"].append({"name": name})
             return httpx.Response(200, json=issue["labels"])
+        if m := re.fullmatch(r"/issues/(\d+)/labels/(.+)", rest):
+            issue = repo.issues.get(int(m.group(1)))
+            if method != "DELETE" or issue is None:
+                return _status(404)
+            kept = [la for la in issue["labels"] if la["name"].casefold() != m.group(2).casefold()]
+            if len(kept) == len(issue["labels"]):
+                return _status(404)
+            issue["labels"] = kept
+            return httpx.Response(200, json=kept)
         if m := re.fullmatch(r"/issues/(\d+)/comments", rest):
             number = int(m.group(1))
             if number not in repo.issues:

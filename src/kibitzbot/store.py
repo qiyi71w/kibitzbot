@@ -1,5 +1,6 @@
 """SQLite state: events, installations, issue states, the run queue, runs, writes, Drafts,
-quota readings and samples, the queue pause, and Replay samples and jobs.
+quota readings and samples, the queue pause, Follow-up events with their merge windows,
+and Replay samples and jobs.
 
 Every public method runs in its own transaction unless called inside ``transaction()``,
 which groups several calls into one atomic unit. Connections are per thread, so the
@@ -154,6 +155,28 @@ CREATE TABLE IF NOT EXISTS queue_pause (
     since TEXT NOT NULL,
     until TEXT
 );
+CREATE TABLE IF NOT EXISTS follow_up_events (
+    id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    delivery_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    association TEXT NOT NULL,
+    reporter TEXT NOT NULL,
+    comment_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    job_id INTEGER,
+    note TEXT
+);
+CREATE TABLE IF NOT EXISTS follow_up_windows (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    due_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
 CREATE TABLE IF NOT EXISTS replay_samples (
     repo TEXT NOT NULL COLLATE NOCASE,
     number INTEGER NOT NULL,
@@ -180,6 +203,13 @@ CREATE TABLE IF NOT EXISTS replay_jobs (
 );
 """
 
+_ISSUE_COLUMNS = {
+    "classification": "TEXT",
+    "recorded_context": "TEXT",
+    "closed_at": "TEXT",
+}
+"""Issue columns added after the first release, added to older databases on open."""
+
 
 class Lane(StrEnum):
     """Queue lanes; every queued live job runs before any Replay job."""
@@ -203,6 +233,7 @@ class WriteDisposition(StrEnum):
 
 class JobKind(StrEnum):
     TRIAGE = "triage"
+    FOLLOW_UP = "follow_up"
     REPLAY_PRE_FIX = "replay_pre_fix"
     """Replay at the first parent of the fix's merge commit: Classification, then
     Reproduction when needed."""
@@ -212,6 +243,21 @@ class JobKind(StrEnum):
     @property
     def is_replay(self) -> bool:
         return self in (JobKind.REPLAY_PRE_FIX, JobKind.REPLAY_POST_FIX)
+
+
+class FollowUpStatus(StrEnum):
+    """Where a Follow-up event stands."""
+
+    PENDING = "pending"
+    """In its issue's open merge window."""
+    BATCHED = "batched"
+    """Released in a batch: handled by the Follow-up job ``job_id``."""
+    THROTTLED = "throttled"
+    """Over a rate limit, at arrival or at release: only counted."""
+    DEGRADED = "degraded"
+    """In a third-party batch below the Quota reserve: ignored."""
+    DROPPED = "dropped"
+    """The issue left the states Follow-ups run in before the window ended."""
 
 
 class JobStatus(StrEnum):
@@ -269,6 +315,32 @@ class IssueRecord:
     no_close: bool
     last_error: str | None
     updated_at: datetime
+    classification: str | None = None
+    """The Classification ``primary`` kibitzbot last published for the issue."""
+    recorded_context: tuple[str, ...] = ()
+    """Facts Follow-up Verdicts recorded (platform, version, ...), oldest first."""
+    closed_at: datetime | None = None
+    """When the issue was last closed; ``None`` while it is open."""
+
+
+@dataclass(frozen=True, slots=True)
+class FollowUpEvent:
+    id: int
+    repo: str
+    number: int
+    kind: str
+    """``comment``, ``comment_edited`` or ``body_edited`` (``kibitzbot.issue.ChangeKind``)."""
+    actor: str
+    association: str
+    reporter: str
+    """The issue's Reporter when the event arrived."""
+    comment_id: int
+    body: str
+    at: datetime
+    status: FollowUpStatus
+    job_id: int | None
+    note: str | None = None
+    """Why the event was throttled, degraded or dropped."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +356,8 @@ class Job:
     attempts: int
     enqueued_at: datetime
     result: str | None
+    priority: int = 0
+    """Queue order within the lane: lower runs first."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +434,10 @@ class Store:
         columns = {r["name"] for r in self._conn().execute("PRAGMA table_info(jobs)")}
         if "run_type" not in columns:
             self._conn().execute("ALTER TABLE jobs ADD COLUMN run_type TEXT")
+        columns = {r["name"] for r in self._conn().execute("PRAGMA table_info(issues)")}
+        for name, kind in _ISSUE_COLUMNS.items():
+            if name not in columns:
+                self._conn().execute(f"ALTER TABLE issues ADD COLUMN {name} {kind}")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -513,6 +591,43 @@ class Store:
         """Mark the issue never-close, permanently: no close of it is executed again."""
         self._exec("UPDATE issues SET no_close = 1 WHERE repo = ? AND number = ?", (repo, number))
 
+    def set_classification(self, repo: str, number: int, primary: str) -> None:
+        self._exec(
+            "UPDATE issues SET classification = ? WHERE repo = ? AND number = ?",
+            (primary, repo, number),
+        )
+
+    def add_recorded_context(self, repo: str, number: int, items: list[str]) -> None:
+        """Append Follow-up context facts, skipping ones already recorded."""
+        with self.transaction():
+            record = self.get_issue(repo, number)
+            if record is None:
+                return
+            merged = list(record.recorded_context)
+            merged += [item for item in items if item.strip() and item not in merged]
+            self._conn().execute(
+                "UPDATE issues SET recorded_context = ? WHERE repo = ? AND number = ?",
+                (json.dumps(merged, ensure_ascii=False), repo, number),
+            )
+
+    def set_closed(self, repo: str, number: int, at: datetime | None) -> None:
+        """Record that the issue was closed at ``at``, or reopened (``None``)."""
+        self._exec(
+            "UPDATE issues SET closed_at = ? WHERE repo = ? AND number = ?",
+            (_ts(at) if at else None, repo, number),
+        )
+
+    def closed_before(self, cutoff: datetime) -> list[IssueRecord]:
+        """Issues closed at or before ``cutoff`` and not reopened since."""
+        return [
+            _issue(r)
+            for r in self._rows(
+                "SELECT * FROM issues WHERE closed_at IS NOT NULL AND closed_at <= ?"
+                " ORDER BY repo, number",
+                (_ts(cutoff),),
+            )
+        ]
+
     # Write stage overrides ---------------------------------------------------------
 
     def set_stage_override(self, repo: str, stage: WriteStage, now: datetime) -> None:
@@ -621,6 +736,22 @@ class Store:
             (JobStatus.QUEUED.value, reason, job_id),
         )
 
+    def set_job_class(self, job_id: int, run_type: RunType, priority: int) -> None:
+        """Change a queued job's run type (its Quota reserve gate) and queue priority."""
+        self._exec(
+            "UPDATE jobs SET run_type = ?, priority = ? WHERE id = ?",
+            (run_type.value, priority, job_id),
+        )
+
+    def count_jobs(self, kind: JobKind, repo: str, number: int, since: datetime) -> int:
+        """Jobs of ``kind`` queued for the issue after ``since``."""
+        rows = self._rows(
+            "SELECT COUNT(*) AS n FROM jobs WHERE kind = ? AND repo = ? AND number = ?"
+            " AND enqueued_at > ?",
+            (kind.value, repo, number, _ts(since)),
+        )
+        return int(rows[0]["n"])
+
     def recover(self) -> int:
         """After a restart: jobs left running go back to the queue. Returns their count."""
         return self._exec(
@@ -701,6 +832,14 @@ class Store:
                 "SELECT * FROM runs WHERE repo = ? AND number = ? ORDER BY id", (repo, number)
             )
         ]
+
+    def note_run(self, job_id: int, phase: Phase, note: str) -> None:
+        """Add ``note`` to the job's latest run of ``phase``."""
+        self._exec(
+            "UPDATE runs SET note = COALESCE(note || '; ', '') || ? WHERE id ="
+            " (SELECT MAX(id) FROM runs WHERE job_id = ? AND phase = ?)",
+            (note, job_id, phase.value),
+        )
 
     # Drafts and writes --------------------------------------------------------------
 
@@ -866,6 +1005,102 @@ class Store:
             "INSERT INTO trigger_log (repo, actor, at, accepted) VALUES (?, ?, ?, ?)",
             (repo, actor, _ts(at), int(accepted)),
         )
+
+    # Follow-up events and merge windows --------------------------------------------
+
+    def add_follow_up_event(
+        self,
+        repo: str,
+        number: int,
+        delivery_id: str,
+        kind: str,
+        actor: str,
+        association: str,
+        reporter: str,
+        comment_id: int,
+        body: str,
+        at: datetime,
+        status: FollowUpStatus,
+        note: str | None = None,
+    ) -> int:
+        cur = self._exec(
+            "INSERT INTO follow_up_events (repo, number, delivery_id, kind, actor, association,"
+            " reporter, comment_id, body, at, status, note)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                repo,
+                number,
+                delivery_id,
+                kind,
+                actor,
+                association,
+                reporter,
+                comment_id,
+                body,
+                _ts(at),
+                status.value,
+                note,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def follow_up_events(
+        self, repo: str, number: int, status: FollowUpStatus | None = None
+    ) -> list[FollowUpEvent]:
+        sql = "SELECT * FROM follow_up_events WHERE repo = ? AND number = ?"
+        params: tuple[Any, ...] = (repo, number)
+        if status is not None:
+            sql += " AND status = ?"
+            params += (status.value,)
+        return [_follow_up_event(r) for r in self._rows(sql + " ORDER BY id", params)]
+
+    def follow_up_batch(self, job_id: int) -> list[FollowUpEvent]:
+        """The events released to the Follow-up job, oldest first."""
+        rows = self._rows(
+            "SELECT * FROM follow_up_events WHERE job_id = ? AND status = ? ORDER BY id",
+            (job_id, FollowUpStatus.BATCHED.value),
+        )
+        return [_follow_up_event(r) for r in rows]
+
+    def mark_follow_up_events(
+        self,
+        ids: list[int],
+        status: FollowUpStatus,
+        *,
+        job_id: int | None = None,
+        note: str | None = None,
+    ) -> None:
+        with self.transaction():
+            for event_id in ids:
+                self._conn().execute(
+                    "UPDATE follow_up_events SET status = ?, job_id = ?, note = ? WHERE id = ?",
+                    (status.value, job_id, note, event_id),
+                )
+
+    def set_window(self, repo: str, number: int, due_at: datetime) -> None:
+        """Open the issue's merge window, or move its end to ``due_at``."""
+        self._exec(
+            "INSERT INTO follow_up_windows (repo, number, due_at) VALUES (?, ?, ?)"
+            " ON CONFLICT (repo, number) DO UPDATE SET due_at = excluded.due_at",
+            (repo, number, _ts(due_at)),
+        )
+
+    def window(self, repo: str, number: int) -> datetime | None:
+        rows = self._rows(
+            "SELECT due_at FROM follow_up_windows WHERE repo = ? AND number = ?", (repo, number)
+        )
+        return _dt(rows[0]["due_at"]) if rows else None
+
+    def due_windows(self, now: datetime) -> list[tuple[str, int]]:
+        """Issues whose merge window has ended, the earliest end first."""
+        rows = self._rows(
+            "SELECT repo, number FROM follow_up_windows WHERE due_at <= ? ORDER BY due_at",
+            (_ts(now),),
+        )
+        return [(r["repo"], r["number"]) for r in rows]
+
+    def close_window(self, repo: str, number: int) -> None:
+        self._exec("DELETE FROM follow_up_windows WHERE repo = ? AND number = ?", (repo, number))
 
     # Quota --------------------------------------------------------------------------
 
@@ -1082,6 +1317,27 @@ def _issue(r: sqlite3.Row) -> IssueRecord:
         no_close=bool(r["no_close"]),
         last_error=r["last_error"],
         updated_at=_dt(r["updated_at"]),
+        classification=r["classification"],
+        recorded_context=tuple(json.loads(r["recorded_context"] or "[]")),
+        closed_at=_dt(r["closed_at"]) if r["closed_at"] else None,
+    )
+
+
+def _follow_up_event(r: sqlite3.Row) -> FollowUpEvent:
+    return FollowUpEvent(
+        id=r["id"],
+        repo=r["repo"],
+        number=r["number"],
+        kind=r["kind"],
+        actor=r["actor"],
+        association=r["association"],
+        reporter=r["reporter"],
+        comment_id=r["comment_id"],
+        body=r["body"],
+        at=_dt(r["at"]),
+        status=FollowUpStatus(r["status"]),
+        job_id=r["job_id"],
+        note=r["note"],
     )
 
 
@@ -1098,6 +1354,7 @@ def _job(r: sqlite3.Row) -> Job:
         attempts=r["attempts"],
         enqueued_at=_dt(r["enqueued_at"]),
         result=r["result"],
+        priority=r["priority"],
     )
 
 

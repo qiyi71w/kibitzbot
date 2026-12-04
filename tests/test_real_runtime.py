@@ -6,9 +6,13 @@ agy login in the runtime's credential store. Tests marked ``quota`` in their doc
 
 - ``KIBITZ_RUNTIME_STATE``: state directory (credential store, sessions, caches, records).
   Install the login once with ``DockerBackend.credentials.install(token, scope)``.
+- ``KIBITZ_RUNTIME_PREFIX`` (optional): name prefix of the runtime's containers, networks
+  and volumes, so several state directories can coexist on one Docker daemon.
 - ``KIBITZ_REAL_262_SOURCE``: a clone of wimi321/lizzieyzy-next holding only the first
   parent of PR #269's merge commit and its ancestors, without a remote.
 - ``KIBITZ_REAL_262_ISSUE``: issue #262 as returned by the GitHub REST API (JSON file).
+- ``KIBITZ_REAL_262_CONVERSATION``: id of a #262 conversation in the session store that
+  went through Classification and Reproduction (the Follow-up smoke continues it).
 
 Run records (agy output, agy log with the account e-mail, execution record) stay under
 the state directory; keep it out of the repository.
@@ -29,7 +33,7 @@ from typing import Any
 import pytest
 
 from kibitzbot.context import RunContext
-from kibitzbot.issue import Issue
+from kibitzbot.issue import ChangeKind, Issue, IssueChange
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.runner import PhaseOutcome, SessionRef
 from kibitzbot.runtime import images
@@ -54,6 +58,7 @@ from kibitzbot.runtime.worktree import create_worktree
 from kibitzbot.testing.profiles import lizzieyzy_next_test_profile
 from kibitzbot.verdict import (
     ClassificationVerdict,
+    FollowUpVerdict,
     Primary,
     ReproductionOutcome,
     ReproductionVerdict,
@@ -82,7 +87,11 @@ def _env(name: str) -> Path:
 
 @pytest.fixture(scope="module")
 def backend() -> DockerBackend:
-    config = RuntimeConfig(state_dir=_env("KIBITZ_RUNTIME_STATE"), profiles_dir=PROFILES)
+    config = RuntimeConfig(
+        state_dir=_env("KIBITZ_RUNTIME_STATE"),
+        profiles_dir=PROFILES,
+        prefix=os.environ.get("KIBITZ_RUNTIME_PREFIX") or "kibitz",
+    )
     backend = DockerBackend(config)
     if backend.credentials.fingerprint() is None:
         pytest.skip("no agy login in the runtime's credential store")
@@ -443,3 +452,40 @@ def test_replay_of_262_reproduces_and_passes_both_audit_steps(
     assert (summary.get("audit_first_step"), summary["audit"]) == ("passed", "passed"), summary
     assert outcome.audit is AuditStatus.PASSED
     assert verdict.outcome is ReproductionOutcome.REPRODUCED
+
+
+def test_follow_up_continues_the_262_conversation(backend: DockerBackend, source: Path) -> None:
+    """quota: one Follow-up run continuing a reproduced #262 conversation."""
+    conversation = os.environ.get("KIBITZ_REAL_262_CONVERSATION")
+    if not conversation:
+        pytest.skip("KIBITZ_REAL_262_CONVERSATION is not set")
+    issue = _issue()
+    question = IssueChange(
+        ChangeKind.COMMENT,
+        issue.author,
+        "NONE",
+        "Thanks for checking. Which test did you use to confirm it, and what komi values did "
+        "it show? I am on version 2.0.1 on Windows 11.",
+        comment_id=4242,
+    )
+    issue = dataclasses.replace(issue, changes=(question,))
+
+    outcome = _runner(backend).run(
+        _replay(source, issue),
+        issue,
+        Phase.FOLLOW_UP,
+        lizzieyzy_next_test_profile(),
+        SessionRef(conversation),
+    )
+    summary = _summary(outcome)
+
+    assert outcome.error_kind is None, summary
+    verdict = outcome.result.verdict
+    assert isinstance(verdict, FollowUpVerdict)
+    print(json.dumps(dataclasses.asdict(verdict), indent=1, default=str, ensure_ascii=False))
+    assert outcome.result.conversation_id == conversation
+    assert summary["conversation_in"] == conversation
+    assert verdict.maintainer_stop.value == "none"
+    # The answer comes from the earlier phases of the conversation, not from the comment.
+    earlier = " ".join([verdict.explanation, *verdict.recorded_context])
+    assert "FoxSgfKomi" in earlier or "50" in earlier, verdict

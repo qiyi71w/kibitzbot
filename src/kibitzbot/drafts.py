@@ -32,6 +32,8 @@ WITHDRAW_COMMAND = "撤回"
 class WriteKind(StrEnum):
     REACTION = "reaction"
     LABELS = "labels"
+    UNLABEL = "unlabel"
+    """Remove labels kibitzbot added earlier (a changed Classification)."""
     COMMENT = "comment"
     CLOSE = "close"
 
@@ -44,6 +46,7 @@ class WriteKind(StrEnum):
 _REQUIRED_STAGE = {
     WriteKind.REACTION: WriteStage.LABELS,
     WriteKind.LABELS: WriteStage.LABELS,
+    WriteKind.UNLABEL: WriteStage.LABELS,
     WriteKind.COMMENT: WriteStage.COMMENTS,
     WriteKind.CLOSE: WriteStage.CLOSE_DUPLICATES,
 }
@@ -53,8 +56,9 @@ _REQUIRED_STAGE = {
 class WriteOp:
     kind: WriteKind
     payload: dict[str, Any]
-    """``reaction``: ``content``; ``labels``: ``labels``; ``close``: ``state_reason``;
-    ``comment``: ``kind`` (the report kind) and ``body`` (the rendered comment)."""
+    """``reaction``: ``content``; ``labels`` and ``unlabel``: ``labels``; ``close``:
+    ``state_reason``; ``comment``: ``kind`` (the report kind) and ``body`` (the rendered
+    comment)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +138,8 @@ def _describe(op: WriteOp) -> str:
         return f"Add reaction {code_span(op.payload['content'])} to the issue"
     if op.kind is WriteKind.LABELS:
         return "Add labels " + ", ".join(code_span(label) for label in op.payload["labels"])
+    if op.kind is WriteKind.UNLABEL:
+        return "Remove labels " + ", ".join(code_span(label) for label in op.payload["labels"])
     if op.kind is WriteKind.CLOSE:
         return f"Close the issue as {code_span(op.payload['state_reason'])}"
     return f"Comment with the {code_span(op.payload['kind'])} report"

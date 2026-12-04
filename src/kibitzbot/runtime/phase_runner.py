@@ -11,7 +11,7 @@ agy never completed the MCP handshake fails as ``harness_error`` (agy keeps runn
 without the tools in that case, so its own result cannot show it).
 
 Phases are described by ``PhasePlan`` (prompt, audit, and what a failed audit does to the
-Verdict); ``PHASE_PLANS`` holds the Classification and Reproduction plans.
+Verdict); ``PHASE_PLANS`` holds the Classification, Reproduction and Follow-up plans.
 
 A Reproduction's claims are audited against the MCP execution record. In a Replay run a
 passing first step is followed by the second: after the run's own environment is gone,
@@ -36,6 +36,7 @@ from typing import Any, Protocol
 
 from kibitzbot import prompts
 from kibitzbot.context import RunContext, RunMode
+from kibitzbot.followup import format_changes
 from kibitzbot.harness import PhaseResult
 from kibitzbot.harness.agy import WEB_SEARCH_TOOL, AgyHarness, tool_steps
 from kibitzbot.issue import Issue
@@ -225,11 +226,34 @@ def _downgrade_reproduction(verdict: Verdict) -> Verdict:
     return downgrade_unaudited(verdict)
 
 
+def follow_up_prompt(
+    ctx: RunContext, issue: Issue, profile: ProjectProfile, candidates: str
+) -> str:
+    """The batch's changes (``issue.changes``) for the conversation to continue from."""
+    language = (
+        f"`{profile.reply_language}`"
+        if profile.reply_language
+        else "the language of the latest human comment in the thread"
+    )
+    return prompts.render(
+        Phase.FOLLOW_UP,
+        {"number": issue.number, "changes": format_changes(issue), "reply_language": language},
+    )
+
+
+def follow_up_audit(
+    verdict: Verdict, profile: ProjectProfile, evidence: PhaseEvidence
+) -> AuditResult:
+    """A Follow-up claims no evidence of its own; a new Reproduction is its own phase."""
+    return AuditResult(AuditStatus.NOT_APPLICABLE)
+
+
 PHASE_PLANS: dict[Phase, PhasePlan] = {
     Phase.CLASSIFICATION: PhasePlan(classification_prompt, classification_audit),
     Phase.REPRODUCTION: PhasePlan(
         reproduction_prompt, reproduction_audit, downgrade=_downgrade_reproduction
     ),
+    Phase.FOLLOW_UP: PhasePlan(follow_up_prompt, follow_up_audit),
 }
 
 

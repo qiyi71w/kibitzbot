@@ -8,8 +8,9 @@ target repository, and is cut to the configured length.
 
 Report keys (all optional except where a kind needs them):
 
-- ``kind``: ``classification``, ``duplicate``, ``reproduction``, ``platform_unavailable``
-  or ``needs_info``; any other kind renders only the generic parts.
+- ``kind``: ``classification``, ``duplicate``, ``reproduction``, ``platform_unavailable``,
+  ``needs_info`` or ``stopped``; any other kind (e.g. ``follow_up``) renders only the
+  generic parts.
 - ``primary``, ``priority``: the Classification; the priority is shown for bugs.
 - ``duplicate_of`` (issue number, ``0`` = none), ``fixed_in``: what the issue duplicates
   or what already fixed it.
@@ -17,6 +18,8 @@ Report keys (all optional except where a kind needs them):
   (``command``/``exit_code``/``output_excerpt``).
 - ``platform_unavailable``: ``required_platforms``, ``static_findings``, ``code_refs``.
 - ``needs_info``: ``missing_info``.
+- ``stopped``: ``stop`` (``intended_design`` or ``not_an_issue``) and ``stop_quote``, the
+  Maintainer's words the stop rests on, quoted so the Maintainer can correct a misreading.
 - ``explanation``, ``reproduction_explanation``: the agent's paragraphs for the Reporter.
 """
 
@@ -48,9 +51,29 @@ def reply_language(profile_language: str | None, source_language: str) -> str:
     """The comment language: the profile's forced language, else ``source_language``.
 
     ``source_language`` is the Classification Verdict's ``reply_language`` for a triage
-    comment, or the language of the latest human comment for a Follow-up reply.
+    comment, or ``detect_language`` of the latest human comment for a Follow-up reply.
     """
     return profile_language or source_language
+
+
+_SCRIPTS = (
+    ("ja", re.compile(r"[\u3040-\u30ff]")),
+    ("ko", re.compile(r"[\uac00-\ud7af]")),
+    ("zh", re.compile(r"[\u4e00-\u9fff]")),
+    ("ru", re.compile(r"[\u0400-\u04ff]")),
+)
+
+
+def detect_language(text: str) -> str:
+    """A language code for ``text`` judged by its script; ``en`` for Latin script or none.
+
+    Only the script is reliable without a model: languages written in Latin script all
+    come out as ``en``, and so get the English headings they would get anyway.
+    """
+    for code, script in _SCRIPTS:
+        if len(script.findall(text)) >= 2:
+            return code
+    return "en"
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +95,9 @@ class _Headings:
     code_refs: str
     missing_info: str
     details: str
+    stopped_intended: str
+    stopped_not_an_issue: str
+    stop_quote: str
 
 
 _ENGLISH = _Headings(
@@ -92,6 +118,13 @@ _ENGLISH = _Headings(
     code_refs="Code references",
     missing_info="Information needed",
     details="Details",
+    stopped_intended=(
+        "A Maintainer said this behavior is intended. kibitzbot stops working on this issue."
+    ),
+    stopped_not_an_issue=(
+        "A Maintainer said this is not an issue. kibitzbot stops working on this issue."
+    ),
+    stop_quote="Based on these words from the Maintainer's comment",
 )
 
 _CHINESE = _Headings(
@@ -112,6 +145,9 @@ _CHINESE = _Headings(
     code_refs="相关代码",
     missing_info="需要补充的信息",
     details="说明",
+    stopped_intended="维护者表示这是有意的设计。kibitzbot 不再处理此 issue。",
+    stopped_not_an_issue="维护者表示这不是问题。kibitzbot 不再处理此 issue。",
+    stop_quote="依据维护者评论中的原话",
 )
 
 _CHINESE_NAMES = ("chinese", "中文", "汉语", "漢語", "简体", "繁體", "繁体")
@@ -211,6 +247,7 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
     sections: Mapping[str, Callable[[], list[str]]] = {
         "reproduction": lambda: _reproduction(report, h, clean, style.explanation_limit),
         "platform_unavailable": lambda: _platform_unavailable(report, h, clean, line),
+        "stopped": lambda: _stopped(report, h, clean),
     }
     if report.get("kind") in sections:
         lines += sections[report["kind"]]()
@@ -222,6 +259,17 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
     if explanation:
         lines += [f"**{h.details}:**", "", explanation, ""]
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _stopped(report: Mapping[str, Any], h: _Headings, clean: Callable[[str], str]) -> list[str]:
+    notice = (
+        h.stopped_intended if report.get("stop") == "intended_design" else h.stopped_not_an_issue
+    )
+    lines = [notice, ""]
+    quote = clean(report.get("stop_quote") or "")
+    if quote:
+        lines += [f"**{h.stop_quote}:**", "", *(f"> {row}" for row in quote.splitlines()), ""]
+    return lines
 
 
 def _reproduction(
