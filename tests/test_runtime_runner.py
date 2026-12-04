@@ -527,6 +527,32 @@ def test_replay_rerun_that_cannot_start_fails_the_audit_not_the_phase(
     assert list((tmp_path / "runs").iterdir()) == []
 
 
+def test_replay_rerun_of_too_large_workspace_changes_fails_the_audit_with_the_reason(
+    tmp_path: Path, source: tuple[Path, str]
+) -> None:
+    repo, first = source
+    backend = _reproduction(
+        tmp_path,
+        records=[_exec_record()],
+        rerun={REPRO_COMMAND: Captured(1, False, "", ASSERTION, 0.2)},
+    )
+    runner = replace(_runner(tmp_path, backend), patch_max_bytes=10)
+
+    outcome = runner.run(
+        _replay(repo, first), ISSUE, Phase.REPRODUCTION, _profile(), SessionRef(CONVERSATION)
+    )
+
+    assert outcome.error_kind is None
+    assert outcome.audit is AuditStatus.FAILED
+    assert outcome.result.verdict.outcome is ReproductionOutcome.NOT_REPRODUCED
+    [problem] = _summary(tmp_path)["audit_problems"]
+    assert problem.startswith("the agent's workspace changes are too large: 1 new or changed")
+    assert backend.sandboxes == []
+    record_dir = tmp_path / "records" / backend.specs[0].run_id
+    assert not (record_dir / "workspace.patch").exists()
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("records", "audit", "outcome"),
     [

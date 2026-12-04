@@ -14,6 +14,7 @@ git with that ``.git`` as the repository (see ``workspace_patch``).
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -40,19 +41,44 @@ def create_worktree(source: Path, commit: str, dest: Path) -> str:
     return resolved
 
 
-def workspace_patch(worktree: Path, source: Path, commit: str) -> bytes:
+PATCH_MAX_BYTES = 32 * 1024**2
+"""Most bytes of new and changed files a Replay re-run takes over. The agent's own files
+(scratch tests, small programs) take kilobytes and build output is ignored; the patch is
+held in memory and stored with the run record, so this keeps both far below the service's
+memory limit."""
+PATCH_MAX_FILES = 10_000
+"""Most new and changed files a Replay re-run takes over."""
+
+
+class PatchTooLarge(WorktreeError):
+    pass
+
+
+def workspace_patch(
+    worktree: Path,
+    source: Path,
+    commit: str,
+    *,
+    scratch: Path,
+    max_bytes: int = PATCH_MAX_BYTES,
+    max_files: int = PATCH_MAX_FILES,
+) -> bytes:
     """Changes to the checkout against ``commit`` as a binary patch, new files included and
     ignored files left out, as are the workspace customization directories (emptied before
     the run and read-only in it, see ``environment.pin_customization_dirs``).
 
     The checkout's files are only read, as the work tree of a private repository created
-    here (its own configuration, index and new objects) that borrows the objects of the
-    run's ``source``. Whatever the containers wrote into the checkout's ``.git`` (filter
-    drivers, an fsmonitor hook, other configuration, refs, objects) is never consulted, and
-    without a configured driver an attribute in the checkout runs nothing.
+    in ``scratch`` (its own configuration, index and new objects) that borrows the objects
+    of the run's ``source``. Whatever the containers wrote into the checkout's ``.git``
+    (filter drivers, an fsmonitor hook, other configuration, refs, objects) is never
+    consulted, and without a configured driver an attribute in the checkout runs nothing.
+
+    Before git stores or reads any content, the new and changed files are counted and
+    measured (``lstat``); beyond ``max_files`` or ``max_bytes`` this fails with
+    ``PatchTooLarge``.
     """
     objects = _git(source, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-    with tempfile.TemporaryDirectory(prefix="kibitz-patch-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="kibitz-patch-", dir=scratch) as tmp:
         git_dir = Path(tmp) / "git"
         _git(None, "init", "--quiet", "--bare", "--template=", str(git_dir))
         work = worktree.resolve()
@@ -60,15 +86,56 @@ def workspace_patch(worktree: Path, source: Path, commit: str) -> bytes:
             "GIT_DIR": str(git_dir),
             "GIT_WORK_TREE": str(work),
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+            "TMPDIR": tmp,
         }
         run_git(work, ("read-tree", commit), env=env)
         pinned = [f":(top,exclude){name}" for name in WORKSPACE_CUSTOMIZATION_DIRS]
+        files, size = _change_size(work, commit, pinned, env)
+        if files > max_files or size > max_bytes:
+            raise PatchTooLarge(
+                f"{files} new or changed files with {size} bytes; at most {max_files} files "
+                f"and {max_bytes} bytes are taken over"
+            )
         run_git(work, ("add", "--all", "--", ".", *pinned), env=env)
         return run_git(
             work,
             ("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", commit),
             env=env,
         )
+
+
+def _change_size(
+    work: Path, commit: str, pinned: list[str], env: Mapping[str, str]
+) -> tuple[int, int]:
+    """How many files ``git add`` would store for the checkout, and their total size: every
+    untracked file that is not ignored, and every tracked file whose type or size differs
+    from the commit's (one of the same size adds at most what the commit already holds)."""
+    committed: dict[bytes, tuple[bytes, int]] = {}
+    listing = run_git(work, ("ls-tree", "-r", "-l", "-z", commit), env=env)
+    for entry in filter(None, listing.split(b"\0")):
+        meta, path = entry.split(b"\t", 1)
+        mode, _, _, size = meta.split()
+        committed[path] = (mode, int(size) if size != b"-" else 0)
+    untracked = run_git(
+        work, ("ls-files", "-z", "--others", "--exclude-standard", "--", ".", *pinned), env=env
+    )
+    root = os.fsencode(work)
+    files = size = 0
+    for path in [*filter(None, untracked.split(b"\0")), *committed]:
+        try:
+            info = os.lstat(os.path.join(root, path))
+        except FileNotFoundError:
+            continue
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            continue
+        if path in committed:
+            mode, length = committed[path]
+            link = stat.S_ISLNK(info.st_mode)
+            if (mode == b"120000") == link and info.st_size == length:
+                continue
+        files += 1
+        size += info.st_size
+    return files, size
 
 
 def apply_patch(worktree: Path, patch: bytes) -> None:

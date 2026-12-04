@@ -56,6 +56,9 @@ from kibitzbot.runtime.audit import (
 from kibitzbot.runtime.docker import DockerError
 from kibitzbot.runtime.execution import Captured, ExecRecord, read_records
 from kibitzbot.runtime.worktree import (
+    PATCH_MAX_BYTES,
+    PATCH_MAX_FILES,
+    PatchTooLarge,
     WorktreeError,
     apply_patch,
     create_worktree,
@@ -288,6 +291,10 @@ class ContainerPhaseRunner:
     run_dir_mode: int = 0o700
     """Mode of each run directory: private, or ``0o2770`` when the Docker daemon's user
     reaches it through a shared group (``RuntimeConfig.shared_group``)."""
+    patch_max_bytes: int = PATCH_MAX_BYTES
+    patch_max_files: int = PATCH_MAX_FILES
+    """Limits of the agent's workspace changes a Replay re-run takes over
+    (``worktree.workspace_patch``); beyond them the re-run fails the audit."""
 
     def run(
         self,
@@ -432,7 +439,14 @@ class ContainerPhaseRunner:
         sandbox: CommandSandbox | None = None
         results: list[Captured] = []
         try:
-            patch = workspace_patch(spec.worktree, spec.ctx.source, summary["checkout"])
+            patch = workspace_patch(
+                spec.worktree,
+                spec.ctx.source,
+                summary["checkout"],
+                scratch=spec.run_dir,
+                max_bytes=self.patch_max_bytes,
+                max_files=self.patch_max_files,
+            )
             (spec.record_dir / "workspace.patch").write_bytes(patch)
             summary["rerun_source"] = str(spec.ctx.source)
             summary["rerun_checkout"] = create_worktree(spec.ctx.source, spec.ctx.commit, worktree)
@@ -442,6 +456,11 @@ class ContainerPhaseRunner:
             )
             for claim in claims:
                 results.append(sandbox.run(claim.command, claim.cwd))
+        except PatchTooLarge as exc:
+            summary["rerun_error"] = f"{type(exc).__name__}: {exc}"
+            return AuditResult(
+                AuditStatus.FAILED, (f"the agent's workspace changes are too large: {exc}",)
+            )
         except (WorktreeError, *_RUNTIME_FAILURES) as exc:
             summary["rerun_error"] = f"{type(exc).__name__}: {exc}"
             return AuditResult(

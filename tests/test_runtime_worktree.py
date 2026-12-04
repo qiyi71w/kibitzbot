@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from kibitzbot.runtime.environment import pin_customization_dirs
 from kibitzbot.runtime.settings import WORKSPACE_CUSTOMIZATION_DIRS
 from kibitzbot.runtime.worktree import (
+    PatchTooLarge,
     WorktreeError,
     apply_patch,
     create_worktree,
@@ -51,9 +53,70 @@ def _checkout(source: tuple[Path, str], dest: Path) -> Path:
     return dest
 
 
-def _patch(work: Path, source: tuple[Path, str]) -> bytes:
+def _scratch(work: Path) -> Path:
+    scratch = work.parent / f"{work.name}-scratch"
+    scratch.mkdir(exist_ok=True)
+    return scratch
+
+
+def _patch(work: Path, source: tuple[Path, str], **limits: int) -> bytes:
     repo, commit = source
-    return workspace_patch(work, repo, commit)
+    return workspace_patch(work, repo, commit, scratch=_scratch(work), **limits)
+
+
+def test_the_patch_is_made_in_the_run_scratch_directory_not_the_system_tmp(
+    tmp_path: Path, source: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _checkout(source, tmp_path / "work")
+    (work / "new.txt").write_text("new\n")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "no-system-tmp"))
+
+    patch = _patch(work, source)
+
+    assert b"+++ b/new.txt" in patch
+    assert list(_scratch(work).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "limits"),
+    [
+        ("big-new-file", {"max_bytes": 4096}),
+        ("grown-tracked-file", {"max_bytes": 4096}),
+        ("many-new-files", {"max_files": 20}),
+    ],
+)
+def test_changes_beyond_the_limits_fail_before_git_stores_them(
+    tmp_path: Path, source: tuple[Path, str], change: str, limits: dict[str, int]
+) -> None:
+    work = _checkout(source, tmp_path / "work")
+    if change == "big-new-file":
+        (work / "blob.bin").write_bytes(os.urandom(8192))
+    elif change == "grown-tracked-file":
+        (work / "data.bin").write_bytes(BINARY * 8)
+    else:
+        for index in range(21):
+            (work / f"f{index}.txt").write_text("x\n")
+
+    with pytest.raises(PatchTooLarge):
+        _patch(work, source, **limits)
+
+    assert list(_scratch(work).iterdir()) == []
+
+
+def test_ignored_and_same_size_files_do_not_count_toward_the_limits(
+    tmp_path: Path, source: tuple[Path, str]
+) -> None:
+    work = _checkout(source, tmp_path / "work")
+    (work / "build").mkdir()
+    (work / "build" / "out.o").write_bytes(os.urandom(65536))
+    (work / "data.bin").write_bytes(BINARY[::-1])
+    (work / "test_mean.py").write_text("assert True\n")
+
+    patch = _patch(work, source, max_bytes=4096, max_files=1)
+
+    assert b"test_mean.py" in patch
+    assert b"data.bin" in patch
+    assert b"out.o" not in patch
 
 
 def test_the_patch_is_taken_against_the_run_commit_whatever_the_checkout_git_holds(
@@ -174,7 +237,9 @@ def test_the_patch_leaves_the_pinned_customization_roots_out(tmp_path: Path) -> 
     (work / "README.md").write_text("# changed\n")
     repo = tmp_path / "source"
 
-    patch = workspace_patch(work, repo, git("-C", str(repo), "rev-parse", "HEAD"))
+    patch = workspace_patch(
+        work, repo, git("-C", str(repo), "rev-parse", "HEAD"), scratch=_scratch(work)
+    )
 
     assert b"README.md" in patch
     for name in WORKSPACE_CUSTOMIZATION_DIRS:
