@@ -16,6 +16,7 @@ from conftest import TARGET, Env, write_config
 from kibitzbot.cli import main
 from kibitzbot.phases import Phase
 from kibitzbot.profile import WriteStage
+from kibitzbot.store import JobStatus
 from kibitzbot.testing.fake_github import RecordedWrite
 from kibitzbot.testing.fake_runner import (
     classification_verdict,
@@ -351,3 +352,93 @@ def test_issue_reopened_before_its_webhook_arrives_is_not_closed_again(env: Env)
     record = env.store.get_issue(TARGET, 1)
     assert record is not None
     assert record.no_close
+
+
+def fail_once(
+    env: Env, method: str, path: str, *, status: int = 502, lose_response: bool = False
+) -> None:
+    """Make the first ``method`` request to ``path`` fail: GitHub answers ``status``
+    without applying it, or (``lose_response``) applies it and the response never arrives."""
+    handle = env.github._handle
+    pending = [True]
+
+    def handle_or_fail(request: httpx.Request) -> httpx.Response:
+        if pending and request.method == method and request.url.path == path:
+            pending.clear()
+            if not lose_response:
+                return httpx.Response(status)
+            handle(request)
+            raise httpx.ReadTimeout("response lost", request=request)
+        return handle(request)
+
+    env.github._handle = handle_or_fail  # type: ignore[method-assign]
+
+
+def test_reopen_routed_after_a_rerun_classified_triages_from_scratch(env: Env) -> None:
+    env.set_profile(stage="close-duplicates")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 3)
+    env.open_issue(1)
+    env.step()
+    assert executed(env).count("close") == 1
+
+    # Reopened on GitHub, its webhook late. An operator rerun classifies the issue, then
+    # GitHub fails its comment and the job goes back to the queue.
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    fail_once(env, "POST", f"/repos/{TARGET}/issues/1/comments")
+    assert env.orchestrator is not None
+    env.orchestrator.retry(TARGET, 1)
+    env.step()
+    assert len(env.runner.calls) == 2
+    assert len(env.store.jobs(JobStatus.QUEUED)) == 1
+
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    # A new Classification in a new session, not the rerun's Verdict; the close is refused.
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 3
+    assert env.runner.calls[2].session_ref.conversation_id is None
+    assert executed(env).count("close") == 1
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert record.no_close
+    assert env.state(TARGET, 1) == "reported"
+    assert env.store.jobs(JobStatus.QUEUED) == []
+
+
+def test_close_whose_response_was_lost_is_not_repeated_after_a_reopen(env: Env) -> None:
+    env.set_profile(stage="close-duplicates")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", lose_response=True)
+    env.open_issue(1)
+    env.step()
+    # GitHub closed the issue; kibitzbot never saw the answer and queued the job again.
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+    assert len(env.store.jobs(JobStatus.QUEUED)) == 1
+
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert executed(env).count("close") == 1
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
+    assert env.runner.calls[1].session_ref.conversation_id is None
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert record.no_close
+    assert env.state(TARGET, 1) == "reported"
+
+
+def test_close_github_refused_leaves_later_closes_possible(env: Env) -> None:
+    # A 4xx answer means GitHub did not close the issue: the next run may close it.
+    env.set_profile(stage="close-duplicates")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", status=403)
+    env.open_issue(1)
+    env.step()
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+
+    env.step()  # the queued job resumes and closes the issue
+    assert executed(env).count("close") == 1
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"

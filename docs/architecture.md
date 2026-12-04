@@ -94,7 +94,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 
 ## clone 池
 
-live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
+live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。live 任务第一次运行时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），任务固定在 fetch 到的那个提交上，clone 和提交随任务记进 SQLite；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。任务退回队列或重启后续跑时不再 fetch，沿用原来的提交，已完成阶段的 Verdict 和续跑的阶段因此看的是同一份代码；原提交已不在 clone 里时按 fetch 失败处理。由还不固定提交的旧版本开始、已有完成阶段却没有固定提交的任务，续跑时从头开始：已完成的阶段作废，会话清掉，重新 fetch 后在新会话里从第一个阶段跑起。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
 
 fetch 的远端由配置项 `clone_remote` 决定，默认 `https://github.com/{repo}.git`；测试和本机端到端运行把它指向本地的 bare repo。App 安装覆盖的仓库用安装 token 认证：token 只通过这一次 git 进程的环境变量（`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` 设置 `http.extraHeader`）交给 git，不写进 clone 的配置、remote URL、命令行参数或日志；App 未安装的公开仓库不带凭据读取。git 不读宿主的全局和系统配置。clone 池本身不挂进任何容器，容器只拿到从它 clone 出来、不带 remote 的 worktree，所以 token 和远端地址都不会进入运行环境。
 
@@ -185,12 +185,12 @@ Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出�
 
 没有 Pull requests 权限时，issues 列表里不出现 pull request，所以对账时按编号逐个抓列表跳过的编号。
 
-GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，索引逐页读到最后一页。编辑历史读不全时，这段文字按“没有编辑历史”处理；关闭和关联事件读不全时，这次抓取失败、条目不写入，留待下一次刷新或对账，不会存一份少了关闭原因或关联的记录。
+GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，索引逐页读到最后一页。编辑历史读不全时，这段文字按“没有编辑历史”处理；关闭和关联事件读不全时，或者条目的第一个 GraphQL 查询只返回错误、没有数据时，这次抓取失败、条目不写入，已存的记录保持原样，留待下一次刷新或对账，不会存一份少了关闭原因或关联的记录。GraphQL 正常应答、只是没有这个条目的数据时，文字仍按“没有编辑历史”处理。
 
 ### 保持最新
 
-- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。抓取失败时标记保留，下一轮再试。索引的 GitHub 额度低于 `[index] rate_floor` 时，这次刷新直接推迟（标记保留），不等额度重置，队列里的运行照常开始。
-- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。对账在自己的线程（或命令行）里运行，额度低于 `rate_floor` 时在原地等到重置再继续，不影响处理队列的线程。
+- **webhook**：有 profile 的仓库，`issues` 和 `issue_comment` 事件把对应条目标记为待刷新，`Orchestrator.step` 在处理事件之后、执行队列之前重新抓取。某个条目抓取失败时只保留它自己的标记，下一轮再试，其余条目照常刷新。索引的 GitHub 额度低于 `[index] rate_floor` 时，这一轮刷新整体推迟（标记保留），不等额度重置，也不再发出这类请求（包括查询仓库安装关系的请求），队列里的运行照常开始。
+- **对账**：`serve` 启动时和之后每隔 `[index] reconcile_hours`（默认 6 小时）对每个仓库对账一次。某个仓库第一次对账时回填全部历史（列出全部 issue，再补上列表里缺的编号）；之后只重抓上次对账开始前 10 分钟以来更新过的 issue、仍然打开的 pull request，以及新出现的编号。`kibitz index sync <owner/name> --full` 重新走一遍全部历史，顺带删掉已经删除或转走的条目。单个条目抓取失败时，对账记一条 `WARNING`、把它标记为待刷新，然后继续处理其他条目。对账在自己的线程（或命令行）里运行，额度低于 `rate_floor` 时在原地等到重置再继续，不影响处理队列的线程。
 - 每个条目整体替换，查询不会看到更新到一半的条目。每条记录带着它的 REST 数据读取的时间；读取更早（或 `updated_at` 更早）的记录不会覆盖已存的记录，所以对账用较早读出的 issues 列表时，不会盖掉 webhook 刷新写入的新内容。
 
 ### 截断时间点

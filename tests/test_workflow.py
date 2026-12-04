@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 import shutil
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -448,6 +450,38 @@ def test_draft_opened_just_before_a_crash_is_the_one_later_runs_append_to(
     assert env.store.drafts()[0].posts == 2
 
 
+def test_draft_found_after_a_crash_is_the_runs_opening_post(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # At the labels stage the opening post lists the labels it executed; the resumed run
+    # skips them as done, so its own rendering differs from the Draft GitHub accepted.
+    env.set_profile(stage="labels")
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.open_issue(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "record_draft_post", ProcessDied.raise_)
+        with pytest.raises(ProcessDied):
+            env.step()
+    assert "### Executed writes" in draft_body(env)
+
+    orchestrator = env.start([])
+    assert orchestrator.recover() == 1
+    env.step()
+    assert list(env.drafts()) == [1]
+    assert env.github.comments_of(SHADOW, 1) == []
+    assert env.store.drafts()[0].posts == 1
+    assert env.state(TARGET, 1) == "reported"
+
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    orchestrator = env.orchestrator
+    assert orchestrator is not None
+    orchestrator.retry(TARGET, 1)
+    env.step()
+    assert list(env.drafts()) == [1]
+    assert len(env.github.comments_of(SHADOW, 1)) == 1
+    assert env.store.drafts()[0].posts == 2
+
+
 def interrupted_after_classification(env: Env, remote: Path) -> str:
     """Classify issue 1 on the remote's first commit, die in Reproduction, then move the
     default branch on; returns the first commit."""
@@ -498,3 +532,30 @@ def test_resumed_run_whose_commit_is_gone_fails_without_fetching_another(
     assert record is not None
     assert f"pinned commit {first}" in (record.last_error or "")
     assert_no_target_writes(env)
+
+
+def test_job_resumed_from_a_database_without_pinned_commits_starts_over(
+    env: Env, tmp_path: Path
+) -> None:
+    # The job classified on the first commit under a release that did not pin commits;
+    # after the upgrade its database has the pin columns, empty.
+    first = interrupted_after_classification(env, tmp_path / "moving-remotes")
+    with closing(sqlite3.connect(env.db)) as conn:
+        conn.execute("ALTER TABLE jobs DROP COLUMN pinned_source")
+        conn.execute("ALTER TABLE jobs DROP COLUMN pinned_commit")
+        conn.commit()
+
+    orchestrator = env.start(
+        [
+            (Phase.CLASSIFICATION, succeeded(NEEDS_REPRO)),
+            (Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED)),
+        ]
+    )
+    assert orchestrator.recover() == 1
+    env.step()
+
+    calls = env.runner.calls
+    assert [c.phase for c in calls] == [Phase.CLASSIFICATION, Phase.REPRODUCTION]
+    assert calls[0].ctx.commit == calls[1].ctx.commit != first
+    assert calls[0].session_ref.conversation_id is None
+    assert env.state(TARGET, 1) == "reported"
