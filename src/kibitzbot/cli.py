@@ -63,6 +63,27 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("stage", choices=[s.value for s in WriteStage])
     stage.set_defaults(handler=_project_stage)
 
+    replay = commands.add_parser(
+        "replay", help="re-triage closed, fixed issues before and at their fix, and score it"
+    )
+    replay_commands = replay.add_subparsers(dest="replay_command", metavar="<command>")
+    replay_run = replay_commands.add_parser(
+        "run",
+        help="select issues as samples, queue their pre-fix and post-fix runs in the Replay "
+        "lane and run the queue (live jobs first; the Quota reserve applies)",
+    )
+    replay_run.add_argument("repo", metavar="<owner/name>")
+    replay_run.add_argument("numbers", metavar="<number>", type=int, nargs="+")
+    replay_run.add_argument(
+        "--again", action="store_true", help="replay versions that already have a result"
+    )
+    replay_run.set_defaults(handler=_replay_run)
+    replay_report = replay_commands.add_parser(
+        "report", help="Replay metrics per project and the detail of every run"
+    )
+    replay_report.add_argument("repo", metavar="<owner/name>", nargs="?")
+    replay_report.set_defaults(handler=_replay_report)
+
     index = commands.add_parser("index", help="the local issue index")
     index_commands = index.add_subparsers(dest="index_command", metavar="<command>")
     sync = index_commands.add_parser(
@@ -306,6 +327,82 @@ def _retry(args: argparse.Namespace) -> int:
     draft = orchestrator.store.draft_for(repo, number)
     if draft:
         print(f"Draft: {draft[0]}#{draft[1]}")
+    return 0
+
+
+def _replay_run(args: argparse.Namespace) -> int:
+    from kibitzbot.github import GitHubError
+    from kibitzbot.quota_guard import decision
+    from kibitzbot.replay.clone import ReplayCloneError
+    from kibitzbot.replay.report import VARIANT
+    from kibitzbot.service import RunLockBusy, build_orchestrator, run_lock
+
+    config = _config(args)
+    try:
+        orchestrator = build_orchestrator(config)
+        queued: list[int] = []
+        for number in args.numbers:
+            sample, jobs = orchestrator.queue_replay(args.repo, number, again=args.again)
+            queued += jobs
+            if sample.excluded is not None:
+                print(f"#{number}: excluded - {sample.excluded}")
+            elif not jobs:
+                print(f"#{number}: already replayed (use --again to run it again)")
+            else:
+                print(
+                    f"#{number}: fix PR #{sample.fix_pr}; pre-fix {sample.pre_fix_commit},"
+                    f" post-fix {sample.merge_commit}; queued jobs "
+                    + ", ".join(str(j) for j in jobs)
+                )
+    except (ValueError, OSError, GitHubError, ReplayCloneError) as exc:
+        print(f"kibitz: {exc}", file=sys.stderr)
+        return 1
+    try:
+        with run_lock(config.lock_file, wait=False):
+            orchestrator.recover()
+            orchestrator.step()
+    except RunLockBusy:
+        print("queued; the running serve will execute the jobs")
+        return 0
+    store = orchestrator.store
+    latest = store.latest_quota_reading()
+    for job_id in queued:
+        job = store.job(job_id)
+        line = f"job {job.id} {job.repo}#{job.number} {VARIANT[job.kind]}: {job.status.value}"
+        print(line + (f" - {job.result}" if job.result else ""))
+        if job.status is not JobStatus.QUEUED:
+            continue
+        gate = decision(store, job.run_type, latest, datetime.now(UTC))
+        if gate.allowed:
+            continue
+        at = latest.at.isoformat(timespec="seconds") if latest else "never"
+        print(f"  held by the Quota reserve (R {job.run_type.reserve_ratio:.2f}; reading {at}):")
+        for pool in gate.lines:
+            left = "unknown" if pool.remaining is None else f"{pool.remaining:.2%}"
+            print(
+                f"    {pool.pool.value}: {left} left, needs {pool.required:.2%}"
+                f" (reserve {pool.reserve:.2%} + c {pool.c * 100:.2f}pp)"
+            )
+    print(f"see: kibitz replay report {args.repo}")
+    return 0
+
+
+def _replay_report(args: argparse.Namespace) -> int:
+    from kibitzbot.replay.report import render, score_project
+
+    config = _config(args)
+    store = Store(config.database)
+    profiles = load_profiles(config.profiles_dir).profiles
+    repos = sorted({s.repo for s in store.replay_samples(args.repo)}, key=str.casefold)
+    if not repos:
+        print("no Replay samples" + (f" for {args.repo}" if args.repo else ""))
+        return 0
+    for repo in repos:
+        profile = profiles.get(repo.casefold())
+        if profile is None:
+            print(f"{repo}: no profile, cannot score")
+            continue
+        print("\n".join(render(score_project(store, repo, profile), profile, store)))
     return 0
 
 

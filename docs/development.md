@@ -29,6 +29,7 @@
 | `src/kibitzbot/heartbeat.py` | 服务健康判定、Uptime Kuma 推送与告警通道 |
 | `src/kibitzbot/github.py` | GitHub 访问的唯一入口：以 App 身份调用 REST（issue 索引另用 GraphQL 读编辑历史）；没有安装 App 的公开仓库用配置的公开只读安装读取 |
 | `src/kibitzbot/index/` | issue 索引：存储、按截断时间还原、从 GitHub 同步（webhook 刷新与对账）、搜索、MCP 查询工具和提示词查重候选 |
+| `src/kibitzbot/replay/` | Replay：样本选取（修复 PR 与修复前、修复后两个版本）、受限 clone 的构造与核验、Replay 任务的工作流、打分与 `replay report` |
 | `src/kibitzbot/profiles.py` | Project profile 的 YAML 加载与校验 |
 | `src/kibitzbot/onboarding.py` | 接入：收集仓库事实，生成 profile 草稿、镜像骨架和事实报告 |
 | `src/kibitzbot/store.py` | SQLite 状态存储 |
@@ -97,6 +98,7 @@ runner = FakePhaseRunner(
 - **额度 fake**（`kibitzbot.testing.fake_quota.FakeQuotaReader`）代替 `agy usage --json`：`reading` 是每次读取返回的读数，`then(...)` 让接下来的几次读取按顺序返回指定读数；`quota_reading` 构造两个池的读数，`login_required` 构造登录失效。赋给 `Env.quota` 后，下一次 `Env.start` 生效；`Env.quota` 为 `None` 时不读额度。
 - **Kuma 接收端**（`kibitzbot.testing.kuma.serve_kuma`）在本机随机端口上模拟 Kuma 的 push 监控，`pushes` 记录每次心跳的 `status` 和 `msg`。`Env.start(alerter=KumaAlerter(KumaPush(kuma.url)))` 让暂停立即推送 down，`Orchestrator.beat(push)` 推送一次心跳。
 - **CLI 读额度**：`[quota] agy_command` 可以指向 Harness fake（`python -m kibitzbot.testing.fake_agy --recording tests/fixtures/agy/usage-json`），`kibitz status` 就回放录制的 `agy usage --json`。
+- **Replay**：`tests/test_replay.py` 用本地 git 历史（修复分支经 merge 提交合入，之后还有新提交、标签和分支）和直接写入 `IndexStore` 的 issue、PR 记录驱动 `Orchestrator.queue_replay` 与队列。大多数用例用工作流 fake runner；检查运行记录的用例用真实的 `ContainerPhaseRunner` 加 fake 后端，断言每次运行（含第二步重跑）的 worktree 都来自该任务的受限 clone、只看得到截断提交及其祖先。
 
 ## 真实 Harness 测试
 
@@ -174,3 +176,35 @@ uv run kibitz --config "$DIR/kibitz.toml" status
 - 场景的 Docker 资源名以 `kibitze2e` 开头（`prepare --prefix` 可改）；结束后用 `docker volume rm kibitze2e-credentials kibitze2e-sessions` 删掉凭据和会话卷。
 
 `$DIR` 里有 agy 日志（含账号邮箱）、凭据副本和测试私钥，不要放进仓库。
+
+## Replay
+
+Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：修复前版本（修复 PR 合并提交的第一父提交）跑 Classification，需要复现且 profile 有可执行平台时再跑 Reproduction（含两步复现核查）；需要复现但没有可执行平台时，和 live 一样在静态证据核查通过后得到 `platform_unavailable`。修复后版本（合并提交本身）只跑 Classification，看它能否认出重复或“已修复”。Replay 不写 GitHub，也不产生 Draft；运行不开放 `search_web`。
+
+### 准备
+
+1. 同步 issue 索引：`kibitz index sync <owner/name>`。目标 issue 的标题和正文按它创建时的样子从索引重建；正文在之后被编辑过、又没有编辑历史可还原时，这个样本不运行，在报告里列为排除。
+2. 源 clone 来自 clone 池：`replay run` 选样本时和每个 Replay 任务开始时，都先像 live 运行一样把仓库的默认分支 fetch 进 `clone_pool` 下的裸 clone（不存在就新建，remote 由 `clone_remote` 决定）。修复 PR 的合并提交不在默认分支的历史里时，样本被排除并在报告里列出。
+3. `[quota]` 要配置好：Replay 受 Quota reserve 约束（R = 0.60），读不到额度时 Replay 任务不会开跑。
+
+### 运行与报告
+
+```bash
+kibitz replay run <owner/name> <number> [<number> ...]   # 选样本、入队、运行队列
+kibitz replay report [<owner/name>]                      # 指标与每次运行的明细
+```
+
+`replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`），已经有结果的版本不再重跑，加 `--again` 才会重跑。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
+
+每个 Replay 任务开始时构造自己的受限 clone：一个裸仓库，只有一个分支 `refs/heads/replay` 指向该版本的提交，没有 remote、标签和 reflog；构造方式是从 clone 池的裸 clone 只取这一个提交，构造后逐个核对对象库里的每个对象都能从这个提交到达，不满足就不运行。它作为 `RunContext.source` 交给 Phase runner，首次运行和第二步重跑的 worktree 都从它克隆；运行记录 `run.json` 的 `source`（重跑另有 `rerun_source`、`rerun_checkout`）记下这一点。`as_of` 是 issue 的创建时间，两个版本相同。任务结束后受限 clone 被删除，核验结果（提交、提交数、分支）留在状态库里，报告会列出。
+
+打分按项目给出：
+
+- **Classification 一致率**：只统计修复前的运行，在标签空间里比较。预测的 Classification 经 profile 的 `label_map` 得到标签，这个标签在 issue 现有的、能由某个 Classification 映射得到的标签里，就算一致；issue 没有这样的标签时不计入，在报告里列出。修复后的版本已经含有修复，正确的输出是 `duplicate` 加上指向修复的 `fixed_in`，所以修复后的 Classification 不计入一致率，只用下面的“已修复”识别率计分；报告照样列出它的 `primary` 和 `fixed_in`。
+- **修复前的重复误判数**：样本都有修复，修复前预测为 `duplicate` 的都算误判。
+- **修复后的“已修复”识别率**：`fixed_in` 指向该样本的修复 PR（`#N`、`owner/name#N`、PR 链接等）或它的合并提交（至少 7 位前缀）才算识别成功。
+- **复现被确认的比例**（只作参考）：修复前跑了 Reproduction 的样本中，结论为 `reproduced` 且核查通过的比例。
+
+阶段失败的运行不打分，在明细里列出错误。issue 实际标签里有一部分可能是报告者选的 issue 模板自动加的，而不是分诊结论，它们照样计入；报告把 issue 创建后 60 秒内就有的标签标为 `[at filing]`。明细里还有作者（是否仓库所有者）、修复 PR、两个版本的提交和每次阶段运行的运行记录编号。
+
+上线门槛（样本数、一致率等）由运营者根据报告判断，见 [Project profile 与接入](profiles.md)。
