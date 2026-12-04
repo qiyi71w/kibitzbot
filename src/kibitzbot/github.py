@@ -151,9 +151,18 @@ class GitHubApp:
     def labels(self, repo: str) -> list[str]:
         return [label["name"] for label in read_pages(self, repo, "/labels")]
 
-    def default_branch_head(self, repo: str) -> str:
-        branch = self._repo("GET", repo, "")["default_branch"]
-        return self._repo("GET", repo, f"/commits/{branch}")["sha"]
+    def default_branch(self, repo: str) -> str:
+        return self._repo("GET", repo, "")["default_branch"]
+
+    def installation_token(self, repo: str) -> str | None:
+        """The App's installation token for ``repo``; ``None`` when the App is not installed
+        there (a public repository is then read without credentials)."""
+        try:
+            return self._token(repo)
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
 
     def issue(self, repo: str, number: int) -> IssueSnapshot:
         data = self._repo("GET", repo, f"/issues/{number}")

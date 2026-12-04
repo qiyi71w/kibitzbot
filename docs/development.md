@@ -49,7 +49,7 @@ uv run pytest
 
 ### 容器运行环境
 
-`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。不调用模型，只需要基础镜像 `python:3.12-slim`。
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。不调用模型，只需要基础镜像 `python:3.12-slim`。
 
 ## 两种 fake
 
@@ -141,3 +141,34 @@ uv run pytest -s tests/test_real_runtime.py
 | `KIBITZ_REAL_262_ISSUE` | GitHub REST API 返回的 #262 issue JSON |
 
 状态目录里的运行记录含 agy 日志（有账号邮箱）和凭据，不要放进仓库。
+
+## 本机端到端运行
+
+`kibitzbot.testing.local_e2e` 搭一个合成场景，让 `serve` 用真实的 Phase runner 和真实的 agy 跑完“分类 → 复现 → 核查 → Draft”。GitHub 一侧全部是本地的：clone 池的远端是本地 bare repo，里面是一个带已知 bug 的小程序（`calc.py` 的 `mean` 除以个数减一）；fake GitHub 通过 HTTP 提供描述这个 bug 的 issue 和 shadow 仓库；App 密钥是现场生成的测试密钥对；profile 声明 `linux`、写入阶段 `shadow`，Exec 镜像直接用 `python:3.12-slim`。只有 agy 的模型调用离开本机，一次完整运行是两次 `agy -p`（Classification 和续接会话的 Reproduction），消耗额度。
+
+```bash
+DIR="$HOME/kibitz-e2e"     # 空目录，放在仓库之外
+uv run python -m kibitzbot.testing.local_e2e prepare "$DIR"
+uv run python -m kibitzbot.testing.local_e2e login "$DIR" \
+  --token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
+  --scope "$HOME/.config/antigravity/credential-user-scope"
+
+# 终端 1：fake GitHub（默认端口 18080）
+uv run python -m kibitzbot.testing.local_e2e github "$DIR"
+
+# 终端 2：serve。黑洞代理让任何漏向外网的 GitHub 请求直接失败
+HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost \
+  uv run kibitz --config "$DIR/kibitz.toml" serve
+
+# 终端 3：排一次分诊，由 serve 执行
+uv run kibitz --config "$DIR/kibitz.toml" retry kibitz-e2e/calc#1
+uv run kibitz --config "$DIR/kibitz.toml" status
+```
+
+- `login` 把 agy 登录复制进 `$DIR/state/runtime` 的凭据存储，原文件不会被修改。
+- `retry` 在 `serve` 持有运行锁时只排队，打印任务编号；`serve` 在下一次检查队列时执行（场景配置的 `poll_seconds` 是 5）。
+- fake GitHub 把收到的每个请求追加到 `$DIR/github-requests.jsonl`：方法、路径、凭据种类、状态码，写请求还有请求体。Draft 是发往 `kibitz-e2e/kibitzbot-shadow` 的 `POST`，正文含两个阶段的 Verdict 和待执行的写操作。
+- 运行记录在 `$DIR/state/runtime/records/<运行 ID>/`：`run.json`（阶段、模式、提交、容器镜像、MCP 握手、命令数、核查结论、用量）、`stdout`（agy 的 stream-json）、`exec.jsonl`（MCP 执行记录）、`agy.log`。SQLite 里每个阶段的运行行指向对应的 `exec.jsonl`。
+- 场景的 Docker 资源名以 `kibitze2e` 开头（`prepare --prefix` 可改）；结束后用 `docker volume rm kibitze2e-credentials kibitze2e-sessions` 删掉凭据和会话卷。
+
+`$DIR` 里有 agy 日志（含账号邮箱）、凭据副本和测试私钥，不要放进仓库。

@@ -14,9 +14,13 @@ New issue lifecycle::
                                             +-> needs-info
     any phase failure -> failed, or back to queued for auth_failed / quota_exhausted, or for
     any other error when the quota re-read right after it shows a pool at 0
+    clone pool fetch failure (before any phase) -> failed
 
 An issue marked never-close (reopened after kibitzbot closed it) is never closed again: a
 duplicate Verdict on it ends ``reported`` and its close is refused.
+
+Each run starts by fetching the default branch into the repository's clone in the clone
+pool; the run is pinned to the fetched commit.
 
 Each phase's Verdict is stored as it completes, so a job that is re-queued or interrupted
 by a restart resumes at the first phase without a Verdict, continuing the issue's stored
@@ -34,9 +38,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
 from typing import Any, Protocol, cast
 
+from kibitzbot.clone_pool import CloneError, ClonePool
 from kibitzbot.context import RunContext
 from kibitzbot.drafts import PhaseRecord, WriteKind, WriteOp
 from kibitzbot.github import GitHubApp
@@ -131,7 +135,7 @@ class TriageWorkflow:
         github: GitHubApp,
         runner: PhaseRunner,
         writes: WritePublisher,
-        clone_pool: Path,
+        clones: ClonePool,
         clock: Callable[[], datetime],
         explanation_limit: int,
         failure_watch: FailureWatch,
@@ -140,7 +144,7 @@ class TriageWorkflow:
         self._github = github
         self._runner = runner
         self._writes = writes
-        self._clone_pool = clone_pool
+        self._clones = clones
         self._clock = clock
         self._explanation_limit = explanation_limit
         self._watch = failure_watch
@@ -153,11 +157,11 @@ class TriageWorkflow:
                 self._store.finish_job(job.id, "issue closed before triage", self._clock())
             return JobOutcome(False, "issue closed before triage")
         issue = snapshot.issue
-        ctx = RunContext.live(
-            job.repo,
-            self._github.default_branch_head(job.repo),
-            self._clone_pool.joinpath(*job.repo.split("/")),
-        )
+        try:
+            source, commit = self._clones.sync(job.repo, self._github.default_branch(job.repo))
+        except CloneError as exc:
+            return self._fail(job, f"clone pool: {exc}")
+        ctx = RunContext.live(job.repo, commit, source)
         done = self._store.completed_runs(job.id)
         records: list[PhaseRecord] = []
         writes = [WriteOp(WriteKind.REACTION, {"content": EYES})]

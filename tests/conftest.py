@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from kibitzbot.alerts import Alerter, RecordingAlerter
+from kibitzbot.clone_pool import ClonePool
 from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
 from kibitzbot.quota import QuotaReader
@@ -24,6 +25,7 @@ from kibitzbot.service import Orchestrator, ProjectRegistry, WebhookReceiver
 from kibitzbot.store import Store
 from kibitzbot.testing.fake_github import DEFAULT_LABELS, FakeGitHub, generate_app_key
 from kibitzbot.testing.fake_runner import FakePhaseRunner
+from kibitzbot.testing.repos import make_bare_repo
 from kibitzbot.testing.webhooks import delivery, issue_opened
 
 APP_ID = "4242"
@@ -70,6 +72,7 @@ def write_config(env: Env, api_url: str, *, script: str = "[]\n", extra: str = "
 database = "state/kibitz.db"
 profiles_dir = "profiles"
 clone_pool = "clones"
+clone_remote = "{env.remotes}/{{repo}}"
 {extra}
 [github]
 app_id = {APP_ID}
@@ -94,6 +97,16 @@ def app_key() -> tuple[str, str]:
     return generate_app_key()
 
 
+@pytest.fixture(scope="session")
+def remotes(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Local stand-ins for the GitHub remotes of the profiled test repositories, shared
+    read-only by every test (the clone pool only fetches from them)."""
+    root = tmp_path_factory.mktemp("remotes")
+    for repo in (TARGET, DESKTOP):
+        make_bare_repo(root / repo, {"README.md": f"{repo}\n"})
+    return root
+
+
 class Clock:
     def __init__(self) -> None:
         self.now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
@@ -110,6 +123,8 @@ class Env:
     tmp: Path
     github: FakeGitHub
     private_key: str
+    remotes: Path
+    """Where the clone pool fetches from: ``<remotes>/<owner>/<name>``."""
     clock: Clock = field(default_factory=Clock)
     runner: FakePhaseRunner = field(default_factory=lambda: FakePhaseRunner([]))
     alerter: RecordingAlerter = field(default_factory=RecordingAlerter)
@@ -153,7 +168,9 @@ class Env:
             shadow_repo=SHADOW,
             operator=OPERATOR,
             app_slug="kibitzbot",
-            clone_pool=self.tmp / "clones",
+            clones=ClonePool(
+                self.tmp / "clones", f"{self.remotes}/{{repo}}", app.installation_token
+            ),
             clock=self.clock,
             alerter=alerter or self.alerter,
             explanation_limit=explanation_limit,
@@ -216,7 +233,7 @@ class Env:
 
 
 @pytest.fixture
-def env(tmp_path: Path, app_key: tuple[str, str]) -> Env:
+def env(tmp_path: Path, app_key: tuple[str, str], remotes: Path) -> Env:
     private, public = app_key
     github = FakeGitHub(APP_ID, public)
     github.add_repo(TARGET, 1, labels=(*DEFAULT_LABELS, "needs-info"))
@@ -227,6 +244,6 @@ def env(tmp_path: Path, app_key: tuple[str, str]) -> Env:
     profiles.mkdir()
     (profiles / "widgets.yaml").write_text(profile_yaml(TARGET))
     (profiles / "desktop.yaml").write_text(profile_yaml(DESKTOP, "[windows, macos]"))
-    result = Env(tmp_path, github, private)
+    result = Env(tmp_path, github, private, remotes)
     result.start()
     return result

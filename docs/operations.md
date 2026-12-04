@@ -7,7 +7,8 @@
 ```toml
 database = "state/kibitz.db"          # SQLite 状态库；同目录下的 kibitz.db.lock 是运行锁
 profiles_dir = "profiles"             # Project profile 目录（*.yaml）
-clone_pool = "/srv/kibitz/clones"     # 各仓库的 clone 池，按 <owner>/<name> 存放
+clone_pool = "state/clones"           # 各仓库的 bare clone，按 <owner>/<name> 存放，见架构的 clone 池
+# clone_remote = "https://github.com/{repo}.git"   # clone 池 fetch 的远端；不含 :// 时是本地路径
 port = 8787                           # 只监听 127.0.0.1
 poll_seconds = 30                     # 没有 webhook 唤醒时多久检查一次队列
 explanation_limit = 2000              # 评论里 agent 撰写的每段文字最多保留的字符数
@@ -25,8 +26,14 @@ repo = "<owner>/kibitzbot-shadow"     # 接收 Draft 的私有仓库
 operator = "<运营者的 GitHub 登录名>"   # 只有这个账号的回复算评审
 
 [runner]
-kind = "fake"                         # Phase runner 的实现
-script = "runner-script.yaml"         # fake runner 回放的阶段结果
+kind = "container"                    # Phase runner 的实现：container（真实）或 fake
+state_dir = "state/runtime"           # 运行环境的状态目录：凭据存储、会话、共享缓存、运行记录
+# container_runtime = "runsc"         # 两类容器的 OCI 运行时；省略时用 Docker daemon 的默认值
+# prefix = "kibitz"                   # 容器、网络、卷的名字前缀
+# [runner.print_timeouts]             # 每个阶段的 --print-timeout，单位秒
+# classification = 900
+# reproduction = 2700
+# follow_up = 2700
 
 [quota]
 agy_home = "/srv/kibitz/quota-home"   # 读额度时 agy 的 HOME，里面放 agy 的凭据文件
@@ -40,6 +47,8 @@ kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push �
 App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。Kuma push 地址文件的权限不是 600（组或其他用户可读）时，服务拒绝启动。
 
 `[quota]` 和 `[alerts]` 可以省略：没有 `[quota]` 时不读额度，受 Quota reserve 约束的运行一律不开跑，登录失效和额度耗尽也不会暂停队列；没有 `[alerts]` 时告警只写服务日志，不推送心跳。生产部署两者都要配置。`[quota]` 的 HOME 里要有 agy 的凭据文件（`.gemini/antigravity-cli/antigravity-oauth-token`），与阶段运行使用的是同一份凭据。
+
+`[runner] kind = "container"` 是真实的 Phase runner：每个阶段在本机 Docker 上起 Harness 和 Exec container，见[架构](architecture.md#运行环境)。Exec 镜像定义取自 `profiles_dir` 下的 `images/`。`state_dir` 的凭据存储要先放一份 agy 登录：用 `DockerBackend(runtime_config(config)).credentials.install(<token 文件>, <credential-user-scope 文件>)` 复制进去一次（`kibitzbot.service.runtime_config`），原文件不会被修改；之后 agy 刷新 token 时写回的是这份副本。
 
 `[runner] kind = "fake"` 使用工作流 fake runner，按 `script` 文件的顺序回放阶段结果，格式见 `kibitzbot.testing.runner_script`。它只用于受控的测试和冒烟，内容必须是合成的。
 

@@ -52,6 +52,7 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
                        └─▶ reproducing ─┬─▶ reported     reproduced / not_reproduced / platform_unavailable
                                         └─▶ needs-info   复现缺信息
 任一阶段失败 ─▶ failed，或者回到 queued（auth_failed、quota_exhausted，或失败后重读额度发现某个池为 0）
+clone 池 fetch 失败（任何阶段之前）─▶ failed
 ```
 
 - Reproduction 续接 Classification 的会话，只在 profile 声明了可执行平台时进入。agent 判断这个 issue 只会出现在别的平台上时，结论是 `platform_unavailable`，必须写明 `required_platform` 和 `static_findings`；`needs_info` 必须列出 `missing_info`。缺这些字段的 Verdict 按 `schema_invalid` 处理（`kibitzbot.verdict.outcome_problems`）。
@@ -69,6 +70,12 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
 ### 崩溃恢复
 
 每个阶段的 Verdict 一完成就写进运行记录，会话 ID 存在 issue 上。服务重启后，上次没跑完的运行回到队列，从第一个还没有 Verdict 的阶段继续，并续接原来的会话。
+
+## clone 池
+
+live 运行的代码来自 clone 池（`kibitzbot.clone_pool.ClonePool`）：每个接入仓库在 Orchestrator 的状态目录下有一个 bare clone，按 `<owner>/<name>` 存放（配置项 `clone_pool`）。每次 live 分诊开始时，Orchestrator 经 GitHub API 取默认分支名，把这个分支 fetch 进 clone（不存在时先完整 clone 一份，建好后才放到位），本次运行固定在 fetch 到的那个提交上；Phase runner 再从这个 clone 建每次运行的 worktree。这样运行用的提交一定在 source 里。fetch 失败时不进入任何阶段：issue 进入 `failed`，原因以 `clone pool:` 开头，修好后用 `kibitz retry` 重跑。读取 GitHub API 失败时与其他 API 失败一样，任务回到队列。
+
+fetch 的远端由配置项 `clone_remote` 决定，默认 `https://github.com/{repo}.git`；测试和本机端到端运行把它指向本地的 bare repo。App 安装覆盖的仓库用安装 token 认证：token 只通过这一次 git 进程的环境变量（`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` 设置 `http.extraHeader`）交给 git，不写进 clone 的配置、remote URL、命令行参数或日志；App 未安装的公开仓库不带凭据读取。git 不读宿主的全局和系统配置。clone 池本身不挂进任何容器，容器只拿到从它 clone 出来、不带 remote 的 worktree，所以 token 和远端地址都不会进入运行环境。
 
 ## 运行环境
 

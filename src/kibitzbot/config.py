@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from kibitzbot.clone_pool import GITHUB_REMOTE
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 
 DEFAULT_API_URL = "https://api.github.com"
@@ -71,7 +72,8 @@ class Config:
     database: Path
     profiles_dir: Path
     clone_pool: Path
-    """Directory of per-repository clones (``<owner>/<name>``) used as the live run source."""
+    """Directory of per-repository bare clones (``<owner>/<name>``), the live run source;
+    kept in the Orchestrator's own state directory."""
     github: GitHubConfig
     shadow: ShadowConfig
     runner: RunnerConfig
@@ -85,6 +87,9 @@ class Config:
     alerts: AlertsConfig | None = None
     """``None``: alerts are only logged and no heartbeat is pushed."""
     heartbeat_seconds: float = 300.0
+    clone_remote: str = GITHUB_REMOTE
+    """Where the clone pool fetches from: ``{repo}`` becomes ``<owner>/<name>``. A value
+    without ``://`` is a local path (tests and local end-to-end runs)."""
 
     @property
     def lock_file(self) -> Path:
@@ -107,8 +112,9 @@ def load_config(path: Path) -> Config:
     shadow = _require(data, "shadow", dict, "config")
     runner = _require(data, "runner", dict, "config")
     runner_options = {k: v for k, v in runner.items() if k != "kind"}
-    if "script" in runner_options:
-        runner_options["script"] = file(runner, "script", "runner")
+    for key in ("script", "state_dir"):
+        if key in runner_options:
+            runner_options[key] = file(runner, key, "runner")
     port = _require(data, "port", int, "config") if "port" in data else 8787
     explanation_limit = DEFAULT_EXPLANATION_LIMIT
     if "explanation_limit" in data:
@@ -134,6 +140,14 @@ def load_config(path: Path) -> Config:
     if "alerts" in data:
         table = _require(data, "alerts", dict, "config")
         alerts = AlertsConfig(kuma_push_url_file=file(table, "kuma_push_url_file", "alerts"))
+    clone_remote = GITHUB_REMOTE
+    if "clone_remote" in data:
+        clone_remote = _require(data, "clone_remote", str, "config")
+        if "{repo}" not in clone_remote:
+            raise ConfigError("config: 'clone_remote' must contain '{repo}'")
+        if "://" not in clone_remote:
+            local = Path(clone_remote).expanduser()
+            clone_remote = str(local if local.is_absolute() else base / local)
     return Config(
         database=file(data, "database", "config"),
         profiles_dir=file(data, "profiles_dir", "config"),
@@ -156,6 +170,7 @@ def load_config(path: Path) -> Config:
         quota=quota,
         alerts=alerts,
         heartbeat_seconds=float(data.get("heartbeat_seconds", 300.0)),
+        clone_remote=clone_remote,
     )
 
 

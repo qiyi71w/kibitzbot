@@ -15,7 +15,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,17 +25,26 @@ from typing import Any
 import httpx
 
 from kibitzbot.alerts import Alerter, RecordingAlerter
-from kibitzbot.config import Config
+from kibitzbot.clone_pool import ClonePool
+from kibitzbot.config import Config, ConfigError
 from kibitzbot.drafts import DraftPublisher, parse_review
 from kibitzbot.github import GitHubApp, GitHubError
-from kibitzbot.harness.agy import AgyHarness
+from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS, AgyHarness
 from kibitzbot.heartbeat import Health, KumaAlerter, KumaPush, load_push_url, queue_health
+from kibitzbot.phases import Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.profiles import load_profiles, missing_labels
 from kibitzbot.quota import QuotaReader
 from kibitzbot.quota_guard import READ_INTERVAL, QuotaGuard
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.runner import PhaseRunner
+from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
+from kibitzbot.runtime.mcp import McpTool
+from kibitzbot.runtime.phase_runner import (
+    ContainerPhaseRunner,
+    DuplicateCandidates,
+    no_issue_index,
+)
 from kibitzbot.store import Job, JobKind, Lane, ReviewDecision, Store, TimedReading
 from kibitzbot.trigger import (
     AUTHOR_RATE_WINDOW,
@@ -187,7 +196,7 @@ class Orchestrator:
         shadow_repo: str,
         operator: str,
         app_slug: str,
-        clone_pool: Path,
+        clones: ClonePool,
         clock: Clock = utc_now,
         alerter: Alerter | None = None,
         explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
@@ -208,7 +217,7 @@ class Orchestrator:
             store, github, DraftPublisher(github, shadow_repo), self.alerter, clock
         )
         self._workflow = TriageWorkflow(
-            store, github, runner, self._writes, clone_pool, clock, explanation_limit, self.quota
+            store, github, runner, self._writes, clones, clock, explanation_limit, self.quota
         )
 
     # Entry points ---------------------------------------------------------------------
@@ -462,15 +471,77 @@ def _association_of(login: str, issue: dict[str, Any]) -> str:
 # Wiring -------------------------------------------------------------------------------
 
 
-def _fake_runner(options: Mapping[str, Any]) -> PhaseRunner:
+def _fake_runner(config: Config) -> PhaseRunner:
     from kibitzbot.testing.fake_runner import FakePhaseRunner
     from kibitzbot.testing.runner_script import load_runner_script
 
-    return FakePhaseRunner(load_runner_script(Path(options["script"])))
+    return FakePhaseRunner(load_runner_script(Path(config.runner.options["script"])))
 
 
-RUNNER_FACTORIES: dict[str, Callable[[Mapping[str, Any]], PhaseRunner]] = {
+CONTAINER_OPTIONS = frozenset({"state_dir", "container_runtime", "prefix", "print_timeouts"})
+"""``[runner]`` settings of ``kind = "container"``, each a ``RuntimeConfig`` field."""
+
+
+def runtime_config(config: Config) -> RuntimeConfig:
+    """The run environment's settings from ``[runner]`` (``kind = "container"``); Exec
+    image definitions come from the config's ``profiles_dir``."""
+    options = config.runner.options
+    unknown = sorted(set(options) - CONTAINER_OPTIONS)
+    if unknown:
+        raise ConfigError(f"runner: unknown setting(s) for kind 'container': {', '.join(unknown)}")
+    if "state_dir" not in options:
+        raise ConfigError("runner: missing 'state_dir' for kind 'container'")
+    timeouts = dict(DEFAULT_PRINT_TIMEOUTS)
+    table = options.get("print_timeouts", {})
+    if not isinstance(table, dict):
+        raise ConfigError("runner: 'print_timeouts' must be a table of seconds per phase")
+    for name, seconds in table.items():
+        try:
+            phase = Phase(name)
+        except ValueError:
+            raise ConfigError(f"runner: print_timeouts: unknown phase {name!r}") from None
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0:
+            raise ConfigError(f"runner: print_timeouts.{name} must be a positive number")
+        timeouts[phase] = float(seconds)
+    extra: dict[str, Any] = {}
+    for key in ("container_runtime", "prefix"):
+        if key in options:
+            if not isinstance(options[key], str) or not options[key]:
+                raise ConfigError(f"runner: {key!r} must be a non-empty string")
+            extra[key] = options[key]
+    return RuntimeConfig(
+        state_dir=Path(options["state_dir"]),
+        profiles_dir=config.profiles_dir,
+        print_timeouts=timeouts,
+        **extra,
+    )
+
+
+def container_runner(
+    config: Config,
+    *,
+    extra_tools: Sequence[McpTool] = (),
+    duplicate_candidates: DuplicateCandidates = no_issue_index,
+) -> ContainerPhaseRunner:
+    """The real Phase runner: Harness and Exec containers on the local Docker daemon.
+
+    ``extra_tools`` are further MCP tools offered next to ``exec_command`` and
+    ``duplicate_candidates`` lists likely duplicates for the Classification prompt; by
+    default there are none of either.
+    """
+    backend = DockerBackend(runtime_config(config), extra_tools=extra_tools)
+    return ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=backend.config.print_timeouts,
+        duplicate_candidates=duplicate_candidates,
+    )
+
+
+RUNNER_FACTORIES: dict[str, Callable[[Config], PhaseRunner]] = {
     "fake": _fake_runner,
+    "container": container_runner,
 }
 """Phase runner implementations selectable with ``[runner] kind`` in the config."""
 
@@ -510,16 +581,17 @@ def build_orchestrator(
         clock=clock,
         installation_lookup=store.installation_for,
     )
+    runner = factory(config)
     push = kuma_push(config)
     return Orchestrator(
         store,
         github,
         ProjectRegistry(config.profiles_dir, github),
-        factory(config.runner.options),
+        runner,
         shadow_repo=config.shadow.repo,
         operator=config.shadow.operator,
         app_slug=config.github.app_slug,
-        clone_pool=config.clone_pool,
+        clones=ClonePool(config.clone_pool, config.clone_remote, github.installation_token),
         clock=clock,
         alerter=KumaAlerter(push) if push is not None else None,
         explanation_limit=config.explanation_limit,
