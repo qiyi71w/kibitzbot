@@ -147,7 +147,7 @@ App 私钥和 Kuma push 地址从安全的渠道复制过去，再 `chown kibitz
 
 ## 6. 镜像和 agy 登录
 
-Harness 镜像和 profile 的 Exec 镜像在第一次运行时自动构建；也可以先以服务的身份构建一次，确认白名单够用：服务启动后第一次读额度就会构建 Harness 镜像。构建 Harness 镜像要临时放行 apt 源和 agy 的下载主机（见白名单末尾的注释）。
+Harness 镜像和 profile 的 Exec 镜像在第一次运行时自动构建；也可以先以服务的身份构建一次，确认白名单够用：服务启动后第一次读额度就会构建 Harness 镜像。构建 Harness 镜像要临时放行 apt 源和 agy 的下载主机（见白名单末尾的注释）；基于 Debian 的 Exec 镜像要临时放行 `deb.debian.org`，见[运维](operations.md#exec-镜像的首次构建)。
 
 登录在一个一次性的 Harness 容器里完成，凭据只写进一个 Docker 卷：
 

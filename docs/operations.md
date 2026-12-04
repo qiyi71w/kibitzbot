@@ -105,6 +105,8 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | `kibitz index sync <owner/name> [--full]` | 立即对账一个仓库的 issue 索引（第一次是回填），见 [issue 索引](#issue-索引) |
 | `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
 | `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
+| `kibitz replay run <owner/name> <number> [<number> ...] [--again]` | 对已关闭、有修复 PR 的 issue 选样本，排入修复前、修复后两个 Replay 任务并运行队列，见[开发与测试](development.md#replay) |
+| `kibitz replay report [<owner/name>]` | 各项目的 Replay 指标和每次运行的明细，用于[升档门槛](#升档门槛) |
 | `kibitz credentials install (--from-volume <卷> \| --files <token> <scope>)` | 把 agy 登录复制进凭据存储，见 [agy 凭据](#agy-凭据) |
 | `kibitz credentials status` | 凭据存储里有没有登录及其指纹 |
 | `kibitz webhook set-url <https URL>` | 把 App 的 webhook 指向这个地址，secret 取自 `[github] webhook_secret_file`（不显示），格式为 JSON，校验 TLS |
@@ -125,6 +127,18 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 
 profile 加载时先核对格式：未知字段、缺少必填字段、取值不合法，或者两个文件声明同一个仓库，这个 profile 都不会被使用，`kibitz status` 会列出原因。第一次处理某个仓库的事件之前，还要核对 profile 映射的标签在仓库里都存在；缺少标签时项目暂停，它的事件被忽略、任务记为 `failed`，修好之后再次使用时会重新核对。部署 profile 之前用 `kibitz profile validate` 做同样的两项核对；格式说明见 [Project profile 与接入指南](profiles.md)。
 
+## Exec 镜像的首次构建
+
+profile 的 Exec 镜像在第一次需要时由服务构建，标签带定义内容的哈希，定义不变就不会重新构建。构建同样经主机出网代理，只能访问白名单里的主机。
+
+基于 Debian 的 Exec 镜像（例如 `profiles/images/readboard/`，`FROM debian:trixie-slim`）构建时要用 apt 从 `deb.debian.org` 下载软件包，默认白名单里没有这个主机。第一次构建这类镜像之前：
+
+1. 备份安装的白名单，在末尾临时加上 `deb.debian.org`（代理每个请求都重新读白名单，不需要重启）；
+2. 触发这个镜像的第一次构建（例如对这个项目跑一次 Replay 冒烟），确认构建成功；
+3. 把白名单恢复成备份，并用 `sha256sum` 核对与备份一致。
+
+这一步只影响构建：Exec container 运行时经自己的出网代理只能访问镜像目录里 `egress.txt` 列出的主机，临时放行的主机不会因此对运行开放。白名单末尾的注释列出了所有只在构建时临时放行的主机，见 `deploy/host/egress-allow.txt`。
+
 ## 写入阶段
 
 bot 对目标仓库的写操作分四级开放，从低到高：
@@ -142,7 +156,24 @@ bot 对目标仓库的写操作分四级开放，从低到高：
 - 标签只用 profile 映射过、仓库里也确实存在的标签；`needs-info` 状态按 profile 中 `needs-info` 的映射打标签。没有映射的不打；映射了但写入时仓库里已经没有的标签也不打，bot 从不新建标签。
 - 以 duplicate 关闭时 `state_reason` 为 `duplicate`。bot 关闭过的 issue 被 reopen 后，bot 从头重新分诊（新的会话），并永久标记“不再关闭”：之后对它的任何关闭都被拒绝并记录下来；这次运行有 Draft 时，Draft 把它列为被拒绝的写操作。reopen 送到时如果这个 issue 还有排队中的分诊任务（例如退回队列的重跑），这个任务作废，它已完成的阶段不再复用。bot 关闭过、现在又是打开状态的 issue，即使 reopen 事件还没送到或还没处理，关闭同样被拒绝；队列每取一个任务之前都先处理已收到的事件。
 - 发出关闭请求之前先在 SQLite 记下这次关闭。GitHub 明确拒绝（4xx）时清掉记录；响应丢失、结果不明时，这个 issue 按“bot 关闭过”处理，不会再关一次，之后的 reopen 同样设下“不再关闭”标记并从头重新分诊。
-- 把项目调到 `shadow` 以上之前，要先满足 Replay 和 Draft 评审的退出条件。私有的测试沙盒仓库可以在受控测试时临时调高，测完恢复成 `shadow`；生产项目不为测试上调。
+- 把项目调到 `shadow` 以上之前，要先满足[升档门槛](#升档门槛)。私有的测试沙盒仓库可以在受控测试时临时调高，测完恢复成 `shadow`；生产项目不为测试上调。
+
+### 升档门槛
+
+升档按项目判断，以下五项都满足之后，才把这个项目的 profile `write_stage` 调到 `shadow` 以上：
+
+| 条件 | 门槛 | 在哪里看 |
+|---|---|---|
+| Replay 样本数 | 至少 40 个 | `kibitz replay report <owner/name>` 的 `samples: … runnable` |
+| Classification 一致率 | ≥ 80% | 同一份报告的 `Classification agreement (pre-fix only)` |
+| 修复前的重复误判 | 0 | `pre-fix duplicate misjudgments: 0 of <n>` |
+| 修复后的“已修复”识别率 | ≥ 70% | `post-fix "fixed" recognition` |
+| Draft 评审通过 | 至少 10 份 | `kibitz drafts` 中 `latest review: approve` 的 Draft 数 |
+
+- 各项的计分口径见[开发与测试](development.md#运行与报告)：一致率不计没有可映射标签的 issue，阶段失败的运行不打分，比率后面的分母就是实际计入的运行数。`reproduction confirmed` 只作参考，不是门槛。
+- Replay 的运行不开放 `search_web`，live 运行开放，所以 Replay 的分数衡量的是不带搜索的配置；带搜索的 live 配置由 Shadow mode 下的 Draft 评审来评估。
+- Draft 的评审记在当时最新的那份 Draft 帖子上，`kibitz drafts` 显示的是每个 Draft 最近一份帖子的结论；之后的运行追加新帖子时，这份 Draft 回到未评审，要重新评审。
+- 达到门槛后逐级调高：改 profile 的 `write_stage`，部署后重启 `kibitz serve`（profile 在服务启动时加载），`kibitz status` 核对实际阶段。任何时候都可以用下面的急停开关退回 `shadow`。
 
 ### 急停开关
 

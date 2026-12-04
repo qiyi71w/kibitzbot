@@ -4,12 +4,23 @@
 
 ## 状态
 
-开发中，尚未部署到生产环境。服务主链路已经实现：webhook 接收、触发策略、运行队列、issue 状态机、评论渲染、按写入阶段执行或转成 Draft 的 GitHub 写入，以及 agy 的 Harness adapter。真实的运行环境（本机 Docker 上的 Harness 和 Exec container，驱动真实的 agy）已经能在本机跑通“分类 → 复现 → 核查 → Draft”，首次运行的步骤见[本机端到端运行](docs/development.md#本机端到端运行)。所有项目目前都停在 Shadow mode。
+v1 已部署在一台 aarch64 Linux 主机上运行。私有的测试仓库在受控测试中依次走过全部写入阶段（`labels`、`comments`、`close-duplicates`，包括 reopen 之后不再关闭和运行中急停），测完已恢复为 `shadow`。第一个真实项目 `qiyi71w/readboard` 已以 Shadow mode 启用：bot 照常处理它的 issue，但不往这个仓库写任何东西，计划的写操作都以 Draft 发到单独的 shadow 仓库，由运营者评审。生产项目在达到[升档门槛](docs/operations.md#升档门槛)之前不会调到 `shadow` 以上。
+
+## 快速开始
+
+需要：一台 Linux 主机、一个安装在目标仓库上的 GitHub App、一个接收 Draft 的私有 shadow 仓库，以及一个 agy 账号。
+
+1. 按[安装](docs/install.md)部署：专用用户与出网过滤、rootless Docker 与 gVisor、配置和秘密、agy 登录、服务单元和 webhook 入口。
+2. 接入一个仓库：用 `kibitz profile draft <owner/name>` 生成 profile 草稿，补全后放进配置的 `profiles_dir`，`kibitz profile validate` 全部 `ok` 后重启服务，步骤见[接入一个仓库](docs/profiles.md#接入一个仓库)。
+3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
+4. 在仓库里新开一个 issue；维护者开的 issue 默认跳过，在 issue 下评论 `@kibitzbot`（App 的 slug）即开始分诊。运行结束后，shadow 仓库里出现 `Draft: <owner/name> issue <n>`，`kibitz drafts` 列出它，目标仓库没有任何写入。
+
+不部署也可以先在本机用合成场景跑通一次，见[本机端到端运行](docs/development.md#本机端到端运行)。
 
 ## 文档
 
 - [架构](docs/architecture.md)：事件流、触发策略、运行队列、issue 状态机和写入链路
-- [运维](docs/operations.md)：配置、命令、Project profile 的核对、写入阶段与急停开关、Shadow mode 与 Draft 评审
+- [运维](docs/operations.md)：配置、命令、Project profile 的核对、Exec 镜像的首次构建、写入阶段、升档门槛与急停开关、Shadow mode 与 Draft 评审
 - [安装](docs/install.md)：在一台 Linux 主机上部署：专用用户、出网过滤、rootless Docker 与 gVisor、服务单元、webhook 入口和隔离检查
 - [Project profile 与接入指南](docs/profiles.md)：profile 格式与核对、`profile draft` / `profile validate`、接入新仓库的步骤、已接入的仓库
 - [开发与测试](docs/development.md)：环境准备、fixture 测试、真实 Harness 测试、各种 fake 的用法

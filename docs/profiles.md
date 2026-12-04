@@ -159,7 +159,7 @@ docker build profiles/images/<镜像名>
 2. 把 profile 和镜像定义合入 kibitzbot 仓库，部署到服务的 `profiles_dir`，重启 `kibitz serve`（profile 在服务启动时加载）。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
 
-此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。是否以及何时提高写入阶段由运营者决定。
+此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。提高写入阶段之前要先达到[升档门槛](operations.md#升档门槛)，是否以及何时提高由运营者决定。
 
 ## 已接入的仓库
 
