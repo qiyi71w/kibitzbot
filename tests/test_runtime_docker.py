@@ -10,13 +10,18 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
+import socket
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from kibitzbot.cli import main
+from kibitzbot.config import load_config
 from kibitzbot.context import RunContext
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
 from kibitzbot.issue import Issue
@@ -27,6 +32,9 @@ from kibitzbot.runtime.docker import Docker
 from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig, session_key
 from kibitzbot.runtime.execution import read_records
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner
+from kibitzbot.service import runtime_config
+from kibitzbot.store import Store
+from kibitzbot.testing import local_e2e
 from kibitzbot.verdict import Primary, ReproductionOutcome
 
 pytestmark = [
@@ -169,3 +177,76 @@ def test_replay_reproduction_reruns_the_claim_in_a_new_exec_container(
     assert rerun["exit_code"] == 1
     assert "AssertionError: 6.0" in rerun["stderr"]
     assert list(backend.layout.runs.iterdir()) == []
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_retry_runs_the_queued_job_on_the_container_runner_from_the_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``[runner] kind = "container"``: ``retry`` queues the job and the queue runs it on the
+    real Phase runner (fake agy in the test Harness image) against the local scenario."""
+    # A short path: the run's MCP socket lives under the state directory, within AF_UNIX's
+    # path limit.
+    directory = Path(tempfile.mkdtemp(prefix="kb-"))
+    prefix = f"kbtest{secrets.token_hex(3)}"
+    config = local_e2e.prepare(
+        directory, github_port=_free_port(), webhook_port=_free_port(), prefix=prefix
+    )
+    # The test Harness image, built without the managed label so no image pruning (this
+    # test's or a concurrent one's) removes it mid-run.
+    monkeypatch.setattr(DockerBackend, "harness_image", FakeHarnessBackend.harness_image)
+    (tmp_path / "token").write_bytes(b"synthetic-credential\n")
+    (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
+    backend = DockerBackend(runtime_config(load_config(config)))
+    try:
+        local_e2e.install_login(config, tmp_path / "token", tmp_path / "scope")
+        with local_e2e.serving(directory) as github:
+            assert main(["--config", str(config), "retry", f"{local_e2e.REPO}#1"]) == 0
+
+        summaries = [
+            json.loads((d / "run.json").read_text())
+            for d in sorted(backend.layout.records.iterdir())
+        ]
+        store = Store(directory / "state" / "kibitz.db")
+        record = store.get_issue(local_e2e.REPO, 1)
+        assert record is not None
+        assert record.state.value == "reported", [s.get("runtime_error") for s in summaries]
+        runs = store.runs_for(local_e2e.REPO, 1)
+        assert [(r.phase, r.error_kind, r.audit) for r in runs] == [
+            (Phase.CLASSIFICATION, None, AuditStatus.NOT_APPLICABLE),
+            (Phase.REPRODUCTION, None, AuditStatus.PASSED),
+        ]
+        assert [(s["phase"], s["mode"], s["mcp_initialized"]) for s in summaries] == [
+            ("classification", "live", True),
+            ("reproduction", "live", True),
+        ]
+        head = subprocess.run(
+            ["git", "-C", str(directory / "state/clones" / local_e2e.REPO), "rev-parse", "main"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert {s["commit"] for s in summaries} == {head}
+        assert all(s["exec_commands"] == 1 for s in summaries)
+        # The issue index's query tools are offered on every run's MCP server.
+        for d in sorted(backend.layout.records.iterdir()):
+            start = json.loads((d / "mcp.jsonl").read_text().splitlines()[0])
+            assert {"search_issues", "fetch_issue_thread"} <= set(start["tools"])
+        [draft] = github.issues_of(local_e2e.SHADOW).values()
+        assert "#### classification (audit: not_applicable)" in draft["body"]
+        assert "#### reproduction (audit: passed)" in draft["body"]
+        assert "### Pending writes" in draft["body"]
+        assert github.writes_to(local_e2e.REPO) == []
+    finally:
+        docker = Docker()
+        backend.remove(directory / "state" / "runtime")
+        for kind in ("container", "network"):
+            names = docker.text(kind, "ls", "-q", "--filter", f"name={prefix}")
+            assert names == "", f"{kind}s left behind: {names}"
+        docker("volume", "rm", f"{prefix}-credentials", f"{prefix}-sessions", check=False)
+        shutil.rmtree(directory)

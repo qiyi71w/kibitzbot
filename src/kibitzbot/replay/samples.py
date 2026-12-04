@@ -1,14 +1,16 @@
 """Replay sample selection: a closed issue, the merged pull request that fixed it, and the
 two versions it is replayed on.
 
-Everything comes from the issue index and the repository's source clone:
+Everything comes from the issue index and the repository's clone in the clone pool, synced
+with its default branch:
 
 - the fix is a merged pull request of the same repository linked to the issue: first one
   that closed it (timeline ``closed`` event with that pull request as its source), else one
   whose merge commit is the commit that closed the issue (``closed`` event ``commit_id``),
   else one linked in the Development sidebar. A cross-reference alone is not a fix. Two or
   more at the deciding level make the sample ambiguous;
-- post-fix = the pull request's merge commit, pre-fix = that commit's first parent;
+- post-fix = the pull request's merge commit, pre-fix = that commit's first parent; a merge
+  commit outside the default branch's history excludes the sample;
 - the issue's title and body are rebuilt as filed (cut off at its creation time); when the
   index withholds the body, the sample is excluded and listed, never run.
 """
@@ -21,7 +23,13 @@ from typing import cast
 
 from kibitzbot.index.query import IssueIndex
 from kibitzbot.index.records import ItemView, LinkedPullRequest
-from kibitzbot.replay.clone import ReplayCloneError, SourceClones, first_parent, resolve
+from kibitzbot.replay.clone import (
+    ReplayCloneError,
+    SourceClones,
+    first_parent,
+    on_branch,
+    resolve,
+)
 from kibitzbot.store import ReplaySample
 
 FILING_WINDOW = timedelta(seconds=60)
@@ -66,9 +74,17 @@ def select_sample(
         return exclude(fix)
     pr, merge = fix
     sample = replace(sample, fix_pr=pr)
+    source, tip = sources(repo)
     try:
-        source = sources(repo)
         merge = resolve(source, merge)
+    except ReplayCloneError:
+        merge = ""
+    if not merge or not on_branch(source, merge, tip):
+        return exclude(
+            f"fix pull request #{pr}: its merge commit {fix[1]} is not in the default"
+            " branch's history"
+        )
+    try:
         pre_fix = first_parent(source, merge)
     except ReplayCloneError as exc:
         return exclude(f"fix pull request #{pr}: {exc}")

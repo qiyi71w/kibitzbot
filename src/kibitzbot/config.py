@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from kibitzbot.clone_pool import GITHUB_REMOTE
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 
 DEFAULT_API_URL = "https://api.github.com"
@@ -71,9 +72,9 @@ class AlertsConfig:
 
 @dataclass(frozen=True, slots=True)
 class RetentionConfig:
-    state_dir: Path | None = None
-    """Run environment state directory whose session store (``sessions/``) and run records
-    (``records/``) are swept; ``None`` sweeps nothing."""
+    """Retention periods. What is swept is the run environment's own state directory
+    (``[runner] state_dir`` of the container runner): its session store and run records."""
+
     session_after_close: timedelta = timedelta(days=30)
     """How long an issue's agy conversation files are kept after the issue was closed."""
     agy_logs: timedelta = timedelta(days=14)
@@ -94,7 +95,8 @@ class Config:
     database: Path
     profiles_dir: Path
     clone_pool: Path
-    """Directory of per-repository clones (``<owner>/<name>``) used as the live run source."""
+    """Directory of per-repository bare clones (``<owner>/<name>``), the live run source;
+    kept in the Orchestrator's own state directory."""
     github: GitHubConfig
     shadow: ShadowConfig
     runner: RunnerConfig
@@ -108,6 +110,9 @@ class Config:
     alerts: AlertsConfig | None = None
     """``None``: alerts are only logged and no heartbeat is pushed."""
     heartbeat_seconds: float = 300.0
+    clone_remote: str = GITHUB_REMOTE
+    """Where the clone pool fetches from: ``{repo}`` becomes ``<owner>/<name>``. A value
+    without ``://`` is a local path (tests and local end-to-end runs)."""
     retention: RetentionConfig = RetentionConfig()
     index: IndexConfig = IndexConfig()
 
@@ -132,8 +137,9 @@ def load_config(path: Path) -> Config:
     shadow = _require(data, "shadow", dict, "config")
     runner = _require(data, "runner", dict, "config")
     runner_options = {k: v for k, v in runner.items() if k != "kind"}
-    if "script" in runner_options:
-        runner_options["script"] = file(runner, "script", "runner")
+    for key in ("script", "state_dir"):
+        if key in runner_options:
+            runner_options[key] = file(runner, key, "runner")
     port = _require(data, "port", int, "config") if "port" in data else 8787
     explanation_limit = DEFAULT_EXPLANATION_LIMIT
     if "explanation_limit" in data:
@@ -159,9 +165,22 @@ def load_config(path: Path) -> Config:
     if "alerts" in data:
         table = _require(data, "alerts", dict, "config")
         alerts = AlertsConfig(kuma_push_url_file=file(table, "kuma_push_url_file", "alerts"))
+    clone_remote = GITHUB_REMOTE
+    if "clone_remote" in data:
+        clone_remote = _require(data, "clone_remote", str, "config")
+        if "{repo}" not in clone_remote:
+            raise ConfigError("config: 'clone_remote' must contain '{repo}'")
+        if "://" not in clone_remote:
+            local = Path(clone_remote).expanduser()
+            clone_remote = str(local if local.is_absolute() else base / local)
     retention = RetentionConfig()
     if "retention" in data:
         table = _require(data, "retention", dict, "config")
+        if "state_dir" in table:
+            raise ConfigError(
+                "retention: 'state_dir' is not a setting; the run environment's state "
+                "directory ([runner] state_dir) is swept"
+            )
         days = {}
         for key in ("session_days", "agy_log_days"):
             if key in table:
@@ -170,7 +189,6 @@ def load_config(path: Path) -> Config:
                     raise ConfigError(f"retention: {key!r} must be positive")
                 days[key] = timedelta(days=value)
         retention = RetentionConfig(
-            state_dir=file(table, "state_dir", "retention") if "state_dir" in table else None,
             session_after_close=days.get("session_days", retention.session_after_close),
             agy_logs=days.get("agy_log_days", retention.agy_logs),
         )
@@ -198,6 +216,7 @@ def load_config(path: Path) -> Config:
         quota=quota,
         alerts=alerts,
         heartbeat_seconds=float(data.get("heartbeat_seconds", 300.0)),
+        clone_remote=clone_remote,
         retention=retention,
         index=index,
     )

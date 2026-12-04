@@ -137,6 +137,7 @@ class FakeGitHub:
             "user": {"login": author, "type": "User"},
             "author_association": association,
             "created_at": "2026-11-30T08:00:00Z",
+            "updated_at": "2026-11-30T08:00:00Z",
             "labels": [],
         }
         self.repos[repo.casefold()].issues[number] = issue
@@ -358,6 +359,7 @@ class FakeGitHub:
                 "user": {"login": "kibitzbot[bot]", "type": "Bot"},
                 "author_association": "NONE",
                 "created_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-01T00:00:00Z",
                 "labels": [],
             }
             repo.issues[number] = issue
@@ -449,8 +451,8 @@ def _page(request: httpx.Request, items: list[dict[str, Any]]) -> httpx.Response
 
 
 @contextmanager
-def serve_http(fake: FakeGitHub) -> Iterator[str]:
-    """Serve ``fake`` on an ephemeral local port; yields its base URL."""
+def serve_http(fake: FakeGitHub, port: int = 0) -> Iterator[str]:
+    """Serve ``fake`` on 127.0.0.1 (an ephemeral port by default); yields its base URL."""
 
     class Handler(BaseHTTPRequestHandler):
         def _forward(self) -> None:
@@ -473,7 +475,7 @@ def serve_http(fake: FakeGitHub) -> Iterator[str]:
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

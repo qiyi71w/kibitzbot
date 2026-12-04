@@ -51,7 +51,7 @@ uv run pytest
 
 ### 容器运行环境
 
-`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。不调用模型，只需要基础镜像 `python:3.12-slim`。
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。不调用模型，只需要基础镜像 `python:3.12-slim`。
 
 ## 两种 fake
 
@@ -146,6 +146,37 @@ uv run pytest -s tests/test_real_runtime.py
 
 状态目录里的运行记录含 agy 日志（有账号邮箱）和凭据，不要放进仓库。
 
+## 本机端到端运行
+
+`kibitzbot.testing.local_e2e` 搭一个合成场景，让 `serve` 用真实的 Phase runner 和真实的 agy 跑完“分类 → 复现 → 核查 → Draft”。GitHub 一侧全部是本地的：clone 池的远端是本地 bare repo，里面是一个带已知 bug 的小程序（`calc.py` 的 `mean` 除以个数减一）；fake GitHub 通过 HTTP 提供描述这个 bug 的 issue 和 shadow 仓库；App 密钥是现场生成的测试密钥对；profile 声明 `linux`、写入阶段 `shadow`，Exec 镜像直接用 `python:3.12-slim`。只有 agy 的模型调用离开本机，一次完整运行是两次 `agy -p`（Classification 和续接会话的 Reproduction），消耗额度。
+
+```bash
+DIR="$HOME/kibitz-e2e"     # 空目录，放在仓库之外
+uv run python -m kibitzbot.testing.local_e2e prepare "$DIR"
+uv run python -m kibitzbot.testing.local_e2e login "$DIR" \
+  --token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
+  --scope "$HOME/.config/antigravity/credential-user-scope"
+
+# 终端 1：fake GitHub（默认端口 18080）
+uv run python -m kibitzbot.testing.local_e2e github "$DIR"
+
+# 终端 2：serve。黑洞代理让任何漏向外网的 GitHub 请求直接失败
+HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost \
+  uv run kibitz --config "$DIR/kibitz.toml" serve
+
+# 终端 3：排一次分诊，由 serve 执行
+uv run kibitz --config "$DIR/kibitz.toml" retry kibitz-e2e/calc#1
+uv run kibitz --config "$DIR/kibitz.toml" status
+```
+
+- `login` 把 agy 登录复制进 `$DIR/state/runtime` 的凭据存储，原文件不会被修改。
+- `retry` 在 `serve` 持有运行锁时只排队，打印任务编号；`serve` 在下一次检查队列时执行（场景配置的 `poll_seconds` 是 5）。
+- fake GitHub 把收到的每个请求追加到 `$DIR/github-requests.jsonl`：方法、路径、凭据种类、状态码，写请求还有请求体。Draft 是发往 `kibitz-e2e/kibitzbot-shadow` 的 `POST`，正文含两个阶段的 Verdict 和待执行的写操作。
+- 运行记录在 `$DIR/state/runtime/records/<运行 ID>/`：`run.json`（阶段、模式、提交、容器镜像、MCP 握手、命令数、核查结论、用量）、`stdout`（agy 的 stream-json）、`exec.jsonl`（MCP 执行记录）、`agy.log`。SQLite 里每个阶段的运行行指向对应的 `exec.jsonl`。
+- 场景的 Docker 资源名以 `kibitze2e` 开头（`prepare --prefix` 可改）；结束后用 `docker volume rm kibitze2e-credentials kibitze2e-sessions` 删掉凭据和会话卷。
+
+`$DIR` 里有 agy 日志（含账号邮箱）、凭据副本和测试私钥，不要放进仓库。
+
 ## Replay
 
 Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：修复前版本（修复 PR 合并提交的第一父提交）跑 Classification，需要复现且 profile 有可执行平台时再跑 Reproduction（含两步复现核查）；需要复现但没有可执行平台时，和 live 一样在静态证据核查通过后得到 `platform_unavailable`。修复后版本（合并提交本身）只跑 Classification，看它能否认出重复或“已修复”。Replay 不写 GitHub，也不产生 Draft；运行不开放 `search_web`。
@@ -153,7 +184,7 @@ Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：�
 ### 准备
 
 1. 同步 issue 索引：`kibitz index sync <owner/name>`。目标 issue 的标题和正文按它创建时的样子从索引重建；正文在之后被编辑过、又没有编辑历史可还原时，这个样本不运行，在报告里列为排除。
-2. 准备源 clone：受限 clone 从 `clone_pool` 下的 `<owner>/<name>` 构造，那里需要一个含完整历史的 clone（裸仓库也可以）。公开仓库可以用 `git clone --bare --no-tags https://github.com/<owner>/<name>.git <clone_pool>/<owner>/<name>` 只读准备。
+2. 源 clone 来自 clone 池：`replay run` 选样本时和每个 Replay 任务开始时，都先像 live 运行一样把仓库的默认分支 fetch 进 `clone_pool` 下的裸 clone（不存在就新建，remote 由 `clone_remote` 决定）。修复 PR 的合并提交不在默认分支的历史里时，样本被排除并在报告里列出。
 3. `[quota]` 要配置好：Replay 受 Quota reserve 约束（R = 0.60），读不到额度时 Replay 任务不会开跑。
 
 ### 运行与报告
@@ -165,7 +196,7 @@ kibitz replay report [<owner/name>]                      # 指标与每次运行
 
 `replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`），已经有结果的版本不再重跑，加 `--again` 才会重跑。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
 
-每个 Replay 任务开始时构造自己的受限 clone：一个裸仓库，只有一个分支 `refs/heads/replay` 指向该版本的提交，没有 remote、标签和 reflog；构造方式是从源 clone 只取这一个提交，构造后逐个核对对象库里的每个对象都能从这个提交到达，不满足就不运行。它作为 `RunContext.source` 交给 Phase runner，首次运行和第二步重跑的 worktree 都从它克隆；运行记录 `run.json` 的 `source`（重跑另有 `rerun_source`、`rerun_checkout`）记下这一点。`as_of` 是 issue 的创建时间，两个版本相同。任务结束后受限 clone 被删除，核验结果（提交、提交数、分支）留在状态库里，报告会列出。
+每个 Replay 任务开始时构造自己的受限 clone：一个裸仓库，只有一个分支 `refs/heads/replay` 指向该版本的提交，没有 remote、标签和 reflog；构造方式是从 clone 池的裸 clone 只取这一个提交，构造后逐个核对对象库里的每个对象都能从这个提交到达，不满足就不运行。它作为 `RunContext.source` 交给 Phase runner，首次运行和第二步重跑的 worktree 都从它克隆；运行记录 `run.json` 的 `source`（重跑另有 `rerun_source`、`rerun_checkout`）记下这一点。`as_of` 是 issue 的创建时间，两个版本相同。任务结束后受限 clone 被删除，核验结果（提交、提交数、分支）留在状态库里，报告会列出。
 
 打分按项目给出：
 

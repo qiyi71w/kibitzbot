@@ -23,6 +23,7 @@ import pytest
 
 from conftest import APP_ID, DESKTOP, OPERATOR, SHADOW, TARGET, Env, write_config
 from kibitzbot.cli import main
+from kibitzbot.clone_pool import ClonePool
 from kibitzbot.context import RunContext, RunMode
 from kibitzbot.github import GitHubApp
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
@@ -35,6 +36,7 @@ from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.replay import ReplaySetup
 from kibitzbot.replay.clone import (
     ReplayCloneError,
+    SourceClones,
     build_restricted_clone,
     check_restricted_clone,
     clone_pool_sources,
@@ -82,8 +84,8 @@ def _git(repo: Path, *args: str) -> str:
 
 @dataclass(frozen=True)
 class History:
-    pool: Path
-    """The full source clone, where the clone pool keeps it."""
+    origin: Path
+    """The repository's remote, which the clone pool fetches the default branch from."""
     base: str
     pre_fix: str
     """main just before the merge: the merge commit's first parent."""
@@ -92,14 +94,14 @@ class History:
     merge: str
     later: str
     """After the fix, tagged and on another branch too."""
-
-    def everything(self) -> set[str]:
-        return {self.base, self.pre_fix, self.fix, self.merge, self.later}
+    side: str
+    """Only on a release branch, never merged into main."""
 
 
 @pytest.fixture
 def history(env: Env) -> History:
-    repo = env.tmp / "clones" / "example" / "widgets"
+    env.remotes = env.tmp / "origin"
+    repo = env.remotes / "example" / "widgets"
     repo.mkdir(parents=True)
     _git(repo, "init", "-q", "-b", "main")
     (repo / "calc.py").write_text(BUGGY)
@@ -123,7 +125,12 @@ def history(env: Env) -> History:
     later = _git(repo, "rev-parse", "HEAD")
     _git(repo, "tag", "-a", "v2", "-m", "v2")
     _git(repo, "branch", "next")
-    return History(repo, base, pre_fix, fix, merge, later)
+    _git(repo, "checkout", "-q", "-b", "release", base)
+    (repo / "calc.py").write_text("def mean(v):\n    return 3.0\n")
+    _git(repo, "commit", "-q", "-am", "hotfix")
+    side = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    return History(repo, base, pre_fix, fix, merge, later, side)
 
 
 # Issue index ----------------------------------------------------------------------------
@@ -218,32 +225,45 @@ def _quota(env: Env, weekly: float = 0.95, five_hour: float = 0.95) -> FakeQuota
     return env.quota
 
 
-def _start(env: Env, runner: PhaseRunner) -> Orchestrator:
-    """``env.start`` plus Replay over the test's index and clone pool."""
-    env.start(runner=runner)
-    store = env.store
-    app = GitHubApp(
+def _app(env: Env) -> GitHubApp:
+    return GitHubApp(
         APP_ID,
         env.private_key,
         transport=env.github.transport(),
         clock=env.clock,
-        installation_lookup=store.installation_for,
+        installation_lookup=env.store.installation_for,
     )
+
+
+def _pool(env: Env, app: GitHubApp) -> ClonePool:
+    return ClonePool(env.tmp / "clones", f"{env.remotes}/{{repo}}", app.installation_token)
+
+
+def _sources(env: Env) -> SourceClones:
+    app = _app(env)
+    return clone_pool_sources(_pool(env, app), app)
+
+
+def _start(env: Env, runner: PhaseRunner) -> Orchestrator:
+    """``env.start`` plus Replay over the test's index and clone pool."""
+    env.start(runner=runner)
+    app = _app(env)
+    pool = _pool(env, app)
     env.orchestrator = Orchestrator(
-        store,
+        env.store,
         app,
         ProjectRegistry(env.profiles, app),
         runner,
         shadow_repo=SHADOW,
         operator=OPERATOR,
         app_slug="kibitzbot",
-        clone_pool=env.tmp / "clones",
+        clones=pool,
         clock=env.clock,
         alerter=env.alerter,
         quota=env.quota,
         replay=ReplaySetup(
             IssueIndex(IndexStore(env.db)),
-            clone_pool_sources(env.tmp / "clones"),
+            clone_pool_sources(pool, app),
             env.tmp / "state" / "replay",
         ),
     )
@@ -303,7 +323,7 @@ def test_pre_fix_is_the_merge_commits_first_parent_and_post_fix_the_merge_commit
 
     sample = select_sample(
         IssueIndex(IndexStore(env.db)),
-        clone_pool_sources(env.tmp / "clones"),
+        _sources(env),
         TARGET,
         ISSUE,
         env.clock.now,
@@ -375,8 +395,13 @@ def test_pre_fix_is_the_merge_commits_first_parent_and_post_fix_the_merge_commit
         ),
         pytest.param(
             lambda h: [_issue(ISSUE, events=[_closed_by_pr()]), _pull_request(FIX_PR, "f" * 40)],
-            "is not a commit in the source clone",
-            id="merge-not-in-source",
+            "is not in the default branch's history",
+            id="merge-commit-unknown",
+        ),
+        pytest.param(
+            lambda h: [_issue(ISSUE, events=[_closed_by_pr()]), _pull_request(FIX_PR, h.side)],
+            "is not in the default branch's history",
+            id="merged-outside-the-default-branch",
         ),
     ],
 )
@@ -387,7 +412,7 @@ def test_samples_without_a_usable_fix_are_excluded(
 
     sample = select_sample(
         IssueIndex(IndexStore(env.db)),
-        clone_pool_sources(env.tmp / "clones"),
+        _sources(env),
         TARGET,
         ISSUE,
         env.clock.now,
@@ -405,11 +430,11 @@ def test_restricted_clone_holds_the_commit_and_its_ancestors_only(
 ) -> None:
     clone = tmp_path / "restricted"
 
-    facts = build_restricted_clone(history.pool, history.pre_fix, clone)
+    facts = build_restricted_clone(history.origin, history.pre_fix, clone)
 
     assert facts["commits"] == 2
     assert set(_git(clone, "rev-list", "--all").split()) == {history.base, history.pre_fix}
-    for later in (history.fix, history.merge, history.later):
+    for later in (history.fix, history.merge, history.later, history.side):
         assert (
             subprocess.run(
                 ["git", "-C", str(clone), "cat-file", "-e", later], capture_output=True
@@ -428,9 +453,11 @@ def test_restricted_clone_check_catches_an_unreachable_newer_object(
     env: Env, history: History, tmp_path: Path
 ) -> None:
     clone = tmp_path / "restricted"
-    build_restricted_clone(history.pool, history.pre_fix, clone)
+    build_restricted_clone(history.origin, history.pre_fix, clone)
     # The fix's objects sneak in without any ref pointing at them.
-    _git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(history.pool), history.fix)
+    _git(
+        clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(history.origin), history.fix
+    )
 
     with pytest.raises(ReplayCloneError, match="not reachable"):
         check_restricted_clone(clone, history.pre_fix)
@@ -578,7 +605,7 @@ def test_both_versions_and_the_rerun_work_from_the_restricted_clone_and_write_no
     assert post_job.result == "classified: bug"
     pre_clone = str(env.tmp / "state" / "replay" / f"job-{pre_job.id}")
     post_clone = str(env.tmp / "state" / "replay" / f"job-{post_job.id}")
-    pool = str(history.pool)
+    pool = env.tmp / "clones" / "example" / "widgets"
     # Every worktree came from the job's restricted clone, cut at the job's commit.
     ancestors_pre = {history.base, history.pre_fix}
     ancestors_post = {history.base, history.pre_fix, history.fix, history.merge}
@@ -595,7 +622,7 @@ def test_both_versions_and_the_rerun_work_from_the_restricted_clone_and_write_no
         json.loads((records / spec.run_id / "run.json").read_text()) for spec, _ in backend.opened
     ]
     assert [s["source"] for s in summaries] == [pre_clone, pre_clone, post_clone]
-    assert pool not in json.dumps(summaries)
+    assert str(pool) not in json.dumps(summaries)
     reproduction = summaries[1]
     assert (reproduction["rerun_source"], reproduction["rerun_checkout"]) == (
         pre_clone,
@@ -610,9 +637,12 @@ def test_both_versions_and_the_rerun_work_from_the_restricted_clone_and_write_no
         ["refs/heads/replay"],
         [],
     )
-    # Restricted clones are gone once their job ends; the pool is untouched.
+    # Restricted clones are gone once their job ends; the source was the clone pool's bare
+    # clone, synced with the default branch.
     assert not (env.tmp / "state" / "replay" / f"job-{pre_job.id}").exists()
-    assert _git(history.pool, "rev-parse", "main") == history.later
+    assert _git(pool, "rev-parse", "--is-bare-repository", "refs/heads/main") == (
+        f"true\n{history.later}"
+    )
     _assert_no_github_write_or_draft(env)
 
 
@@ -716,8 +746,8 @@ def test_a_failed_phase_ends_the_job_without_writes(env: Env, history: History) 
 def test_platform_unavailable_comes_from_classification_without_reproduction(
     env: Env, history: History
 ) -> None:
-    repo = history.pool.parent / "desktop"
-    shutil.copytree(history.pool, repo)
+    repo = history.origin.parent / "desktop"
+    shutil.copytree(history.origin, repo)
     _index(
         env,
         _issue(ISSUE, repo=DESKTOP, events=[replace(_closed_by_pr(), pr_repo=DESKTOP)]),

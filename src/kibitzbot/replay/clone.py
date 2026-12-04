@@ -6,9 +6,10 @@ its ancestors: a bare repository with a single branch at that commit, no remote,
 no reflog and no object that commit does not reach. It is built by fetching that one
 commit from a full source clone, so the pack carries nothing newer, and checked before use.
 
-The source clone is supplied per repository by a ``SourceClones`` callable. The default
-reads the clone pool's directory layout (``<clone_pool>/<owner>/<name>``); a clone pool
-that fetches before use plugs in the same way.
+The full source is the repository's bare clone in the clone pool, brought up to date with
+its default branch first (``ClonePool.sync``, the same fetch live runs use). A
+``SourceClones`` callable hands it over together with the default branch's commit: Replay
+only runs fixes merged into that history.
 """
 
 from __future__ import annotations
@@ -17,12 +18,17 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from kibitzbot.clone_pool import CloneError, ClonePool
 from kibitzbot.runtime.worktree import WorktreeError, run_git
 
-SourceClones = Callable[[str], Path]
-"""``repo -> path`` of a clone holding the repository's full history (bare or not)."""
+if TYPE_CHECKING:
+    from kibitzbot.github import GitHubApp
+
+SourceClones = Callable[[str], tuple[Path, str]]
+"""``repo -> (clone, default-branch commit)``: a clone holding the default branch's full
+history, just synced."""
 
 BRANCH = "refs/heads/replay"
 """The restricted clone's only ref."""
@@ -32,16 +38,25 @@ class ReplayCloneError(RuntimeError):
     pass
 
 
-def clone_pool_sources(root: Path) -> SourceClones:
-    """Sources read from the clone pool's layout, ``<root>/<owner>/<name>``."""
+def clone_pool_sources(clones: ClonePool, github: GitHubApp) -> SourceClones:
+    """The clone pool's clone of a repository, after fetching its default branch."""
 
-    def source(repo: str) -> Path:
-        path = root.joinpath(*repo.split("/"))
-        if not (path / "HEAD").exists() and not (path / ".git").exists():
-            raise ReplayCloneError(f"no source clone of {repo} at {path}")
-        return path
+    def source(repo: str) -> tuple[Path, str]:
+        try:
+            return clones.sync(repo, github.default_branch(repo))
+        except CloneError as exc:
+            raise ReplayCloneError(f"clone pool: {exc}") from None
 
     return source
+
+
+def on_branch(source: Path, commit: str, tip: str) -> bool:
+    """Whether ``commit`` is in the history of ``tip``."""
+    try:
+        _git(source, "merge-base", "--is-ancestor", commit, tip)
+    except WorktreeError:
+        return False
+    return True
 
 
 def resolve(source: Path, revision: str) -> str:

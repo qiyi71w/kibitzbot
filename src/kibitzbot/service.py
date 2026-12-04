@@ -28,14 +28,16 @@ from typing import Any
 import httpx
 
 from kibitzbot.alerts import Alerter, RecordingAlerter
-from kibitzbot.config import Config
+from kibitzbot.clone_pool import ClonePool
+from kibitzbot.config import Config, ConfigError
 from kibitzbot.drafts import DraftPublisher, parse_review
 from kibitzbot.github import GitHubApp, GitHubError, NotInstalled
-from kibitzbot.harness.agy import AgyHarness
+from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS, AgyHarness
 from kibitzbot.heartbeat import Health, KumaAlerter, KumaPush, load_push_url, queue_health
 from kibitzbot.index.query import IssueIndex
 from kibitzbot.index.store import IndexStore
 from kibitzbot.index.sync import IndexSync
+from kibitzbot.phases import Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.profiles import load_profiles, missing_labels
 from kibitzbot.quota import QuotaReader, RunType
@@ -48,7 +50,8 @@ from kibitzbot.replay.samples import select_sample
 from kibitzbot.replay.workflow import ReplayWorkflow
 from kibitzbot.retention import RetentionPolicy, RetentionSweeper
 from kibitzbot.runner import PhaseRunner
-from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig, StateLayout
+from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
+from kibitzbot.runtime.phase_runner import ContainerPhaseRunner
 from kibitzbot.store import (
     FollowUpStatus,
     Job,
@@ -236,7 +239,7 @@ class Orchestrator:
         shadow_repo: str,
         operator: str,
         app_slug: str,
-        clone_pool: Path,
+        clones: ClonePool,
         clock: Clock = utc_now,
         alerter: Alerter | None = None,
         explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
@@ -260,7 +263,7 @@ class Orchestrator:
             store, github, DraftPublisher(github, shadow_repo), self.alerter, clock
         )
         self._workflow = TriageWorkflow(
-            store, github, runner, self._writes, clone_pool, clock, explanation_limit, self.quota
+            store, github, runner, self._writes, clones, clock, explanation_limit, self.quota
         )
         self._retention = retention
         self._swept_at: datetime | None = None
@@ -742,15 +745,73 @@ def _association_of(login: str, issue: dict[str, Any]) -> str:
 # Wiring -------------------------------------------------------------------------------
 
 
-def _fake_runner(options: Mapping[str, Any]) -> PhaseRunner:
+def _fake_runner(config: Config) -> PhaseRunner:
     from kibitzbot.testing.fake_runner import FakePhaseRunner
     from kibitzbot.testing.runner_script import load_runner_script
 
-    return FakePhaseRunner(load_runner_script(Path(options["script"])))
+    return FakePhaseRunner(load_runner_script(Path(config.runner.options["script"])))
 
 
-RUNNER_FACTORIES: dict[str, Callable[[Mapping[str, Any]], PhaseRunner]] = {
+CONTAINER_OPTIONS = frozenset({"state_dir", "container_runtime", "prefix", "print_timeouts"})
+"""``[runner]`` settings of ``kind = "container"``, each a ``RuntimeConfig`` field."""
+
+
+def runtime_config(config: Config) -> RuntimeConfig:
+    """The run environment's settings from ``[runner]`` (``kind = "container"``); Exec
+    image definitions come from the config's ``profiles_dir``."""
+    options = config.runner.options
+    unknown = sorted(set(options) - CONTAINER_OPTIONS)
+    if unknown:
+        raise ConfigError(f"runner: unknown setting(s) for kind 'container': {', '.join(unknown)}")
+    if "state_dir" not in options:
+        raise ConfigError("runner: missing 'state_dir' for kind 'container'")
+    timeouts = dict(DEFAULT_PRINT_TIMEOUTS)
+    table = options.get("print_timeouts", {})
+    if not isinstance(table, dict):
+        raise ConfigError("runner: 'print_timeouts' must be a table of seconds per phase")
+    for name, seconds in table.items():
+        try:
+            phase = Phase(name)
+        except ValueError:
+            raise ConfigError(f"runner: print_timeouts: unknown phase {name!r}") from None
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0:
+            raise ConfigError(f"runner: print_timeouts.{name} must be a positive number")
+        timeouts[phase] = float(seconds)
+    extra: dict[str, Any] = {}
+    for key in ("container_runtime", "prefix"):
+        if key in options:
+            if not isinstance(options[key], str) or not options[key]:
+                raise ConfigError(f"runner: {key!r} must be a non-empty string")
+            extra[key] = options[key]
+    return RuntimeConfig(
+        state_dir=Path(options["state_dir"]),
+        profiles_dir=config.profiles_dir,
+        print_timeouts=timeouts,
+        **extra,
+    )
+
+
+def container_runner(config: Config) -> ContainerPhaseRunner:
+    """The real Phase runner: Harness and Exec containers on the local Docker daemon.
+
+    The issue index in the config's database supplies each run's ``search_issues`` and
+    ``fetch_issue_thread`` tools (cut off at the run's ``as_of``) and the duplicate
+    candidates of the Classification prompt; an empty index gives no candidates.
+    """
+    index = IssueIndex(IndexStore(config.database))
+    backend = DockerBackend(runtime_config(config), run_tools=index.tools_for)
+    return ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=backend.layout.runs,
+        records_dir=backend.layout.records,
+        print_timeouts=backend.config.print_timeouts,
+        duplicate_candidates=index.duplicate_candidates,
+    )
+
+
+RUNNER_FACTORIES: dict[str, Callable[[Config], PhaseRunner]] = {
     "fake": _fake_runner,
+    "container": container_runner,
 }
 """Phase runner implementations selectable with ``[runner] kind`` in the config."""
 
@@ -772,20 +833,21 @@ def kuma_push(config: Config) -> KumaPush | None:
     return KumaPush(load_push_url(config.alerts.kuma_push_url_file))
 
 
-def retention_sweeper(config: Config) -> RetentionSweeper | None:
-    """The sweeper over ``[retention] state_dir``; ``None`` when no state directory is set.
+def retention_sweeper(config: Config, runner: PhaseRunner) -> RetentionSweeper | None:
+    """The sweeper over the container runner's state directory (its session store and run
+    records); ``None`` for a runner that keeps no such state.
 
-    Conversation files belong to the run containers' user, so they are deleted the way the
-    run environment deletes its own files (a helper container on the same state directory).
+    Conversation files belong to the run containers' user, so they are deleted with the run
+    environment's own remover (a helper container on the same state directory).
     """
-    state_dir = config.retention.state_dir
-    if state_dir is None:
+    if not isinstance(runner, ContainerPhaseRunner) or not isinstance(
+        runner.backend, DockerBackend
+    ):
         return None
-    layout = StateLayout(state_dir)
-    backend = DockerBackend(RuntimeConfig(state_dir=state_dir, profiles_dir=config.profiles_dir))
+    backend = runner.backend
     return RetentionSweeper(
-        layout.sessions,
-        layout.records,
+        backend.layout.sessions,
+        backend.layout.records,
         RetentionPolicy(config.retention.session_after_close, config.retention.agy_logs),
         backend.remove,
     )
@@ -804,35 +866,37 @@ def build_orchestrator(
     github = github_app(
         config, transport=transport, clock=clock, installation_lookup=store.installation_for
     )
+    runner = factory(config)
     push = kuma_push(config)
     registry = ProjectRegistry(config.profiles_dir, github)
+    clones = ClonePool(config.clone_pool, config.clone_remote, github.installation_token)
     return Orchestrator(
         store,
         github,
         registry,
-        factory(config.runner.options),
+        runner,
         shadow_repo=config.shadow.repo,
         operator=config.shadow.operator,
         app_slug=config.github.app_slug,
-        clone_pool=config.clone_pool,
+        clones=clones,
         clock=clock,
         alerter=KumaAlerter(push) if push is not None else None,
         explanation_limit=config.explanation_limit,
         quota=quota_reader(config),
         quota_interval=config.quota.read_interval if config.quota else READ_INTERVAL,
-        retention=retention_sweeper(config),
+        retention=retention_sweeper(config, runner),
         index=index_sync(config, store, transport=transport, clock=clock),
-        replay=replay_setup(config),
+        replay=replay_setup(config, clones, github),
     )
 
 
-def replay_setup(config: Config) -> ReplaySetup:
+def replay_setup(config: Config, clones: ClonePool, github: GitHubApp) -> ReplaySetup:
     """Replay over the issue index in the database; restricted clones are built from the
-    clone pool's clone of each repository and kept next to the database while their job
-    runs."""
+    clone pool's clone of each repository, synced with its default branch, and kept next to
+    the database while their job runs."""
     return ReplaySetup(
         index=IssueIndex(IndexStore(config.database)),
-        sources=clone_pool_sources(config.clone_pool),
+        sources=clone_pool_sources(clones, github),
         work_dir=config.database.parent / "replay",
     )
 

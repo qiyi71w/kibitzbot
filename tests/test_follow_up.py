@@ -8,6 +8,7 @@ GitHub writes and issue state.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -15,10 +16,11 @@ from pathlib import Path
 import pytest
 
 from conftest import REPORTER, SHADOW, TARGET, Env, profile_yaml, write_config
-from kibitzbot.config import load_config
+from kibitzbot.config import ConfigError, RunnerConfig, load_config
 from kibitzbot.issue import ChangeKind
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.retention import RetentionSweeper
+from kibitzbot.service import container_runner, retention_sweeper
 from kibitzbot.store import FollowUpStatus, JobKind, JobStatus, Lane
 from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
 from kibitzbot.testing.fake_runner import (
@@ -544,6 +546,24 @@ def test_failed_follow_up_keeps_the_triage_state_and_writes_nothing(env: Env) ->
     assert env.target_writes()[before:] == []
 
 
+def test_failed_clone_fetch_keeps_the_triage_state_and_runs_no_follow_up(
+    env: Env, tmp_path: Path
+) -> None:
+    triaged(env)
+    comment(env, REPORTER, "Any update?")
+    env.remotes = tmp_path / "no-remotes"
+    env.start()
+    before = len(env.target_writes())
+    release(env)
+
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    assert record.state.value == "reported"
+    assert (record.last_error or "").startswith("clone pool: ")
+    assert follow_ups(env) == []
+    assert env.target_writes()[before:] == []
+
+
 # Retention ------------------------------------------------------------------------------
 
 
@@ -610,12 +630,30 @@ def test_retention_removes_expired_sessions_and_agy_logs_only(env: Env, tmp_path
 
 def test_retention_periods_are_configurable(env: Env) -> None:
     defaults = load_config(write_config(env, "http://127.0.0.1:9")).retention
-    assert defaults.state_dir is None
     assert defaults.session_after_close == timedelta(days=30)
     assert defaults.agy_logs == timedelta(days=14)
 
-    extra = '[retention]\nstate_dir = "run-state"\nsession_days = 7\nagy_log_days = 2\n'
+    extra = "[retention]\nsession_days = 7\nagy_log_days = 2\n"
     config = load_config(write_config(env, "http://127.0.0.1:9", extra=extra)).retention
-    assert config.state_dir == env.tmp / "run-state"
     assert config.session_after_close == timedelta(days=7)
     assert config.agy_logs == timedelta(days=2)
+
+
+def test_retention_sweeps_the_container_runners_state_directory(env: Env) -> None:
+    config = load_config(write_config(env, "http://127.0.0.1:9"))
+    container = dataclasses.replace(
+        config, runner=RunnerConfig("container", {"state_dir": env.tmp / "run-state"})
+    )
+    runner = container_runner(container)
+
+    sweeper = retention_sweeper(container, runner)
+
+    assert sweeper is not None
+    assert (sweeper.sessions, sweeper.records) == (
+        env.tmp / "run-state" / "sessions",
+        env.tmp / "run-state" / "records",
+    )
+    assert sweeper.remove == runner.backend.remove
+    assert retention_sweeper(config, env.runner) is None
+    with pytest.raises(ConfigError, match="state_dir"):
+        load_config(write_config(env, "http://127.0.0.1:9", extra='[retention]\nstate_dir = "x"\n'))

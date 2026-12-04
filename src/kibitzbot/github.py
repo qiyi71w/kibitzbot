@@ -239,9 +239,15 @@ class GitHubApp:
     def labels(self, repo: str) -> list[str]:
         return [label["name"] for label in read_pages(self, repo, "/labels")]
 
-    def default_branch_head(self, repo: str) -> str:
-        branch = self._repo("GET", repo, "")["default_branch"]
-        return self._repo("GET", repo, f"/commits/{branch}")["sha"]
+    def default_branch(self, repo: str) -> str:
+        return self._repo("GET", repo, "")["default_branch"]
+
+    def installation_token(self, repo: str) -> str | None:
+        """The token git fetches ``repo`` with: its installation's token, or ``None`` for a
+        repository read through ``public_read_installation`` (git then reads its public
+        data without credentials). Raises ``NotInstalled`` like every other read."""
+        token = self._token(repo)
+        return None if repo.casefold() in self._public_read else token
 
     def issue(self, repo: str, number: int) -> IssueSnapshot:
         data = self._repo("GET", repo, f"/issues/{number}")

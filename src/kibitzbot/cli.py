@@ -333,6 +333,7 @@ def _retry(args: argparse.Namespace) -> int:
 def _replay_run(args: argparse.Namespace) -> int:
     from kibitzbot.github import GitHubError
     from kibitzbot.quota_guard import decision
+    from kibitzbot.replay.clone import ReplayCloneError
     from kibitzbot.replay.report import VARIANT
     from kibitzbot.service import RunLockBusy, build_orchestrator, run_lock
 
@@ -353,7 +354,7 @@ def _replay_run(args: argparse.Namespace) -> int:
                     f" post-fix {sample.merge_commit}; queued jobs "
                     + ", ".join(str(j) for j in jobs)
                 )
-    except (ValueError, OSError, GitHubError) as exc:
+    except (ValueError, OSError, GitHubError, ReplayCloneError) as exc:
         print(f"kibitz: {exc}", file=sys.stderr)
         return 1
     try:

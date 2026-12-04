@@ -85,7 +85,8 @@ class ReplayWorkflow:
         clone = self._work_dir / f"job-{job.id}"
         remove_clone(clone)  # left over from an interrupted run
         try:
-            facts = build_restricted_clone(self._sources(job.repo), row.commit, clone)
+            source, _ = self._sources(job.repo)
+            facts = build_restricted_clone(source, row.commit, clone)
         except ReplayCloneError as exc:
             return self._finish(job, f"failed: {exc}")
         try:
