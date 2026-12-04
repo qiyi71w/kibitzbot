@@ -19,10 +19,11 @@ from conftest import REPORTER, SHADOW, TARGET, Env, profile_yaml, write_config
 from kibitzbot.config import ConfigError, RunnerConfig, load_config
 from kibitzbot.issue import ChangeKind
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
+from kibitzbot.quota import RunType
 from kibitzbot.retention import RetentionSweeper
 from kibitzbot.service import container_runner, retention_sweeper, runtime_config
 from kibitzbot.store import FollowUpStatus, JobKind, JobStatus, Lane
-from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
+from kibitzbot.testing.fake_quota import FakeQuotaReader, login_required, quota_reading
 from kibitzbot.testing.fake_runner import (
     FAKE_CONVERSATION_ID,
     classification_verdict,
@@ -178,6 +179,17 @@ def test_body_edits_by_others_and_bot_comments_open_no_window(env: Env) -> None:
     assert env.store.window(TARGET, 1) is None
 
 
+def test_title_only_edit_by_the_reporter_opens_no_window(env: Env) -> None:
+    triaged(env)
+    edit = issue_edited(TARGET, 1, REPORTER, "Steps: run the parser on the attached sample.")
+    edit["changes"] = {"title": {"from": "Parser fails"}}
+    env.deliver("issues", edit)
+    env.step()
+
+    assert env.store.window(TARGET, 1) is None
+    assert env.store.follow_up_events(TARGET, 1) == []
+
+
 # Authors, limits and the Quota reserve ----------------------------------------------------
 
 
@@ -243,6 +255,7 @@ def test_issue_daily_limit_throttles_everyone_but_maintainers(env: Env) -> None:
     env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict()))])
     for _ in range(6):  # six Follow-up runs of the issue within the last 24 hours
         job = env.store.enqueue(Lane.LIVE, JobKind.FOLLOW_UP, TARGET, 1, "earlier", env.clock.now)
+        env.store.start_run(env.store.job(job), Phase.FOLLOW_UP, None, None, env.clock.now)
         env.store.finish_job(job, "reported", env.clock.now)
     comment(env, REPORTER, "Any news?")
     env.step()
@@ -253,6 +266,33 @@ def test_issue_daily_limit_throttles_everyone_but_maintainers(env: Env) -> None:
 
     [call] = follow_ups(env)
     assert [c.author for c in call.issue.changes] == [MAINTAINER]
+
+
+def test_daily_limit_counts_a_follow_up_when_it_runs_not_when_it_was_queued(env: Env) -> None:
+    triaged(env)
+    # Queued two days ago, run only now (the login had expired meanwhile): today's run.
+    env.store.enqueue(
+        Lane.LIVE,
+        JobKind.FOLLOW_UP,
+        TARGET,
+        1,
+        "merge window (reporter batch)",
+        env.clock.now - timedelta(days=2),
+        run_type=RunType.FOLLOW_UP,
+    )
+    env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict()))] * 6)
+    env.step()
+    for n in range(5):
+        comment(env, MAINTAINER, f"Checked again ({n}).", association="OWNER")
+        release(env)
+    assert len(follow_ups(env)) == 6
+
+    comment(env, BYSTANDER, "Me too")
+    env.step()
+
+    assert env.store.window(TARGET, 1) is None
+    [event] = env.store.follow_up_events(TARGET, 1, FollowUpStatus.THROTTLED)
+    assert (event.actor, event.note) == (BYSTANDER, "issue daily Follow-up limit")
 
 
 def test_third_party_batch_below_the_reserve_is_degraded_but_the_reporter_runs(
@@ -283,6 +323,43 @@ def test_maintainer_batches_run_before_other_follow_ups(env: Env) -> None:
     env.step()
 
     assert [call.issue.number for call in follow_ups(env)] == [2, 1]
+
+
+def test_batch_released_while_a_follow_up_waits_to_resume_gets_its_own_follow_up(
+    env: Env,
+) -> None:
+    quota = ample_quota(env)
+    signed_in = quota.reading
+    triaged(env)
+    comment(env, REPORTER, "Still failing on 1.3.")
+    env.start(
+        [
+            (Phase.FOLLOW_UP, succeeded(follow_up_verdict(rerun_reproduction=True))),
+            (Phase.REPRODUCTION, failed(ErrorKind.AUTH_FAILED)),
+        ]
+    )
+    release(env)
+    [waiting] = env.store.jobs(JobStatus.QUEUED)  # its Follow-up Verdict is stored
+
+    # Still signed out when the window of a Maintainer's comment ends.
+    quota.reading = login_required()
+    comment(env, MAINTAINER, "This is by design.", association="OWNER")
+    release(env)
+    quota.reading = signed_in
+    env.start(
+        [
+            (Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED)),
+            (Phase.FOLLOW_UP, succeeded(follow_up_verdict(reply_needed=True))),
+        ]
+    )
+    env.clock.advance(timedelta(minutes=6))
+    env.step()
+    env.step()
+
+    assert [e.body for e in env.store.follow_up_batch(waiting.id)] == ["Still failing on 1.3."]
+    [call] = follow_ups(env)
+    assert [(c.author, c.body) for c in call.issue.changes] == [(MAINTAINER, "This is by design.")]
+    assert env.runner.remaining == 0
 
 
 # The Maintainer stop ----------------------------------------------------------------------
@@ -453,6 +530,22 @@ def test_a_label_kibitzbot_only_drafted_is_never_removed(env: Env) -> None:
     comment(env, REPORTER, "It is more of a feature request.")
     change = ClassificationChange(Primary.ENHANCEMENT, Priority.NONE, 0, "")
     env.set_profile(stage="labels")
+    env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict(classification_change=change)))])
+    release(env)
+
+    assert env.github.labels_of(TARGET, 1) == ["bug", "enhancement"]
+    assert [w for w in env.target_writes() if w.method == "DELETE"] == []
+
+
+def test_change_keeps_the_label_a_maintainer_added_before_kibitzbot_did(env: Env) -> None:
+    env.set_profile(stage="comments")
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    env.open_issue(1)
+    env.github.issues_of(TARGET)[1]["labels"].append({"name": "bug"})  # before the triage
+    env.step()
+    assert env.github.labels_of(TARGET, 1) == ["bug"]
+    comment(env, REPORTER, "It is more of a feature request.")
+    change = ClassificationChange(Primary.ENHANCEMENT, Priority.NONE, 0, "")
     env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict(classification_change=change)))])
     release(env)
 

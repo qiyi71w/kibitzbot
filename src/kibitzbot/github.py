@@ -290,6 +290,10 @@ class GitHubApp:
     def labels(self, repo: str) -> list[str]:
         return [label["name"] for label in read_pages(self, repo, "/labels")]
 
+    def issue_labels(self, repo: str, number: int) -> list[str]:
+        """The labels the issue has now."""
+        return [label["name"] for label in read_pages(self, repo, f"/issues/{number}/labels")]
+
     def default_branch(self, repo: str) -> str:
         return self._repo("GET", repo, "")["default_branch"]
 

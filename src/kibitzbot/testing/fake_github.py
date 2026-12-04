@@ -484,6 +484,8 @@ class FakeGitHub:
             return httpx.Response(200 if existing else 201, json={"content": body["content"]})
         if m := re.fullmatch(r"/issues/(\d+)/labels", rest):
             issue = repo.issues.get(int(m.group(1)))
+            if method == "GET" and issue is not None:
+                return _page(request, issue["labels"])
             if method != "POST" or body is None or issue is None:
                 return _status(404)
             # Like GitHub, adding a label the repository lacks creates that label.

@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS drafts (
 CREATE TABLE IF NOT EXISTS draft_openings (
     repo TEXT NOT NULL COLLATE NOCASE,
     number INTEGER NOT NULL,
+    job_id INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     PRIMARY KEY (repo, number)
 );
@@ -237,6 +238,10 @@ _RUN_COLUMNS = {
 
 _REPLAY_SAMPLE_COLUMNS = {"pr_commits": "TEXT"}
 """Replay sample columns added after the first release, added to older databases on open."""
+
+_DRAFT_OPENING_COLUMNS = {"job_id": "INTEGER NOT NULL DEFAULT 0"}
+"""Draft opening columns added after the first release, added to older databases on open;
+an opening noted before has job 0 (unknown)."""
 
 
 class Lane(StrEnum):
@@ -482,6 +487,7 @@ class Store:
             ("issues", _ISSUE_COLUMNS),
             ("runs", _RUN_COLUMNS),
             ("replay_samples", _REPLAY_SAMPLE_COLUMNS),
+            ("draft_openings", _DRAFT_OPENING_COLUMNS),
         ):
             columns = {r["name"] for r in self._conn().execute(f"PRAGMA table_info({table})")}
             for name, kind in added.items():
@@ -750,8 +756,12 @@ class Store:
             return next((job for job in self.jobs(JobStatus.QUEUED) if eligible(job)), None)
 
     def claim(self, eligible: Callable[[Job], bool] = lambda job: True) -> Job | None:
-        """Mark ``next_job`` running and return it; ``None`` when there is none."""
+        """Mark ``next_job`` running and return it; ``None`` when there is none or the queue
+        is paused. The pause is read in the claiming transaction, so a pause committed before
+        it (by the heartbeat's quota reading, say) holds every job."""
         with self.transaction():
+            if self.pause() is not None:
+                return None
             job = self.next_job(eligible)
             if job is None:
                 return None
@@ -799,11 +809,12 @@ class Store:
             (str(source), commit, job_id),
         )
 
-    def count_jobs(self, kind: JobKind, repo: str, number: int, since: datetime) -> int:
-        """Jobs of ``kind`` queued for the issue after ``since``."""
+    def count_started_jobs(self, kind: JobKind, repo: str, number: int, since: datetime) -> int:
+        """Jobs of ``kind`` for the issue whose first phase run started after ``since``: a
+        job counts when it runs, however long it was queued, and not before."""
         rows = self._rows(
             "SELECT COUNT(*) AS n FROM jobs WHERE kind = ? AND repo = ? AND number = ?"
-            " AND enqueued_at > ?",
+            " AND (SELECT MIN(started_at) FROM runs WHERE runs.job_id = jobs.id) > ?",
             (kind.value, repo, number, _ts(since)),
         )
         return int(rows[0]["n"])
@@ -923,18 +934,46 @@ class Store:
         )
         return (rows[0]["repo"], rows[0]["number"]) if rows else None
 
-    def start_draft_opening(self, repo: str, number: int, now: datetime) -> None:
-        """Note that the issue's Draft issue is about to be opened in the shadow repository:
-        until ``record_draft_post`` records it, it may exist there unrecorded."""
+    def start_draft_opening(self, job: Job, now: datetime) -> None:
+        """Note that ``job`` is about to open its issue's Draft issue in the shadow
+        repository: until ``record_draft_post`` records it, it may exist there unrecorded."""
         self._exec(
-            "INSERT OR IGNORE INTO draft_openings (repo, number, started_at) VALUES (?, ?, ?)",
-            (repo, number, _ts(now)),
+            "INSERT INTO draft_openings (repo, number, job_id, started_at) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT (repo, number) DO UPDATE SET job_id = excluded.job_id,"
+            " started_at = excluded.started_at",
+            (job.repo, job.number, job.id, _ts(now)),
         )
 
-    def draft_opening_started(self, repo: str, number: int) -> bool:
-        return bool(
-            self._rows("SELECT 1 FROM draft_openings WHERE repo = ? AND number = ?", (repo, number))
+    def draft_opening(self, repo: str, number: int) -> int | None:
+        """The job whose opening of the issue's Draft issue is not recorded yet (0 if
+        unknown); ``None`` when no opening is pending."""
+        rows = self._rows(
+            "SELECT job_id FROM draft_openings WHERE repo = ? AND number = ?", (repo, number)
         )
+        return int(rows[0]["job_id"]) if rows else None
+
+    def record_opening_post(self, repo: str, number: int, shadow: tuple[str, int]) -> None:
+        """Record the Draft issue a pending opening left in the shadow repository as the
+        opening job's post, dated when the opening started; the writes it shows are not
+        known."""
+        with self.transaction():
+            [opening] = self._rows(
+                "SELECT job_id, started_at FROM draft_openings WHERE repo = ? AND number = ?",
+                (repo, number),
+            )
+            self._conn().execute(
+                "INSERT OR IGNORE INTO drafts (repo, number, shadow_repo, shadow_number,"
+                " created_at) VALUES (?, ?, ?, ?, ?)",
+                (repo, number, shadow[0], shadow[1], opening["started_at"]),
+            )
+            self._conn().execute(
+                "INSERT INTO draft_posts (repo, number, job_id, shadow_comment_id, created_at)"
+                " VALUES (?, ?, ?, NULL, ?)",
+                (repo, number, opening["job_id"], opening["started_at"]),
+            )
+            self._conn().execute(
+                "DELETE FROM draft_openings WHERE repo = ? AND number = ?", (repo, number)
+            )
 
     def record_draft_post(
         self,
@@ -1047,20 +1086,23 @@ class Store:
         number: int,
         reviewer: str,
         decision: ReviewDecision,
-        now: datetime,
+        made_at: datetime,
     ) -> bool:
-        """Attach a review to the Draft's latest post; ``False`` if already recorded."""
+        """Attach a review to the Draft post it answers: the latest post recorded by
+        ``made_at``, when the operator made the review comment, however late its webhook is
+        handled. ``False`` if already recorded or no post was there yet."""
         with self.transaction():
             post = self._rows(
-                "SELECT id FROM draft_posts WHERE repo = ? AND number = ? ORDER BY id DESC LIMIT 1",
-                (repo, number),
+                "SELECT id FROM draft_posts WHERE repo = ? AND number = ? AND created_at <= ?"
+                " ORDER BY id DESC LIMIT 1",
+                (repo, number, _ts(made_at)),
             )
             if not post:
                 return False
             cur = self._conn().execute(
                 "INSERT OR IGNORE INTO reviews (comment_id, repo, number, draft_post_id,"
                 " reviewer, decision, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (comment_id, repo, number, post[0]["id"], reviewer, decision.value, _ts(now)),
+                (comment_id, repo, number, post[0]["id"], reviewer, decision.value, _ts(made_at)),
             )
             return cur.rowcount == 1
 

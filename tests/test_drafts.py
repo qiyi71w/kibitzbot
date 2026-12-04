@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta
 
 from conftest import OPERATOR, SHADOW, TARGET, Env
+from kibitzbot.context import RunContext
+from kibitzbot.issue import Issue
 from kibitzbot.phases import Phase
+from kibitzbot.profile import ProjectProfile
+from kibitzbot.runner import PhaseOutcome, SessionRef
 from kibitzbot.store import ReviewDecision
-from kibitzbot.testing.fake_runner import classification_verdict, succeeded
+from kibitzbot.testing.fake_runner import FakePhaseRunner, classification_verdict, succeeded
 from kibitzbot.testing.webhooks import issue_comment
 
 HOSTILE = "@maintainer see #12, example/other#3 and https://example.com/x ``` @everyone"
@@ -80,3 +85,73 @@ def test_review_only_counts_from_the_shadow_repository(env: Env) -> None:
     env.step()
 
     assert env.store.drafts()[0].review is None
+
+
+def deliver_review(env: Env, body: str, comment_id: int, made: datetime) -> None:
+    """The operator's review comment on Draft issue 1, made at ``made``, stored unrouted."""
+    env.deliver(
+        "issue_comment",
+        issue_comment(
+            SHADOW,
+            1,
+            OPERATOR,
+            body,
+            association="OWNER",
+            comment_id=comment_id,
+            created_at=made.isoformat(),
+        ),
+    )
+
+
+class ReviewDuringRun:
+    """Runs the script; the operator approves the Draft's latest post while the run goes
+    on, a minute before the run posts its own Draft."""
+
+    def __init__(self, env: Env, script: list) -> None:
+        self._env = env
+        self._inner = FakePhaseRunner(script)
+
+    def run(
+        self,
+        ctx: RunContext,
+        issue: Issue,
+        phase: Phase,
+        profile: ProjectProfile,
+        session_ref: SessionRef,
+    ) -> PhaseOutcome:
+        deliver_review(self._env, "可以", 50, self._env.clock.now)
+        self._env.clock.advance(timedelta(minutes=1))
+        return self._inner.run(ctx, issue, phase, profile, session_ref)
+
+
+def test_review_routed_after_a_newer_post_stays_with_the_post_it_answered(env: Env) -> None:
+    make_draft(env)
+    env.clock.advance(timedelta(minutes=1))
+    verdict = classification_verdict(needs_reproduction=False)
+    orchestrator = env.start(
+        runner=ReviewDuringRun(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+    )
+    orchestrator.retry(TARGET, 7)
+    env.step()  # the run posts its Draft; the review it overlapped is routed after
+    env.step()
+
+    [draft] = env.store.drafts()
+    assert (draft.posts, draft.review) == (2, None)
+
+    env.clock.advance(timedelta(minutes=1))
+    deliver_review(env, "可以", 51, env.clock.now)
+    env.step()
+    assert env.store.drafts()[0].review is ReviewDecision.APPROVE
+
+
+def test_reviews_delivered_out_of_order_keep_the_decision_made_last(env: Env) -> None:
+    make_draft(env)
+    approved = env.clock.now + timedelta(minutes=1)
+    env.clock.advance(timedelta(minutes=3))
+    deliver_review(env, "撤回", 52, approved + timedelta(minutes=1))
+    env.step()
+    env.clock.advance(timedelta(minutes=1))
+    deliver_review(env, "可以", 51, approved)
+    env.step()
+
+    assert env.store.drafts()[0].review is ReviewDecision.WITHDRAW

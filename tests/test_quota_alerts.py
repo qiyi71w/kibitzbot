@@ -30,10 +30,13 @@ from kibitzbot.testing.fake_runner import (
     FAKE_CONVERSATION_ID,
     classification_verdict,
     failed,
+    follow_up_verdict,
     reproduction_verdict,
     succeeded,
 )
 from kibitzbot.testing.kuma import PUSH_ID, KumaReceiver, serve_kuma
+from kibitzbot.testing.webhooks import issue_comment
+from kibitzbot.trigger import MERGE_WINDOW
 
 NEEDS_REPRO = classification_verdict()
 NO_REPRO = classification_verdict(needs_reproduction=False)
@@ -249,6 +252,43 @@ def test_unknown_harness_error_with_quota_left_still_fails(
 
     assert env.state(TARGET, 1) == "failed"
     assert env.store.pause() is None
+
+
+def test_pause_written_after_the_queue_check_holds_every_new_job(
+    env: Env, quota: FakeQuotaReader
+) -> None:
+    # Every refresh reads the quota, so releasing the merge window reads it once more
+    # between the queue's pause check and the claim, as a heartbeat can.
+    no_wait = timedelta(0)
+    env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))], quota_interval=no_wait)
+    env.open_issue(1)
+    env.step()
+    env.deliver("issue_comment", issue_comment(TARGET, 1, "reporter", "Still failing."))
+    env.step()
+    orchestrator = env.start(
+        [
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+            (Phase.FOLLOW_UP, succeeded(follow_up_verdict())),
+        ],
+        quota_interval=no_wait,
+    )
+    env.open_issue(2, author="reporter2")
+    orchestrator.process_events()
+    env.clock.advance(MERGE_WINDOW)
+    quota.then(reading(env), reading(env, five_hour=0.0, five_hour_left=timedelta(hours=1)))
+    orchestrator.run_queue()
+
+    assert env.runner.calls == []
+    assert env.store.pause() is not None
+    queued = env.store.jobs(JobStatus.QUEUED)
+    assert [(j.kind, j.number) for j in queued] == [(JobKind.TRIAGE, 2), (JobKind.FOLLOW_UP, 1)]
+
+    quota.reading = reading(env)
+    env.clock.advance(timedelta(hours=1, minutes=1))
+    env.step()
+
+    calls = [(c.phase, c.issue.number) for c in env.runner.calls]
+    assert calls == [(Phase.CLASSIFICATION, 2), (Phase.FOLLOW_UP, 1)]
 
 
 # Login failure -------------------------------------------------------------------------

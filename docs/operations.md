@@ -172,7 +172,7 @@ bot 对目标仓库的写操作分四级开放，从低到高：
 
 - 各项的计分口径见[开发与测试](development.md#运行与报告)：一致率不计没有可映射标签的 issue，阶段失败的运行不打分，比率后面的分母就是实际计入的运行数。`reproduction confirmed` 只作参考，不是门槛。
 - Replay 的运行不开放 `search_web`，live 运行开放，所以 Replay 的分数衡量的是不带搜索的配置；带搜索的 live 配置由 Shadow mode 下的 Draft 评审来评估。
-- Draft 的评审记在当时最新的那份 Draft 帖子上，`kibitz drafts` 显示的是每个 Draft 最近一份帖子的结论；之后的运行追加新帖子时，这份 Draft 回到未评审，要重新评审。
+- Draft 的评审记在运营者回复时最新的那份 Draft 帖子上（按 GitHub 上这条回复的创建时间算，回复的 webhook 晚到也一样），`kibitz drafts` 显示的是每个 Draft 最近一份帖子上最后作出的结论；之后的运行追加新帖子时，这份 Draft 回到未评审，要重新评审。
 - 达到门槛后逐级调高：改 profile 的 `write_stage`，部署后重启 `kibitz serve`（profile 在服务启动时加载），`kibitz status` 核对实际阶段。任何时候都可以用下面的急停开关退回 `shadow`。
 
 ### 急停开关

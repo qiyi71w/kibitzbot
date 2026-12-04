@@ -34,6 +34,7 @@ from kibitzbot.testing.fake_runner import (
     succeeded,
 )
 from kibitzbot.testing.repos import commit_files, make_bare_repo
+from kibitzbot.testing.webhooks import issue_reopened
 from kibitzbot.verdict import Primary, ReproductionOutcome
 
 NEEDS_REPRO = classification_verdict()
@@ -493,6 +494,63 @@ def interrupted_after_classification(env: Env, remote: Path) -> str:
         env.step()
     commit_files(remote / TARGET, {"README.md": "second\n"}, "second")
     return first
+
+
+def test_draft_a_superseded_job_opened_gets_the_new_jobs_post_appended(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    duplicate = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=12, needs_reproduction=False
+    )
+    env.set_profile(stage="close-duplicates")
+    env.start([(Phase.CLASSIFICATION, succeeded(duplicate))])
+    env.open_issue(1)
+    env.step()
+    assert env.drafts() == {}
+    # Reopened on GitHub, its webhook late. An operator rerun at the labels stage opens the
+    # Draft issue; the process dies before the database records it.
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.set_profile(stage="labels")
+    orchestrator = env.start([(Phase.CLASSIFICATION, succeeded(duplicate))])
+    orchestrator.retry(TARGET, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "record_draft_post", ProcessDied.raise_)
+        with pytest.raises(ProcessDied):
+            env.step()
+    opening = draft_body(env)
+
+    # After the restart the reopen ends the interrupted job; a new triage runs instead.
+    orchestrator = env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    assert orchestrator.recover() == 1
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert env.state(TARGET, 1) == "reported"
+    assert list(env.drafts()) == [1]
+    assert draft_body(env) == opening
+    [post] = env.github.comments_of(SHADOW, 1)
+    assert "Comment with the `classification` report" in post["body"]
+    assert env.store.drafts()[0].posts == 2
+
+
+def test_opening_noted_by_an_older_release_keeps_its_row_with_an_unknown_job(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(
+            "CREATE TABLE draft_openings (repo TEXT NOT NULL COLLATE NOCASE,"
+            " number INTEGER NOT NULL, started_at TEXT NOT NULL, PRIMARY KEY (repo, number))"
+        )
+        conn.execute(
+            "INSERT INTO draft_openings VALUES (?, 1, '2026-12-01T12:00:00+00:00')", (TARGET,)
+        )
+        conn.commit()
+
+    store = Store(path)
+
+    assert store.draft_opening(TARGET, 1) == 0
+    assert store.draft_opening(TARGET, 2) is None
 
 
 def test_resumed_run_stays_on_the_commit_its_finished_phases_saw(env: Env, tmp_path: Path) -> None:

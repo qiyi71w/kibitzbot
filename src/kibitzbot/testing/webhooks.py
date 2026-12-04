@@ -144,7 +144,9 @@ def issue_comment(
     comment_id: int = 1,
     commenter_type: str = "User",
     action: str = "created",
+    created_at: str = "2026-12-01T12:00:00Z",
 ) -> dict[str, Any]:
+    """``created_at``: when GitHub says the comment was made (ISO 8601)."""
     return {
         "action": action,
         "issue": _issue(
@@ -160,6 +162,7 @@ def issue_comment(
             "body": body,
             "user": _user(commenter, commenter_type),
             "author_association": association,
+            "created_at": created_at,
         },
         "repository": {"full_name": repo},
         "sender": _user(commenter, commenter_type),

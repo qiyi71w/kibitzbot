@@ -19,6 +19,7 @@ from kibitzbot.clone_pool import ClonePool
 from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
 from kibitzbot.quota import QuotaReader
+from kibitzbot.quota_guard import READ_INTERVAL
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.retention import RetentionSweeper
 from kibitzbot.runner import PhaseOutcome, PhaseRunner
@@ -168,8 +169,10 @@ class Env:
         alerter: Alerter | None = None,
         retention: RetentionSweeper | None = None,
         public_read_installation: int | None = None,
+        quota_interval: timedelta = READ_INTERVAL,
     ) -> Orchestrator:
-        """A fresh service over the same database, its runner replaying ``script``."""
+        """A fresh service over the same database, its runner replaying ``script``;
+        ``quota_interval`` is how old a quota reading may be before it is read anew."""
         store = Store(self.db)
         app = GitHubApp(
             APP_ID,
@@ -196,6 +199,7 @@ class Env:
             alerter=alerter or self.alerter,
             explanation_limit=explanation_limit,
             quota=self.quota,
+            quota_interval=quota_interval,
             retention=retention,
         )
         self.receiver = WebhookReceiver(store, SECRET, self.clock, lambda: None)

@@ -448,13 +448,18 @@ class Orchestrator:
         if target is None:
             return "ignored: not a Draft"
         decision = ReviewDecision.APPROVE if approve else ReviewDecision.WITHDRAW
-        self.store.record_review(comment["id"], *target, login, decision, self._clock())
+        # The review answers the post the operator saw when making it, however late its
+        # webhook is routed.
+        made = datetime.fromisoformat(comment["created_at"]).astimezone(UTC)
+        self.store.record_review(comment["id"], *target, login, decision, made)
         return f"review: {decision.value} for {target[0]} issue {target[1]}"
 
     def _trigger_event(self, name: str, payload: dict[str, Any]) -> TriggerEvent | None:
         action = payload.get("action")
         issue = payload["issue"]
         if name == "issues":
+            if action == "edited" and "body" not in (payload.get("changes") or {}):
+                return None  # the title, not the body: no Follow-up
             kind = {
                 "opened": EventKind.ISSUE_OPENED,
                 "reopened": EventKind.ISSUE_REOPENED,
@@ -508,7 +513,7 @@ class Orchestrator:
                 self.store.set_closed(repo, number, None)
             counters = RateCounters(
                 self.store.count_triggers(event.actor, now - AUTHOR_RATE_WINDOW),
-                self.store.count_jobs(
+                self.store.count_started_jobs(
                     JobKind.FOLLOW_UP, repo, number, now - ISSUE_FOLLOW_UP_WINDOW
                 ),
             )
@@ -608,17 +613,23 @@ class Orchestrator:
         with self.store.transaction():
             record = self.store.get_issue(repo, number)
             pending = self.store.follow_up_events(repo, number, FollowUpStatus.PENDING)
-            running = any(
+            # A Follow-up running, or back in the queue with its Follow-up Verdict already
+            # taken, has read its batch: the window waits for it and becomes a new job.
+            under_way = any(
                 job.kind is JobKind.FOLLOW_UP
                 and job.repo.casefold() == repo.casefold()
                 and job.number == number
-                for job in self.store.jobs(JobStatus.RUNNING)
+                and (
+                    job.status is JobStatus.RUNNING
+                    or Phase.FOLLOW_UP in self.store.completed_runs(job.id)
+                )
+                for job in self.store.unfinished_jobs(Lane.LIVE)
             )
             if record is not None and record.closed_at is None:
                 if record.state in ACTIVE_STATES:
                     return "waiting for the triage under way"
-                if running:
-                    return "waiting for the running Follow-up"
+                if under_way:
+                    return "waiting for the Follow-up under way"
             self.store.close_window(repo, number)
             ids = [event.id for event in pending]
             if record is None or record.closed_at is not None or record.state not in TRIAGED_STATES:
@@ -635,7 +646,7 @@ class Orchestrator:
                         author: self.store.count_triggers(author, now - AUTHOR_RATE_WINDOW)
                         for author in authors
                     },
-                    issue_follow_ups_last_day=self.store.count_jobs(
+                    issue_follow_ups_last_day=self.store.count_started_jobs(
                         JobKind.FOLLOW_UP, repo, number, now - ISSUE_FOLLOW_UP_WINDOW
                     ),
                     third_party_allowed=third_party.allowed,
