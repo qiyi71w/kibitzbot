@@ -109,18 +109,57 @@ without showing their content: naming a file in one of them is no evidence of re
 Every other command naming a file (``cat``, ``sed -n``, ``head``, ``grep``, …) counts as
 reading it, except ``git``, which counts only in the forms that print content.
 ``find -exec`` is counted with ``find``, as a listing."""
-_GIT_PATCH = ("-p", "-u", "--patch", "-L")
+_GIT_PATCH = frozenset({"-p", "-u", "--patch", "-L"})
 """``git log``/``git diff``/``git show`` options that print patches (file content)."""
-_GIT_NO_PATCH = (
-    *("--name-only", "--name-status", "--stat", "--numstat", "--shortstat", "--dirstat"),
-    *("--raw", "--no-patch", "-s", "--quiet"),
+_GIT_NO_PATCH = frozenset(
+    {
+        *("--name-only", "--name-status", "--stat", "--numstat", "--shortstat", "--dirstat"),
+        *("-X", "--raw", "--no-patch", "-s", "--quiet"),
+    }
 )
 """``git diff``/``git show`` options that print names or statistics instead of patches."""
-_GIT_GREP_NAMES = (
-    *("-l", "-L", "-c", "-q", "--name-only", "--files-with-matches"),
-    *("--files-without-match", "--count", "--quiet"),
+_GIT_GREP_NAMES = frozenset(
+    {
+        *("-l", "-L", "-c", "-q", "--name-only", "--files-with-matches"),
+        *("--files-without-match", "--count", "--quiet"),
+    }
 )
 """``git grep`` options that print file names or counts instead of matching lines."""
+
+
+@dataclass(frozen=True)
+class _Syntax:
+    """Which options of a git subcommand take a value."""
+
+    value: str
+    """Short options taking a value: the rest of their word, or else the next word."""
+    optional: str
+    """Short options taking an optional value: the rest of their word only."""
+    long_value: frozenset[str]
+    """Long options taking a value: after ``=``, or else the next word."""
+
+
+_GIT_GREP_SYNTAX = _Syntax(
+    "efABCm",
+    "O",
+    frozenset(
+        {
+            *("--max-depth", "--threads", "--max-count", "--context", "--after-context"),
+            "--before-context",
+        }
+    ),
+)
+_GIT_DIFF_SYNTAX = _Syntax(
+    "nSGOlLU",
+    "MCBX",
+    frozenset(
+        {
+            *("--max-count", "--skip", "--author", "--committer", "--grep", "--since"),
+            *("--after", "--until", "--before", "--output", "--src-prefix", "--dst-prefix"),
+        }
+    ),
+)
+"""For ``log``, ``diff`` and ``show``, which share the diff options."""
 
 _SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")"})
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
@@ -149,13 +188,27 @@ def _segments(command: str) -> list[list[str]]:
     return [s for s in segments if s]
 
 
-def _given(options: Sequence[str], flags: Sequence[str]) -> bool:
-    """Whether one of ``flags`` is among ``options``, alone or with its value attached."""
-    return any(
-        option == flag or option.startswith(flag + "=" if flag.startswith("--") else flag)
-        for option in options
-        for flag in flags
-    )
+def _flags(options: Sequence[str], syntax: _Syntax) -> set[str]:
+    """The options among ``options``, as git parses them: ``--name`` without its value,
+    and each short option of a combined word (``-in`` is ``-i -n``) as ``-x``. A short
+    option taking a value ends its word (``-A3``, ``-e pat``); option values and other
+    arguments are skipped."""
+    flags: set[str] = set()
+    words = iter(options)
+    for word in words:
+        if word.startswith("--"):
+            name = word.partition("=")[0]
+            flags.add(name)
+            if name in syntax.long_value and "=" not in word:
+                next(words, None)
+        elif word.startswith("-"):
+            for i, letter in enumerate(word[1:], 2):
+                flags.add("-" + letter)
+                if letter in syntax.value or letter in syntax.optional:
+                    if letter in syntax.value and i == len(word):
+                        next(words, None)
+                    break
+    return flags
 
 
 def _git_shows_content(args: Sequence[str]) -> bool:
@@ -176,11 +229,12 @@ def _git_shows_content(args: Sequence[str]) -> bool:
     if command == "blame":
         return True
     if command == "grep":
-        return not _given(options, _GIT_GREP_NAMES)
+        return not _flags(options, _GIT_GREP_SYNTAX) & _GIT_GREP_NAMES
+    flags = _flags(options, _GIT_DIFF_SYNTAX)
     if command == "log":
-        return _given(options, _GIT_PATCH)
+        return bool(flags & _GIT_PATCH)
     if command in ("show", "diff"):
-        return _given(options, _GIT_PATCH) or not _given(options, _GIT_NO_PATCH)
+        return bool(flags & _GIT_PATCH) or not flags & _GIT_NO_PATCH
     return False
 
 
