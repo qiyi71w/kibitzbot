@@ -8,6 +8,8 @@ that repository. Every non-GET repository request is recorded in ``writes``.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import threading
@@ -56,13 +58,21 @@ def generate_app_key() -> tuple[str, str]:
 @dataclass
 class FakeRepo:
     full_name: str
-    installation_id: int
+    installation_id: int | None
+    """``None``: the App is not installed on this repository."""
     labels: list[str]
     head_sha: str
+    public: bool = False
+    """Public repositories also answer GET requests without credentials."""
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
     comments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     reactions: dict[int, list[str]] = field(default_factory=dict)
     """Reaction contents per issue, as added by the App."""
+    files: dict[str, str] = field(default_factory=dict)
+    """Files of the default branch (``main``) at ``head_sha``, by path."""
+    languages: dict[str, int] = field(default_factory=dict)
+    label_descriptions: dict[str, str] = field(default_factory=dict)
+    fork_of: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,12 +98,13 @@ class FakeGitHub:
     def add_repo(
         self,
         full_name: str,
-        installation_id: int,
+        installation_id: int | None,
         *,
         labels: tuple[str, ...] = DEFAULT_LABELS,
         head_sha: str = "c0ffee" * 10 + "c0ff",
+        public: bool = False,
     ) -> FakeRepo:
-        repo = FakeRepo(full_name, installation_id, list(labels), head_sha)
+        repo = FakeRepo(full_name, installation_id, list(labels), head_sha, public)
         self.repos[full_name.casefold()] = repo
         return repo
 
@@ -187,8 +198,14 @@ class FakeGitHub:
         if rest == "/installation":
             if not self._valid_jwt(auth):
                 return _status(401)
+            if repo.installation_id is None:
+                return _status(404)
             return httpx.Response(200, json={"id": repo.installation_id})
-        if self._tokens.get(auth.removeprefix("token "), -1) != repo.installation_id:
+        if not auth:
+            # Like GitHub, a private repository does not exist for anonymous callers.
+            if method != "GET" or not repo.public:
+                return _status(404)
+        elif self._tokens.get(auth.removeprefix("token "), -1) != repo.installation_id:
             return _status(401)
         return self._repo_call(repo, method, rest, body, request)
 
@@ -201,11 +218,44 @@ class FakeGitHub:
         request: httpx.Request,
     ) -> httpx.Response:
         if method == "GET" and rest == "":
-            return httpx.Response(200, json={"full_name": repo.full_name, "default_branch": "main"})
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": repo.full_name,
+                    "default_branch": "main",
+                    "private": not repo.public,
+                    "fork": repo.fork_of is not None,
+                    "parent": {"full_name": repo.fork_of} if repo.fork_of else None,
+                    "archived": False,
+                },
+            )
         if method == "GET" and rest == "/commits/main":
             return httpx.Response(200, json={"sha": repo.head_sha})
         if method == "GET" and rest == "/labels":
-            return _page(request, [{"name": name} for name in repo.labels])
+            return _page(
+                request,
+                [
+                    {"name": name, "description": repo.label_descriptions.get(name)}
+                    for name in repo.labels
+                ],
+            )
+        if method == "GET" and rest == "/languages":
+            return httpx.Response(200, json=repo.languages)
+        if method == "GET" and rest == "/branches/main":
+            commit = {"sha": repo.head_sha, "commit": {"tree": {"sha": _TREE_SHA}}}
+            return httpx.Response(200, json={"name": "main", "commit": commit})
+        if method == "GET" and rest == f"/git/trees/{_TREE_SHA}":
+            entries = [
+                {"path": path, "type": "blob", "sha": _blob_sha(text)}
+                for path, text in sorted(repo.files.items())
+            ]
+            return httpx.Response(200, json={"sha": _TREE_SHA, "tree": entries, "truncated": False})
+        if m := re.fullmatch(r"/git/blobs/(\w+)", rest):
+            blobs = {_blob_sha(text): text for text in repo.files.values()}
+            if method != "GET" or m.group(1) not in blobs:
+                return _status(404)
+            content = base64.b64encode(blobs[m.group(1)].encode()).decode()
+            return httpx.Response(200, json={"content": content, "encoding": "base64"})
         if method == "POST" and rest == "/issues" and body is not None:
             number = max(repo.issues, default=0) + 1
             issue = {
@@ -276,6 +326,15 @@ class FakeGitHub:
         except jwt.PyJWTError:
             return False
         return str(claims.get("iss")) == self.app_id
+
+
+_TREE_SHA = "7ree" * 10
+
+
+def _blob_sha(text: str) -> str:
+    """The Git blob id of ``text``, as the tree and blob endpoints name files."""
+    data = text.encode()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def _status(code: int) -> httpx.Response:
