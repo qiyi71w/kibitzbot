@@ -370,7 +370,8 @@ class ContainerPhaseRunner:
         try:
             patch = workspace_patch(spec.worktree)
             (spec.record_dir / "workspace.patch").write_bytes(patch)
-            create_worktree(spec.ctx.source, spec.ctx.commit, worktree)
+            summary["rerun_source"] = str(spec.ctx.source)
+            summary["rerun_checkout"] = create_worktree(spec.ctx.source, spec.ctx.commit, worktree)
             apply_patch(worktree, patch)
             sandbox = self.backend.open_exec(
                 RerunSpec(f"{spec.run_id}-rerun", worktree, spec.profile)

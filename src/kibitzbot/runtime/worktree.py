@@ -51,9 +51,9 @@ def workspace_patch(worktree: Path) -> bytes:
             "GIT_OBJECT_DIRECTORY": str(objects),
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(worktree.resolve() / ".git" / "objects"),
         }
-        _run_git(worktree, ("read-tree", "HEAD"), env=env)
-        _run_git(worktree, ("add", "--all"), env=env)
-        return _run_git(
+        run_git(worktree, ("read-tree", "HEAD"), env=env)
+        run_git(worktree, ("add", "--all"), env=env)
+        return run_git(
             worktree,
             ("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"),
             env=env,
@@ -63,14 +63,14 @@ def workspace_patch(worktree: Path) -> bytes:
 def apply_patch(worktree: Path, patch: bytes) -> None:
     """Apply a ``workspace_patch`` to a checkout of the same commit."""
     if patch.strip():
-        _run_git(worktree, ("apply", "--binary", "--whitespace=nowarn", "-"), stdin=patch)
+        run_git(worktree, ("apply", "--binary", "--whitespace=nowarn", "-"), stdin=patch)
 
 
 def _git(cwd: Path | None, *args: str) -> str:
-    return _run_git(cwd, args).decode("utf-8", "replace").strip()
+    return run_git(cwd, args).decode("utf-8", "replace").strip()
 
 
-def _run_git(
+def run_git(
     cwd: Path | None,
     args: tuple[str, ...],
     *,

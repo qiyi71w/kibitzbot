@@ -1,5 +1,5 @@
 """SQLite state: events, installations, issue states, the run queue, runs, writes, Drafts,
-quota readings and samples, and the queue pause.
+quota readings and samples, the queue pause, and Replay samples and jobs.
 
 Every public method runs in its own transaction unless called inside ``transaction()``,
 which groups several calls into one atomic unit. Connections are per thread, so the
@@ -154,6 +154,30 @@ CREATE TABLE IF NOT EXISTS queue_pause (
     since TEXT NOT NULL,
     until TEXT
 );
+CREATE TABLE IF NOT EXISTS replay_samples (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT,
+    author TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    filed_labels TEXT NOT NULL,
+    fix_pr INTEGER,
+    merge_commit TEXT,
+    pre_fix_commit TEXT,
+    excluded TEXT,
+    selected_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS replay_jobs (
+    job_id INTEGER PRIMARY KEY,
+    commit_id TEXT NOT NULL,
+    source TEXT,
+    clone_facts TEXT,
+    conversation_id TEXT,
+    cumulative TEXT
+);
 """
 
 
@@ -179,6 +203,15 @@ class WriteDisposition(StrEnum):
 
 class JobKind(StrEnum):
     TRIAGE = "triage"
+    REPLAY_PRE_FIX = "replay_pre_fix"
+    """Replay at the first parent of the fix's merge commit: Classification, then
+    Reproduction when needed."""
+    REPLAY_POST_FIX = "replay_post_fix"
+    """Replay at the fix's merge commit: Classification only."""
+
+    @property
+    def is_replay(self) -> bool:
+        return self in (JobKind.REPLAY_PRE_FIX, JobKind.REPLAY_POST_FIX)
 
 
 class JobStatus(StrEnum):
@@ -262,6 +295,7 @@ class RunRow:
     audit: AuditStatus | None
     verdict: dict[str, Any] | None
     note: str | None
+    exec_log_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +307,48 @@ class DraftRow:
     posts: int
     review: ReviewDecision | None
     """Latest review of the latest post, ``None`` when it has none."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaySample:
+    """A closed issue chosen for Replay, as selected: the issue as filed, the fix that
+    closed it and the two commits, or why it cannot be replayed."""
+
+    repo: str
+    number: int
+    title: str
+    """As filed."""
+    body: str | None
+    """As filed; ``None`` when the issue index withholds it (the sample is excluded)."""
+    author: str
+    created_at: datetime
+    """The Replay's ``as_of``, for both versions."""
+    labels: tuple[str, ...]
+    """The issue's labels today: the actual result Classification is scored against."""
+    filed_labels: tuple[str, ...]
+    """Labels the issue already had when it was filed (set by its issue template)."""
+    fix_pr: int | None
+    merge_commit: str | None
+    """The fix's merge commit: the post-fix version."""
+    pre_fix_commit: str | None
+    """First parent of ``merge_commit``: the pre-fix version."""
+    excluded: str | None
+    """Why the sample is not run; ``None`` when it is runnable."""
+    selected_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayJobRow:
+    """What a Replay job runs on and the conversation it has so far."""
+
+    job_id: int
+    commit: str
+    source: str | None
+    """The restricted clone the job's runs used, once built."""
+    clone_facts: dict[str, Any] | None
+    """What the check of that clone found (commits, refs, remotes)."""
+    conversation_id: str | None
+    cumulative: SessionUsage | None
 
 
 class Store:
@@ -866,6 +942,106 @@ class Store:
     def clear_pause(self) -> None:
         self._exec("DELETE FROM queue_pause")
 
+    # Replay -------------------------------------------------------------------------
+
+    def save_replay_sample(self, sample: ReplaySample) -> None:
+        """Store the issue's sample as just selected, replacing an earlier selection."""
+        self._exec(
+            "INSERT OR REPLACE INTO replay_samples (repo, number, title, body, author,"
+            " created_at, labels, filed_labels, fix_pr, merge_commit, pre_fix_commit,"
+            " excluded, selected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                sample.repo,
+                sample.number,
+                sample.title,
+                sample.body,
+                sample.author,
+                _ts(sample.created_at),
+                json.dumps(sample.labels),
+                json.dumps(sample.filed_labels),
+                sample.fix_pr,
+                sample.merge_commit,
+                sample.pre_fix_commit,
+                sample.excluded,
+                _ts(sample.selected_at),
+            ),
+        )
+
+    def replay_sample(self, repo: str, number: int) -> ReplaySample | None:
+        rows = self._rows(
+            "SELECT * FROM replay_samples WHERE repo = ? AND number = ?", (repo, number)
+        )
+        return _sample(rows[0]) if rows else None
+
+    def replay_samples(self, repo: str | None = None) -> list[ReplaySample]:
+        """Every selected sample (of ``repo``), by repository and number."""
+        if repo is None:
+            rows = self._rows("SELECT * FROM replay_samples ORDER BY repo, number")
+        else:
+            rows = self._rows(
+                "SELECT * FROM replay_samples WHERE repo = ? ORDER BY number", (repo,)
+            )
+        return [_sample(r) for r in rows]
+
+    def enqueue_replay(
+        self, kind: JobKind, repo: str, number: int, commit: str, now: datetime
+    ) -> int:
+        """Queue a Replay job of ``kind`` on ``commit`` in the Replay lane, gated as the run
+        type of the same name; an unfinished one for the issue is reused."""
+        if not kind.is_replay:
+            raise ValueError(f"{kind} is not a Replay job kind")
+        with self.transaction():
+            job_id = self.enqueue(
+                Lane.REPLAY, kind, repo, number, "replay", now, run_type=RunType(kind.value)
+            )
+            self._conn().execute(
+                "INSERT OR IGNORE INTO replay_jobs (job_id, commit_id) VALUES (?, ?)",
+                (job_id, commit),
+            )
+            return job_id
+
+    def replay_job(self, job_id: int) -> ReplayJobRow:
+        r = self._rows("SELECT * FROM replay_jobs WHERE job_id = ?", (job_id,))[0]
+        return ReplayJobRow(
+            job_id=r["job_id"],
+            commit=r["commit_id"],
+            source=r["source"],
+            clone_facts=json.loads(r["clone_facts"]) if r["clone_facts"] else None,
+            conversation_id=r["conversation_id"],
+            cumulative=_usage(r["cumulative"]),
+        )
+
+    def set_replay_source(self, job_id: int, source: str, facts: dict[str, Any]) -> None:
+        self._exec(
+            "UPDATE replay_jobs SET source = ?, clone_facts = ? WHERE job_id = ?",
+            (source, json.dumps(facts), job_id),
+        )
+
+    def save_replay_session(
+        self, job_id: int, conversation_id: str, cumulative: SessionUsage | None
+    ) -> None:
+        self._exec(
+            "UPDATE replay_jobs SET conversation_id = ?, cumulative = ? WHERE job_id = ?",
+            (conversation_id, _json(cumulative), job_id),
+        )
+
+    def replay_jobs(self, repo: str, number: int) -> list[Job]:
+        """The issue's Replay jobs of both kinds, oldest first."""
+        return [
+            _job(r)
+            for r in self._rows(
+                "SELECT * FROM jobs WHERE repo = ? AND number = ? AND kind IN (?, ?) ORDER BY id",
+                (repo, number, JobKind.REPLAY_PRE_FIX.value, JobKind.REPLAY_POST_FIX.value),
+            )
+        ]
+
+    def runs_of(self, job_id: int) -> list[RunRow]:
+        """Every phase run of the job, failed ones included, in order."""
+        return [
+            _run(r)
+            for r in self._rows("SELECT * FROM runs WHERE job_id = ? ORDER BY id", (job_id,))
+        ]
+
 
 def _ts(value: datetime) -> str:
     if value.tzinfo is None:
@@ -934,4 +1110,23 @@ def _run(r: sqlite3.Row) -> RunRow:
         audit=AuditStatus(r["audit"]) if r["audit"] else None,
         verdict=json.loads(r["verdict"]) if r["verdict"] else None,
         note=r["note"],
+        exec_log_ref=r["exec_log_ref"],
+    )
+
+
+def _sample(r: sqlite3.Row) -> ReplaySample:
+    return ReplaySample(
+        repo=r["repo"],
+        number=r["number"],
+        title=r["title"],
+        body=r["body"],
+        author=r["author"],
+        created_at=_dt(r["created_at"]),
+        labels=tuple(json.loads(r["labels"])),
+        filed_labels=tuple(json.loads(r["filed_labels"])),
+        fix_pr=r["fix_pr"],
+        merge_commit=r["merge_commit"],
+        pre_fix_commit=r["pre_fix_commit"],
+        excluded=r["excluded"],
+        selected_at=_dt(r["selected_at"]),
     )
