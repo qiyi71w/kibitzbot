@@ -44,6 +44,10 @@ from kibitzbot.quota import QuotaReader, RunType
 from kibitzbot.quota_guard import READ_INTERVAL, QuotaGuard
 from kibitzbot.quota_guard import decision as quota_decision
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
+from kibitzbot.replay import ReplaySetup
+from kibitzbot.replay.clone import clone_pool_sources
+from kibitzbot.replay.samples import select_sample
+from kibitzbot.replay.workflow import ReplayWorkflow
 from kibitzbot.retention import RetentionPolicy, RetentionSweeper
 from kibitzbot.runner import PhaseRunner
 from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
@@ -54,6 +58,7 @@ from kibitzbot.store import (
     JobKind,
     JobStatus,
     Lane,
+    ReplaySample,
     ReviewDecision,
     Store,
     TimedReading,
@@ -74,7 +79,7 @@ from kibitzbot.trigger import (
     is_maintainer,
     plan_batch,
 )
-from kibitzbot.workflow import TriageWorkflow
+from kibitzbot.workflow import JobOutcome, TriageWorkflow
 from kibitzbot.workflow_state import ACTIVE_STATES, IssueState
 from kibitzbot.writes import WritePublisher
 
@@ -242,6 +247,7 @@ class Orchestrator:
         quota_interval: timedelta = READ_INTERVAL,
         retention: RetentionSweeper | None = None,
         index: IndexSync | None = None,
+        replay: ReplaySetup | None = None,
     ) -> None:
         self.store = store
         self._github = github
@@ -262,6 +268,12 @@ class Orchestrator:
         self._retention = retention
         self._swept_at: datetime | None = None
         self.index = index
+        self._replay_setup = replay
+        self._replay = (
+            ReplayWorkflow(store, runner, replay.sources, replay.work_dir, clock, self.quota)
+            if replay is not None
+            else None
+        )
 
     @property
     def registry(self) -> ProjectRegistry:
@@ -316,6 +328,42 @@ class Orchestrator:
             if record is None or record.state not in ACTIVE_STATES:
                 self.store.set_state(profile.repo, number, IssueState.QUEUED, now)
             return self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, profile.repo, number, "retry", now)
+
+    def queue_replay(
+        self, repo: str, number: int, *, again: bool = False
+    ) -> tuple[ReplaySample, list[int]]:
+        """Select the issue as a Replay sample and queue its pre-fix and post-fix jobs in
+        the Replay lane; a version already replayed without failure is skipped unless
+        ``again``. An excluded sample is stored, so the report lists it, but not queued."""
+        setup = self._replay_setup
+        if setup is None:
+            raise ValueError("Replay is not configured")
+        profile, problem = self._registry.active(repo)
+        if profile is None:
+            raise ValueError(f"{repo}: {problem}")
+        now = self._clock()
+        sample = select_sample(setup.index, setup.sources, profile.repo, number, now)
+        queued = []
+        with self.store.transaction():
+            self.store.save_replay_sample(sample)
+            if sample.excluded is not None:
+                return sample, queued
+            earlier = self.store.replay_jobs(profile.repo, number)
+            for kind, commit in (
+                (JobKind.REPLAY_PRE_FIX, sample.pre_fix_commit),
+                (JobKind.REPLAY_POST_FIX, sample.merge_commit),
+            ):
+                replayed = any(
+                    job.kind is kind
+                    and job.status is JobStatus.DONE
+                    and not (job.result or "").startswith("failed")
+                    for job in earlier
+                )
+                if commit is not None and (again or not replayed):
+                    queued.append(
+                        self.store.enqueue_replay(kind, profile.repo, number, commit, now)
+                    )
+        return sample, queued
 
     # Events ---------------------------------------------------------------------------
 
@@ -623,15 +671,22 @@ class Orchestrator:
 
         Nothing starts while the queue is paused (login expired, quota exhausted). Each run
         is preceded by a quota reading, which is also the input of the Quota reserve gate:
-        a job the gate holds stays queued and the jobs behind it may run.
+        a job the gate holds stays queued and the jobs behind it may run. Before a Replay
+        job is taken, webhooks stored during the previous run are routed and ended merge
+        windows released, so live work that arrived meanwhile goes first; a run already
+        going is never interrupted.
         """
         while True:
             started = self._clock()
             latest = self.quota.refresh()
             if self.store.pause() is not None:
                 return
-            if self.store.next_job(lambda job, seen=latest: self.quota.allows(job, seen)) is None:
+            upcoming = self.store.next_job(lambda job, seen=latest: self.quota.allows(job, seen))
+            if upcoming is None:
                 return
+            if upcoming.lane is Lane.REPLAY:
+                self.process_events()
+                self.release_windows()
             before = latest
             if latest is None or latest.at < started:
                 before = self.quota.refresh(force=True)
@@ -646,13 +701,14 @@ class Orchestrator:
                 if profile is None:
                     now = self._clock()
                     with self.store.transaction():
-                        self.store.set_state(
-                            job.repo, job.number, IssueState.FAILED, now, last_error=problem
-                        )
+                        if not job.kind.is_replay:
+                            self.store.set_state(
+                                job.repo, job.number, IssueState.FAILED, now, last_error=problem
+                            )
                         self.store.finish_job(job.id, f"failed: {problem}", now)
                     log.warning("job %s failed: %s", job.id, problem)
                     continue
-                outcome = self._workflow.run(job, profile)
+                outcome = self._run_job(job, profile)
             except (GitHubError, httpx.HTTPError) as exc:
                 self.store.requeue_job(job.id, f"GitHub unavailable: {exc}")
                 log.warning("job %s back in queue: %s", job.id, exc)
@@ -668,6 +724,14 @@ class Orchestrator:
     ) -> None:
         if self.store.run_count(job.id) > runs:
             self.quota.after_run(job, before, finished=finished)
+
+    def _run_job(self, job: Job, profile: ProjectProfile) -> JobOutcome:
+        if not job.kind.is_replay:
+            return self._workflow.run(job, profile)
+        if self._replay is None:
+            self.store.finish_job(job.id, "failed: Replay is not configured", self._clock())
+            return JobOutcome(False, "failed: Replay is not configured")
+        return self._replay.run(job, profile)
 
     # Health ---------------------------------------------------------------------------
 
@@ -817,6 +881,7 @@ def build_orchestrator(
     runner = factory(config)
     push = kuma_push(config)
     registry = ProjectRegistry(config.profiles_dir, github)
+    clones = ClonePool(config.clone_pool, config.clone_remote, github.installation_token)
     return Orchestrator(
         store,
         github,
@@ -825,7 +890,7 @@ def build_orchestrator(
         shadow_repo=config.shadow.repo,
         operator=config.shadow.operator,
         app_slug=config.github.app_slug,
-        clones=ClonePool(config.clone_pool, config.clone_remote, github.installation_token),
+        clones=clones,
         clock=clock,
         alerter=KumaAlerter(push) if push is not None else None,
         explanation_limit=config.explanation_limit,
@@ -833,6 +898,18 @@ def build_orchestrator(
         quota_interval=config.quota.read_interval if config.quota else READ_INTERVAL,
         retention=retention_sweeper(config, runner),
         index=index_sync(config, store, transport=transport, clock=clock),
+        replay=replay_setup(config, clones, github),
+    )
+
+
+def replay_setup(config: Config, clones: ClonePool, github: GitHubApp) -> ReplaySetup:
+    """Replay over the issue index in the database; restricted clones are built from the
+    clone pool's clone of each repository, synced with its default branch, and kept next to
+    the database while their job runs."""
+    return ReplaySetup(
+        index=IssueIndex(IndexStore(config.database)),
+        sources=clone_pool_sources(clones, github),
+        work_dir=config.database.parent / "replay",
     )
 
 
