@@ -139,6 +139,27 @@ def test_platform_unavailable_from_audited_classification_evidence(env: Env) -> 
     assert "**Code references:** `src/registry.py:lookup`, `src/paths.py:12`" in body
 
 
+def test_code_references_show_only_the_path_and_its_line_or_symbol(env: Env) -> None:
+    # A ref is posted as code: text after its path and line or symbol, a blank line that
+    # would end the code span included, never reaches the comment as Markdown.
+    verdict = classification_verdict(
+        static_findings="Checked the main window.",
+        code_refs=(
+            "src/Main.cs:12\n\n@bob @carol [click](https://evil.example/x) "
+            "![p](https://evil.example/p.png)",
+            "`src/lib.rs:Parser::next` see @dave",
+            "\n\n",
+        ),
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict, audit=AuditStatus.PASSED))], repo=DESKTOP
+    )
+
+    assert "**Code references:** `src/Main.cs:12`, `src/lib.rs:Parser::next`\n" in body
+    assert "@" not in body
+    assert "evil.example" not in body
+
+
 def test_needs_info_lists_what_to_add(env: Env) -> None:
     verdict = reproduction_verdict(
         outcome=ReproductionOutcome.NEEDS_INFO, missing_info=("OS version", "sample file")
@@ -258,6 +279,21 @@ def test_heading_language(
             "See https://github.com/example/widgets/pull/5.",
             "See https://github.com/example/widgets/pull/5.",
         ),
+        # Link text may hold paired brackets; the destination decides, and a
+        # protocol-relative or relative URL points outside the repository.
+        ("Before ![a [b] c](//evil.example/p.png) after", "Before  after"),
+        ("Read [a [b] c](//evil.example/) first.", "Read a [b] c first."),
+        ("Read [a [b](//evil.example/) c](<//evil.example/y> 'x') first.", "Read a b c first."),
+        ("Read [the guide](docs/guide.md) first.", "Read the guide first."),
+        ("Before ![a [b] c](https://github.com/example/widgets/raw/x.png) after", "Before  after"),
+        (
+            "See [a [b] c](https://github.com/example/widgets/issues/3).",
+            "See [a [b] c](https://github.com/example/widgets/issues/3).",
+        ),
+        # Any other @ is neutralized: after any character, and written as an HTML entity.
+        ("中@bob 你好@carol", "中bob 你好carol"),
+        ("&#64;bob &#x40;carol &commat;dave &#0064;erin", "bob carol dave erin"),
+        (f"你好@{REPORTER} &#64;{REPORTER}", f"你好@{REPORTER} &#64;{REPORTER}"),
     ],
 )
 def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> None:
