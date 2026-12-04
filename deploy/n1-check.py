@@ -139,19 +139,27 @@ def unexpected_mounts(lines: list[str]) -> tuple[list[str], list[str]]:
     return extra, sorted(expected - seen)
 
 
-def running(backend: DockerBackend, container: str) -> bool:
-    out = backend.config.docker(
+def running(backend: DockerBackend, container: str) -> bool | None:
+    """Whether the container runs, as ``docker inspect`` reports it; ``None`` when the
+    daemon gave no clear answer (the call failed or printed something else)."""
+    proc = backend.config.docker(
         "inspect", "--format", "{{.State.Running}}", container, check=False
-    ).stdout
-    return out.strip() == b"true"
+    )
+    state = proc.stdout.strip()
+    if proc.returncode != 0 or state not in (b"true", b"false"):
+        return None
+    return state == b"true"
 
 
-def memory_killed(r: Captured, running_before: bool, running_after: bool) -> bool:
-    """The hog was killed by the memory limit: it got SIGKILL inside a container that was
-    running, or the whole container (a gVisor sandbox goes down with it, and then the exit
-    status of ``docker exec`` is not reliable) stopped while it ran. A timeout, a missing
-    command or any other failure leaves another status and the container running."""
-    if r.timed_out or "survived" in r.stdout or not running_before:
+def memory_killed(r: Captured, running_before: bool | None, running_after: bool | None) -> bool:
+    """The hog was killed by the memory limit: it got SIGKILL inside a container seen
+    running before and after, or the whole container (a gVisor sandbox goes down with it,
+    and then the exit status of ``docker exec`` is not reliable) is seen stopped after it
+    ran. A timeout, a missing command or any other failure leaves another status and the
+    container running; a container state the daemon could not report proves nothing."""
+    if r.timed_out or "survived" in r.stdout or running_before is not True:
+        return False
+    if running_after is None:
         return False
     return r.exit_code == SIGKILL_STATUS or not running_after
 

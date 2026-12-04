@@ -71,6 +71,7 @@ class FakeSandbox:
             answer = self.answers["hog"]
             if self.answers.get("hog kills the container"):
                 self.container["running"] = False
+            self.container["inspect"] = self.answers.get("inspect after the hog", "ok")
             return answer
         if "mountinfo" in command:
             return self.answers["mounts"]
@@ -94,13 +95,18 @@ class FakeBackend:
         self.config = SimpleNamespace(docker=self.docker)
 
     def open_exec(self, spec) -> FakeSandbox:
-        container = {"running": True}
+        container = {"running": True, "inspect": self.answers.get("inspect before the hog", "ok")}
         self.containers["exec-1"] = container
         return FakeSandbox(container, self.answers)
 
     def docker(self, *args: str, check: bool = True, **_: object):
         assert args[:3] == ("inspect", "--format", "{{.State.Running}}")
-        running = self.containers[args[3]]["running"]
+        container = self.containers[args[3]]
+        if container["inspect"] == "fails":
+            return subprocess.CompletedProcess(args, 1, b"", b"Cannot connect to the daemon")
+        if container["inspect"] == "unknown":
+            return subprocess.CompletedProcess(args, 0, b"\n", b"")
+        running = container["running"]
         return subprocess.CompletedProcess(args, 0, b"true\n" if running else b"false\n", b"")
 
     def remove(self, path: Path) -> None:
@@ -155,6 +161,33 @@ def test_no_memory_kill_is_concluded_without_one(tmp_path, hog):
 
 def test_a_failed_probe_that_left_the_container_down_is_no_memory_kill(tmp_path):
     got = verdicts(tmp_path, hog=ok(None), **{"hog kills the container": True})
+    assert not got["exec-memory-killed"]
+
+
+@pytest.mark.parametrize("inspect", ["fails", "unknown"])
+@pytest.mark.parametrize(
+    ("hog", "kills_container"),
+    [
+        pytest.param(ok(128), False, id="exec lost, container still up"),
+        pytest.param(ok(1, stderr="error"), False, id="ordinary failure"),
+        pytest.param(ok(137), False, id="SIGKILL"),
+        pytest.param(ok(128), True, id="container gone"),
+    ],
+)
+def test_no_memory_kill_is_concluded_while_the_container_state_is_unknown(
+    tmp_path, inspect, hog, kills_container
+):
+    got = verdicts(
+        tmp_path,
+        hog=hog,
+        **{"hog kills the container": kills_container, "inspect after the hog": inspect},
+    )
+    assert not got["exec-memory-killed"]
+
+
+@pytest.mark.parametrize("inspect", ["fails", "unknown"])
+def test_no_memory_kill_is_concluded_when_the_container_was_not_seen_running(tmp_path, inspect):
+    got = verdicts(tmp_path, **{"inspect before the hog": inspect, "inspect after the hog": "ok"})
     assert not got["exec-memory-killed"]
 
 
