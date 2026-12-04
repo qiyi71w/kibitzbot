@@ -31,8 +31,9 @@ from kibitzbot.verdict import Primary, ReproductionOutcome
 VARIANT = {JobKind.REPLAY_PRE_FIX: "pre-fix", JobKind.REPLAY_POST_FIX: "post-fix"}
 
 TEMPLATE_NOTE = (
-    "Some actual labels were set by the issue template the reporter picked, not by triage; "
-    "they count as actual labels all the same. Labels present at filing are marked."
+    "actual labels such as bug or enhancement may have been set by the issue template the "
+    "reporter picked rather than by triage; they count all the same. Labels present at "
+    "filing are marked [at filing]."
 )
 
 
