@@ -152,7 +152,65 @@ def _status(args: argparse.Namespace) -> int:
     for issue in issues:
         note = f" - {issue.last_error}" if issue.last_error else ""
         print(f"  {issue.repo}#{issue.number} {issue.state.value}{note}")
+    _print_quota(config, store)
     return 0
+
+
+def _print_quota(config: Config, store: Store) -> None:
+    """Both quota pools (read now), the queue pause, the Quota reserve gate of every run type
+    and the heartbeat status."""
+    from kibitzbot.heartbeat import queue_health
+    from kibitzbot.quota import RunType, pools
+    from kibitzbot.quota_guard import decision, pause_text, when
+    from kibitzbot.service import quota_reader
+    from kibitzbot.store import TimedReading
+
+    now = datetime.now(UTC)
+    latest = None
+    try:
+        reader = quota_reader(config)
+    except FileNotFoundError as exc:
+        print(f"quota: {exc}")
+        reader = None
+    if config.quota is None:
+        print("quota: not configured; runs under the Quota reserve never start")
+    elif reader is not None:
+        latest = TimedReading(now, reader.read_quota())
+        if latest.reading.error_kind is None:
+            print(f"quota: read {when(now)}")
+        else:
+            print(f"quota: reading failed ({latest.reading.error_kind.value})")
+            latest = store.latest_quota_reading()
+            if latest is not None:
+                print(f"quota: last reading by the service {when(latest.at)}")
+    if latest is not None:
+        for pool, bucket in pools(latest.reading).items():
+            print(
+                f"  {pool.value}: {bucket.remaining_fraction:.1%} left,"
+                f" resets {when(bucket.reset_time)}"
+            )
+    pause = store.pause()
+    print(f"queue: paused - {pause_text(pause)}" if pause else "queue: not paused")
+    print("Quota reserve:")
+    for run_type in RunType:
+        gate = decision(store, run_type, latest, now)
+        verdict = "can start" if gate.allowed else "held by the Quota reserve"
+        if pause is not None:
+            verdict = "waits (queue paused)"
+        if not gate.gated:
+            print(f"  {run_type.value}: not gated, {verdict}")
+            continue
+        print(f"  {run_type.value} (R {run_type.reserve_ratio:.2f}): {verdict}")
+        for line in gate.lines:
+            left = "unknown" if line.remaining is None else f"{line.remaining:.1%}"
+            print(
+                f"    {line.pool.value}: {left} left, needs {line.required:.1%}"
+                f" (reserve {line.reserve:.1%} + c {line.c * 100:.2f}pp)"
+            )
+    health = queue_health(
+        store, now, lambda job: decision(store, job.run_type, latest, now).allowed
+    )
+    print(f"heartbeat: {'up' if health.up else 'down'} - {health.message}")
 
 
 def _project_stage(args: argparse.Namespace) -> int:

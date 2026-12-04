@@ -7,7 +7,7 @@ outcomes and asserts the resulting issue state, Drafts and GitHub writes.
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -19,6 +19,7 @@ from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.runner import PhaseOutcome, SessionRef
 from kibitzbot.store import JobKind, JobStatus, Lane
+from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
 from kibitzbot.testing.fake_runner import (
     FAKE_CONVERSATION_ID,
     FakePhaseRunner,
@@ -342,6 +343,15 @@ class SerialCheckingRunner:
 
 
 def test_runs_are_serial_and_live_jobs_go_before_replay(env: Env) -> None:
+    # Plenty of quota, so the Quota reserve lets the Replay job run too.
+    env.quota = FakeQuotaReader(
+        quota_reading(
+            1.0,
+            1.0,
+            weekly_reset=env.clock.now + timedelta(days=1),
+            five_hour_reset=env.clock.now + timedelta(hours=1),
+        )
+    )
     runner = SerialCheckingRunner(env, [(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 3)
     env.start(runner=runner)
     for number in (1, 2, 3):

@@ -17,7 +17,7 @@ import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -28,11 +28,15 @@ from kibitzbot.alerts import Alerter, RecordingAlerter
 from kibitzbot.config import Config
 from kibitzbot.drafts import DraftPublisher, parse_review
 from kibitzbot.github import GitHubApp, GitHubError
+from kibitzbot.harness.agy import AgyHarness
+from kibitzbot.heartbeat import Health, KumaAlerter, KumaPush, load_push_url, queue_health
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.profiles import load_profiles, missing_labels
+from kibitzbot.quota import QuotaReader
+from kibitzbot.quota_guard import READ_INTERVAL, QuotaGuard
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.runner import PhaseRunner
-from kibitzbot.store import JobKind, Lane, ReviewDecision, Store
+from kibitzbot.store import Job, JobKind, Lane, ReviewDecision, Store, TimedReading
 from kibitzbot.trigger import (
     AUTHOR_RATE_WINDOW,
     Action,
@@ -187,6 +191,8 @@ class Orchestrator:
         clock: Clock = utc_now,
         alerter: Alerter | None = None,
         explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
+        quota: QuotaReader | None = None,
+        quota_interval: timedelta = READ_INTERVAL,
     ) -> None:
         self.store = store
         self._github = github
@@ -197,11 +203,12 @@ class Orchestrator:
         self._mention = f"@{app_slug}"
         self._clock = clock
         self.alerter = alerter or RecordingAlerter()
+        self.quota = QuotaGuard(store, quota, self.alerter, clock, interval=quota_interval)
         self._writes = WritePublisher(
             store, github, DraftPublisher(github, shadow_repo), self.alerter, clock
         )
         self._workflow = TriageWorkflow(
-            store, github, runner, self._writes, clone_pool, clock, explanation_limit
+            store, github, runner, self._writes, clone_pool, clock, explanation_limit, self.quota
         )
 
     # Entry points ---------------------------------------------------------------------
@@ -381,8 +388,28 @@ class Orchestrator:
     # Queue ----------------------------------------------------------------------------
 
     def run_queue(self) -> None:
-        """Run jobs one at a time; stop early when a job had to go back to the queue."""
-        while (job := self.store.claim()) is not None:
+        """Run jobs one at a time; stop early when a job had to go back to the queue.
+
+        Nothing starts while the queue is paused (login expired, quota exhausted). Each run
+        is preceded by a quota reading, which is also the input of the Quota reserve gate:
+        a job the gate holds stays queued and the jobs behind it may run.
+        """
+        while True:
+            started = self._clock()
+            latest = self.quota.refresh()
+            if self.store.pause() is not None:
+                return
+            if self.store.next_job(lambda job, seen=latest: self.quota.allows(job, seen)) is None:
+                return
+            before = latest
+            if latest is None or latest.at < started:
+                before = self.quota.refresh(force=True)
+                if self.store.pause() is not None:
+                    return
+            job = self.store.claim(lambda job, seen=before: self.quota.allows(job, seen))
+            if job is None:
+                return
+            runs = self.store.run_count(job.id)
             try:
                 profile, problem = self._registry.active(job.repo)
                 if profile is None:
@@ -398,10 +425,33 @@ class Orchestrator:
             except (GitHubError, httpx.HTTPError) as exc:
                 self.store.requeue_job(job.id, f"GitHub unavailable: {exc}")
                 log.warning("job %s back in queue: %s", job.id, exc)
+                self._after_run(job, before, runs, finished=False)
                 return
+            self._after_run(job, before, runs, finished=not outcome.requeued)
             log.info("job %s %s#%s: %s", job.id, job.repo, job.number, outcome.result)
             if outcome.requeued:
                 return
+
+    def _after_run(
+        self, job: Job, before: TimedReading | None, runs: int, *, finished: bool
+    ) -> None:
+        if self.store.run_count(job.id) > runs:
+            self.quota.after_run(job, before, finished=finished)
+
+    # Health ---------------------------------------------------------------------------
+
+    def health(self) -> Health:
+        """Down while the queue is paused or live events wait too long; up otherwise."""
+        latest = self.quota.latest()
+        return queue_health(self.store, self._clock(), lambda job: self.quota.allows(job, latest))
+
+    def beat(self, push: KumaPush | None) -> Health:
+        """One heartbeat: the periodic quota reading, then the health, pushed to Kuma."""
+        self.quota.refresh()
+        health = self.health()
+        if push is not None:
+            push.push(health.up, health.message)
+        return health
 
 
 def _association_of(login: str, issue: dict[str, Any]) -> str:
@@ -425,6 +475,23 @@ RUNNER_FACTORIES: dict[str, Callable[[Mapping[str, Any]], PhaseRunner]] = {
 """Phase runner implementations selectable with ``[runner] kind`` in the config."""
 
 
+def quota_reader(config: Config) -> QuotaReader | None:
+    """``agy usage --json`` in the configured quota HOME; ``None`` without ``[quota]``."""
+    if config.quota is None:
+        return None
+    return AgyHarness(
+        home=config.quota.agy_home,
+        log_dir=config.quota.agy_home / "logs",
+        agy_command=config.quota.agy_command,
+    )
+
+
+def kuma_push(config: Config) -> KumaPush | None:
+    if config.alerts is None:
+        return None
+    return KumaPush(load_push_url(config.alerts.kuma_push_url_file))
+
+
 def build_orchestrator(
     config: Config,
     *,
@@ -443,6 +510,7 @@ def build_orchestrator(
         clock=clock,
         installation_lookup=store.installation_for,
     )
+    push = kuma_push(config)
     return Orchestrator(
         store,
         github,
@@ -453,7 +521,10 @@ def build_orchestrator(
         app_slug=config.github.app_slug,
         clone_pool=config.clone_pool,
         clock=clock,
+        alerter=KumaAlerter(push) if push is not None else None,
         explanation_limit=config.explanation_limit,
+        quota=quota_reader(config),
+        quota_interval=config.quota.read_interval if config.quota else READ_INTERVAL,
     )
 
 
@@ -477,18 +548,25 @@ def run_lock(path: Path, *, wait: bool) -> Iterator[None]:
 
 
 def serve(config: Config) -> None:
-    """Run the webhook server and the worker until the process is interrupted."""
+    """Run the webhook server, the worker and the heartbeat until the process is interrupted."""
     with run_lock(config.lock_file, wait=False):
         orchestrator = build_orchestrator(config)
         recovered = orchestrator.recover()
         if recovered:
             log.info("re-queued %d interrupted job(s)", recovered)
         wake = threading.Event()
+        stop = threading.Event()
         secret = config.github.webhook_secret_file.read_bytes().strip()
         receiver = WebhookReceiver(orchestrator.store, secret, utc_now, wake.set)
         server = make_server(receiver, config.port)
         http_thread = threading.Thread(target=server.serve_forever, daemon=True)
         http_thread.start()
+        beat_thread = threading.Thread(
+            target=_heartbeats,
+            args=(orchestrator, kuma_push(config), config.heartbeat_seconds, wake, stop),
+            daemon=True,
+        )
+        beat_thread.start()
         log.info("listening on 127.0.0.1:%d%s", config.port, WEBHOOK_PATH)
         try:
             while True:
@@ -496,5 +574,22 @@ def serve(config: Config) -> None:
                 wake.wait(config.poll_seconds)
                 wake.clear()
         finally:
+            stop.set()
             server.shutdown()
             server.server_close()
+
+
+def _heartbeats(
+    orchestrator: Orchestrator,
+    push: KumaPush | None,
+    interval: float,
+    wake: threading.Event,
+    stop: threading.Event,
+) -> None:
+    """Heartbeat thread: beats while runs go on in the worker; a resumed queue wakes it."""
+    while not stop.is_set():
+        paused = orchestrator.store.pause() is not None
+        orchestrator.beat(push)
+        if paused and orchestrator.store.pause() is None:
+            wake.set()
+        stop.wait(interval)

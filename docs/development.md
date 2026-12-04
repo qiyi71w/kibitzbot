@@ -23,11 +23,14 @@
 | `src/kibitzbot/render.py` | 评论模板与清洗 |
 | `src/kibitzbot/secret_scan.py` | 写前秘密扫描 |
 | `src/kibitzbot/alerts.py` | 告警接口与记录用的实现 |
+| `src/kibitzbot/quota.py` | Quota reserve 公式、运行类型、c 的滚动平均（纯函数） |
+| `src/kibitzbot/quota_guard.py` | 额度读取、队列暂停与恢复、c 的样本 |
+| `src/kibitzbot/heartbeat.py` | 服务健康判定、Uptime Kuma 推送与告警通道 |
 | `src/kibitzbot/github.py` | 以 App 身份调用 GitHub REST API |
 | `src/kibitzbot/profiles.py` | Project profile 的 YAML 加载与校验 |
 | `src/kibitzbot/store.py` | SQLite 状态存储 |
 | `src/kibitzbot/config.py` | 服务配置 |
-| `src/kibitzbot/testing/` | 测试替身：两种 fake、fake GitHub、webhook 构造 |
+| `src/kibitzbot/testing/` | 测试替身：两种 fake、fake GitHub、webhook 构造、额度 fake、Kuma 接收端 |
 | `profiles/` | 各接入仓库的 Project profile |
 | `tests/fixtures/agy/` | Harness fake 回放的 agy 录制片段及其[来源说明](../tests/fixtures/agy/README.md) |
 
@@ -82,6 +85,9 @@ runner = FakePhaseRunner(
 - **写入阶段**：`Env.set_profile(stage=...)` 改写测试 profile 的写入阶段，下一次 `Env.start` 生效；运行时覆盖用 `kibitz project stage` 设置，`conftest.write_config` 生成 CLI 用的配置。
 - **webhook 构造**（`kibitzbot.testing.webhooks`）生成带签名的 delivery 和常用事件的 payload。
 - **runner 脚本**（`kibitzbot.testing.runner_script`）从 YAML 读出工作流 fake runner 的脚本，供 `[runner] kind = "fake"` 的 `serve` 和 `retry` 使用。
+- **额度 fake**（`kibitzbot.testing.fake_quota.FakeQuotaReader`）代替 `agy usage --json`：`reading` 是每次读取返回的读数，`then(...)` 让接下来的几次读取按顺序返回指定读数；`quota_reading` 构造两个池的读数，`login_required` 构造登录失效。赋给 `Env.quota` 后，下一次 `Env.start` 生效；`Env.quota` 为 `None` 时不读额度。
+- **Kuma 接收端**（`kibitzbot.testing.kuma.serve_kuma`）在本机随机端口上模拟 Kuma 的 push 监控，`pushes` 记录每次心跳的 `status` 和 `msg`。`Env.start(alerter=KumaAlerter(KumaPush(kuma.url)))` 让暂停立即推送 down，`Orchestrator.beat(push)` 推送一次心跳。
+- **CLI 读额度**：`[quota] agy_command` 可以指向 Harness fake（`python -m kibitzbot.testing.fake_agy --recording tests/fixtures/agy/usage-json`），`kibitz status` 就回放录制的 `agy usage --json`。
 
 ## 真实 Harness 测试
 

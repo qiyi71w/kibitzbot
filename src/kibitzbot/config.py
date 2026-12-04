@@ -1,14 +1,15 @@
 """Service configuration: one TOML file read by ``serve`` and the operator CLI.
 
 Relative paths resolve against the directory holding the config file; ``~`` expands to the
-service user's home. Secrets (App private key, webhook secret) stay in their own files and
-only their locations appear here.
+service user's home. Secrets (App private key, webhook secret, Kuma push URL) stay in their
+own files and only their locations appear here.
 """
 
 from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,21 @@ class RunnerConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class QuotaConfig:
+    agy_home: Path
+    """HOME of the ``agy usage --json`` quota reads; holds the agy credential file."""
+    agy_command: tuple[str, ...] = ("agy",)
+    read_interval: timedelta = timedelta(minutes=5)
+    """Periodic quota reading, besides the readings around each run."""
+
+
+@dataclass(frozen=True, slots=True)
+class AlertsConfig:
+    kuma_push_url_file: Path
+    """File holding the Uptime Kuma push URL (a secret; mode 600)."""
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     database: Path
     profiles_dir: Path
@@ -64,6 +80,11 @@ class Config:
     """How often ``serve`` rechecks the queue when no webhook wakes it."""
     explanation_limit: int = DEFAULT_EXPLANATION_LIMIT
     """Characters of agent-written text kept per comment section."""
+    quota: QuotaConfig | None = None
+    """``None``: no quota reads, so runs under the Quota reserve never start."""
+    alerts: AlertsConfig | None = None
+    """``None``: alerts are only logged and no heartbeat is pushed."""
+    heartbeat_seconds: float = 300.0
 
     @property
     def lock_file(self) -> Path:
@@ -94,6 +115,25 @@ def load_config(path: Path) -> Config:
         explanation_limit = _require(data, "explanation_limit", int, "config")
         if explanation_limit < 1:
             raise ConfigError("config: 'explanation_limit' must be at least 1")
+    quota = None
+    if "quota" in data:
+        table = _require(data, "quota", dict, "config")
+        command = table.get("agy_command", ["agy"])
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(part, str) for part in command)
+        ):
+            raise ConfigError("quota: 'agy_command' must be a non-empty list of strings")
+        quota = QuotaConfig(
+            agy_home=file(table, "agy_home", "quota"),
+            agy_command=tuple(command),
+            read_interval=timedelta(seconds=float(table.get("read_interval_seconds", 300))),
+        )
+    alerts = None
+    if "alerts" in data:
+        table = _require(data, "alerts", dict, "config")
+        alerts = AlertsConfig(kuma_push_url_file=file(table, "kuma_push_url_file", "alerts"))
     return Config(
         database=file(data, "database", "config"),
         profiles_dir=file(data, "profiles_dir", "config"),
@@ -113,6 +153,9 @@ def load_config(path: Path) -> Config:
         port=port,
         poll_seconds=float(data.get("poll_seconds", 30.0)),
         explanation_limit=explanation_limit,
+        quota=quota,
+        alerts=alerts,
+        heartbeat_seconds=float(data.get("heartbeat_seconds", 300.0)),
     )
 
 

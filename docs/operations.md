@@ -11,6 +11,7 @@ clone_pool = "/srv/kibitz/clones"     # 各仓库的 clone 池，按 <owner>/<na
 port = 8787                           # 只监听 127.0.0.1
 poll_seconds = 30                     # 没有 webhook 唤醒时多久检查一次队列
 explanation_limit = 2000              # 评论里 agent 撰写的每段文字最多保留的字符数
+heartbeat_seconds = 300               # 心跳间隔，见[告警](#告警)
 
 [github]
 app_id = 123456
@@ -26,9 +27,19 @@ operator = "<运营者的 GitHub 登录名>"   # 只有这个账号的回复算�
 [runner]
 kind = "fake"                         # Phase runner 的实现
 script = "runner-script.yaml"         # fake runner 回放的阶段结果
+
+[quota]
+agy_home = "/srv/kibitz/quota-home"   # 读额度时 agy 的 HOME，里面放 agy 的凭据文件
+# agy_command = ["agy"]
+# read_interval_seconds = 300         # 定时读额度的间隔
+
+[alerts]
+kuma_push_url_file = "~/.config/kibitzbot/kuma-push-url"   # Uptime Kuma push 地址所在的文件
 ```
 
-App 私钥和 webhook secret 只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。
+App 私钥、webhook secret 和 Kuma push 地址只存放在各自的文件里，权限 600，只有运行服务的用户能读；配置里只写位置。Kuma push 地址文件的权限不是 600（组或其他用户可读）时，服务拒绝启动。
+
+`[quota]` 和 `[alerts]` 可以省略：没有 `[quota]` 时不读额度，受 Quota reserve 约束的运行一律不开跑，登录失效和额度耗尽也不会暂停队列；没有 `[alerts]` 时告警只写服务日志，不推送心跳。生产部署两者都要配置。`[quota]` 的 HOME 里要有 agy 的凭据文件（`.gemini/antigravity-cli/antigravity-oauth-token`），与阶段运行使用的是同一份凭据。
 
 `[runner] kind = "fake"` 使用工作流 fake runner，按 `script` 文件的顺序回放阶段结果，格式见 `kibitzbot.testing.runner_script`。它只用于受控的测试和冒烟，内容必须是合成的。
 
@@ -37,7 +48,7 @@ App 私钥和 webhook secret 只存放在各自的文件里，权限 600，只�
 | 命令 | 作用 |
 |---|---|
 | `kibitz serve` | 启动 webhook 服务（`127.0.0.1:<port>`，入口 `POST /webhook/github`）和运行队列 |
-| `kibitz status` | 已加载和被拒绝的 profile 及各项目的实际写入阶段、运行中和排队的任务、各 issue 的状态和失败原因 |
+| `kibitz status` | 已加载和被拒绝的 profile 及各项目的实际写入阶段、运行中和排队的任务、各 issue 的状态和失败原因；当场读一次额度，显示两个额度池、队列是否暂停、各类运行的预留线和能否开跑，以及心跳现在会报 up 还是 down |
 | `kibitz drafts` | 每个 Draft 对应的原 issue、shadow 仓库里的编号、帖子数和最近一次评审结论 |
 | `kibitz retry <owner/name>#<n>` | 为一个 issue 排一次分诊，不经过触发策略 |
 | `kibitz project stage <owner/name> <stage>` | 设置项目写入阶段的运行时覆盖（急停开关），见[写入阶段](#写入阶段) |
@@ -95,7 +106,50 @@ agent 撰写的文字（说明段、复现摘要、静态检查内容等）放�
 
 每次运行的写操作执行之前，先扫描这次运行的全部对外文本：评论、Draft，以及各阶段的 Verdict。扫描的模式有 Google OAuth token（`ya29.`、`1//`）、GitHub token（`ghs_`、`ghp_`、`github_pat_` 等）、PEM 私钥头和 Uptime Kuma push 地址（路径含 `/api/push/`）。
 
-命中任何一项时，这次运行的写操作一条都不执行，Draft 也不发（收到事件时已经加上的 👀 不含文字，不在此列）；issue 记为 `failed`，失败原因只写模式名和位置。同时发出一条告警，告警原因同样只含模式名和位置，不含秘密本身；目前告警写进服务日志（`ERROR` 级别）。处理完泄露的来源后，用 `kibitz retry` 重跑。
+命中任何一项时，这次运行的写操作一条都不执行，Draft 也不发（收到事件时已经加上的 👀 不含文字，不在此列）；issue 记为 `failed`，失败原因只写模式名和位置。同时发出一条告警，告警原因同样只含模式名和位置，不含秘密本身；这条告警写进服务日志（`ERROR` 级别），不会让心跳变成 down（见[告警](#告警)）。处理完泄露的来源后，用 `kibitz retry` 重跑。
+
+## Quota reserve
+
+Harness 账号的额度分两个池：`gemini-weekly`（7 天窗口）和 `gemini-5h`（5 小时窗口），由 `agy usage --json` 读出各池的剩余比例 f 和重置时间（读取不消耗额度）。Quota reserve 是每个池里留给账号所有者本人的部分，离重置越近越小。非必要的运行只有在两个池都满足下式时才开跑：
+
+```text
+f − R × (t_reset ÷ T) ≥ c
+```
+
+- t_reset 是距该池重置的时间（已过重置时间按 0 算，最多算 T）；T 是池的窗口长度。R × (t_reset ÷ T) 就是该池此刻的**预留线**。
+- R：Replay（修复前、修复后）取 0.60；第三方（既不是 Reporter 也不是 Maintainer）触发的 Follow-up 取 0.20。
+- c 是这类运行预计消耗的比例，按运行类型、按池分别计算：最近 10 次实测消耗的平均值。还没有实测时用初始值：Replay 修复前 weekly 0.62pp、5h 2.49pp；修复后 0.07pp、0.29pp；第三方 Follow-up 按完整运行取 0.62pp、2.49pp。
+- 例：c = 0.62pp 时，weekly 池距重置还有 7 天要求剩余约 61%，3.5 天约 31%，1 天约 9%。
+
+新 issue、`retry`，以及 Reporter、Maintainer 触发的 Follow-up 不受 Quota reserve 约束。
+
+**何时读额度**：每次运行前读一次（同时作为闸门的输入），运行后再读一次；另外每 `read_interval_seconds`（默认 5 分钟）定时读一次，供心跳和恢复判断使用。被闸门挡住的运行留在队列里，排在它后面、能开跑的运行照常执行；之后某次读数满足条件时，它自动开跑。
+
+**c 的样本**：一次运行跑过至少一个阶段并正常结束（没有退回队列）时，用运行前后两次读数的差值给该运行类型的 c 加一个样本，两个池各算各的。某个池在运行期间可能重置过（运行前读到的重置时间在运行后读数之前已经到了，或者池子用过之后重置时间变了），这个池的样本就作废。池子满额时 agy 报告的重置时间跟着读取时间走，第一次用量出现后才固定下来，所以从满额开始的运行，重置时间的这种变化不算重置。
+
+**额度耗尽**：以下任一情况都按额度耗尽处理，队列暂停，事件不丢，未完成的运行留在队列里、会话保留：
+
+- 任何一次读数里某个池的剩余比例为 0：暂停到该池重置之后，并且有一次读数显示两个池都不为 0；
+- 阶段返回 `quota_exhausted`：暂停到两个池中较早的那次重置之后；
+- 阶段以 `auth_failed` 以外的其他错误结束（例如文本未知的 `harness_error`），随后立即重读的额度里某个池为 0：这次失败不终结 issue，按第一种情况处理。issue 的失败原因写成 `<阶段>: <错误> (quota exhausted: gemini-5h at 0%)`，运行记录的备注写 `treated as quota exhausted: …`，服务日志有一条 `WARNING`。
+
+暂停期间新 issue 也只排队不运行，重置后自动按顺序继续，并续接原来的会话。额度耗尽时 agy 输出的错误文本目前未知。第一次遇到时，按上面的日志或运行记录找到时间和运行，再到这次运行的 agy 日志（每次运行单独的 `--log-file`）里查看原文；agy 日志含账号邮箱，只留在本机，摘录前先去掉邮箱、凭据和本机路径。
+
+## 告警
+
+服务向 Uptime Kuma 的 push 监控推送心跳，每 `heartbeat_seconds`（默认 5 分钟）一次，进程挂掉时心跳中断，Kuma 据此判断。心跳只在以下三种情况下推送 down，并附原因；三种都不成立时推 up，与队列里有没有待处理的任务无关：
+
+| down 的原因 | 什么时候结束 |
+|---|---|
+| `login expired`：读额度时 agy 提示登录（`Please sign in to view account usage`），或者阶段返回 `auth_failed` | 重新登录后，至少一个读取间隔之后的下一次读数成功 |
+| `quota exhausted`：见 [Quota reserve](#quota-reserve) 的额度耗尽 | 等到重置，并且读数显示两个池都不为 0 |
+| `queue backlog`：最早一个未处理的 live 事件（还没处理的 webhook，或未完成的 live 任务）已等待超过 2 小时 | 积压处理掉；被 Quota reserve 挡住的任务是有意推迟，不算积压 |
+
+登录失效和额度耗尽都会暂停队列：已收到的事件留在库里，排队的任务不运行，恢复后自动继续，并用已有会话续跑。进入暂停时立即推送一次 down，不等下一次心跳；恢复后，下一次心跳推送 up。
+
+重新登录：在 `[quota]` 的 HOME 和阶段运行使用的凭据存储里换上有效的凭据，不需要重启服务。`kibitz status` 显示当前是否暂停、原因和开始时间。
+
+Kuma push 地址是秘密：只放在 `kuma_push_url_file` 指向的文件里（权限 600），不写进配置、日志和告警。推送失败时日志只记录错误类型或 HTTP 状态码。down 的原因文字在发出前经过写前秘密扫描，命中的内容被替换成 `[redacted <模式名>]`。
 
 ## Shadow mode
 

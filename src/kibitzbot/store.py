@@ -1,4 +1,5 @@
-"""SQLite state: events, installations, issue states, the run queue, runs, writes, Drafts.
+"""SQLite state: events, installations, issue states, the run queue, runs, writes, Drafts,
+quota readings and samples, and the queue pause.
 
 Every public method runs in its own transaction unless called inside ``transaction()``,
 which groups several calls into one atomic unit. Connections are per thread, so the
@@ -11,7 +12,7 @@ import dataclasses
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,8 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from kibitzbot.harness import SessionUsage, TokenUsage
+from kibitzbot.harness.agy import QuotaBucket, QuotaReading
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import WriteStage
+from kibitzbot.quota import Pool, RunType
 from kibitzbot.workflow_state import IssueState
 
 _SCHEMA = """
@@ -59,6 +62,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     number INTEGER NOT NULL,
     source TEXT NOT NULL,
     status TEXT NOT NULL,
+    run_type TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     enqueued_at TEXT NOT NULL,
     finished_at TEXT,
@@ -129,6 +133,27 @@ CREATE TABLE IF NOT EXISTS stage_overrides (
     stage TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quota_readings (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    error_kind TEXT,
+    buckets TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_samples (
+    id INTEGER PRIMARY KEY,
+    run_type TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    delta REAL NOT NULL,
+    job_id INTEGER NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue_pause (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    reason TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    since TEXT NOT NULL,
+    until TEXT
+);
 """
 
 
@@ -167,6 +192,32 @@ class ReviewDecision(StrEnum):
     WITHDRAW = "withdraw"
 
 
+class PauseReason(StrEnum):
+    LOGIN = "login"
+    """The Harness login has expired."""
+    QUOTA = "quota"
+    """A quota pool is exhausted."""
+
+
+@dataclass(frozen=True, slots=True)
+class Pause:
+    """The queue is paused: no job starts until the condition clears."""
+
+    reason: PauseReason
+    detail: str
+    """What showed the condition, e.g. which pool is at 0."""
+    since: datetime
+    until: datetime | None
+    """Not before this time: a quota pause waits for the pool's reset, a login pause for
+    the next periodic reading."""
+
+
+@dataclass(frozen=True, slots=True)
+class TimedReading:
+    at: datetime
+    reading: QuotaReading
+
+
 @dataclass(frozen=True, slots=True)
 class EventRow:
     delivery_id: str
@@ -196,6 +247,7 @@ class Job:
     number: int
     source: str
     status: JobStatus
+    run_type: RunType
     attempts: int
     enqueued_at: datetime
     result: str | None
@@ -229,6 +281,9 @@ class Store:
         self._local = threading.local()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn().executescript(_SCHEMA)
+        columns = {r["name"] for r in self._conn().execute("PRAGMA table_info(jobs)")}
+        if "run_type" not in columns:
+            self._conn().execute("ALTER TABLE jobs ADD COLUMN run_type TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -294,6 +349,11 @@ class Store:
                 "SELECT * FROM events WHERE handled_at IS NULL ORDER BY received_at, rowid"
             )
         ]
+
+    def oldest_pending_event(self) -> datetime | None:
+        """When the oldest stored, not yet handled delivery arrived."""
+        rows = self._rows("SELECT MIN(received_at) AS at FROM events WHERE handled_at IS NULL")
+        return _dt(rows[0]["at"]) if rows[0]["at"] else None
 
     def finish_event(self, delivery_id: str, outcome: str, now: datetime) -> None:
         self._exec(
@@ -403,8 +463,15 @@ class Store:
         now: datetime,
         *,
         priority: int = 0,
+        run_type: RunType | None = None,
     ) -> int:
-        """Queue a job; an unfinished job of the same kind for the issue is reused."""
+        """Queue a job; an unfinished job of the same kind for the issue is reused.
+
+        ``run_type`` decides the job's Quota reserve gate; by default Replay-lane jobs are
+        ``replay_pre_fix`` and live jobs ``triage``.
+        """
+        if run_type is None:
+            run_type = _default_run_type(lane)
         with self.transaction():
             existing = self._rows(
                 "SELECT id FROM jobs WHERE kind = ? AND repo = ? AND number = ? AND lane = ?"
@@ -415,7 +482,7 @@ class Store:
                 return existing[0]["id"]
             cur = self._conn().execute(
                 "INSERT INTO jobs (lane, lane_rank, priority, kind, repo, number, source,"
-                " status, enqueued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " status, run_type, enqueued_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     lane.value,
                     lane.rank,
@@ -425,32 +492,34 @@ class Store:
                     number,
                     source,
                     JobStatus.QUEUED.value,
+                    run_type.value,
                     _ts(now),
                 ),
             )
             return int(cur.lastrowid or 0)
 
-    def claim(self) -> Job | None:
-        """Mark the next job running; ``None`` while another job runs or none is queued.
+    def next_job(self, eligible: Callable[[Job], bool] = lambda job: True) -> Job | None:
+        """The queued job ``claim`` would take; ``None`` while another job runs.
 
         The queue runs one job at a time across all projects: live before Replay, then
-        lower ``priority`` first, then oldest first.
+        lower ``priority`` first, then oldest first, skipping jobs ``eligible`` holds back.
         """
         with self.transaction():
             if self._rows("SELECT 1 FROM jobs WHERE status = ?", (JobStatus.RUNNING.value,)):
                 return None
-            rows = self._rows(
-                "SELECT * FROM jobs WHERE status = ? ORDER BY lane_rank, priority, id LIMIT 1",
-                (JobStatus.QUEUED.value,),
-            )
-            if not rows:
+            return next((job for job in self.jobs(JobStatus.QUEUED) if eligible(job)), None)
+
+    def claim(self, eligible: Callable[[Job], bool] = lambda job: True) -> Job | None:
+        """Mark ``next_job`` running and return it; ``None`` when there is none."""
+        with self.transaction():
+            job = self.next_job(eligible)
+            if job is None:
                 return None
-            job_id = rows[0]["id"]
             self._conn().execute(
                 "UPDATE jobs SET status = ?, attempts = attempts + 1 WHERE id = ?",
-                (JobStatus.RUNNING.value, job_id),
+                (JobStatus.RUNNING.value, job.id),
             )
-            return self.job(job_id)
+            return self.job(job.id)
 
     def job(self, job_id: int) -> Job:
         return _job(self._rows("SELECT * FROM jobs WHERE id = ?", (job_id,))[0])
@@ -482,6 +551,16 @@ class Store:
             "UPDATE jobs SET status = ? WHERE status = ?",
             (JobStatus.QUEUED.value, JobStatus.RUNNING.value),
         ).rowcount
+
+    def unfinished_jobs(self, lane: Lane) -> list[Job]:
+        """Queued and running jobs of ``lane``, oldest first."""
+        return [
+            _job(r)
+            for r in self._rows(
+                "SELECT * FROM jobs WHERE lane = ? AND status != ? ORDER BY enqueued_at, id",
+                (lane.value, JobStatus.DONE.value),
+            )
+        ]
 
     # Runs ---------------------------------------------------------------------------
 
@@ -533,6 +612,11 @@ class Store:
             (job_id,),
         )
         return {Phase(r["phase"]): _run(r) for r in rows}
+
+    def run_count(self, job_id: int) -> int:
+        """Phase runs started for the job so far."""
+        rows = self._rows("SELECT COUNT(*) AS n FROM runs WHERE job_id = ?", (job_id,))
+        return int(rows[0]["n"])
 
     def runs_for(self, repo: str, number: int) -> list[RunRow]:
         return [
@@ -707,6 +791,81 @@ class Store:
             (repo, actor, _ts(at), int(accepted)),
         )
 
+    # Quota --------------------------------------------------------------------------
+
+    def record_quota_reading(self, at: datetime, reading: QuotaReading) -> None:
+        buckets = [
+            {
+                "id": b.id,
+                "remaining_fraction": b.remaining_fraction,
+                "reset_time": _ts(b.reset_time),
+            }
+            for b in reading.buckets
+        ]
+        self._exec(
+            "INSERT INTO quota_readings (at, error_kind, buckets) VALUES (?, ?, ?)",
+            (
+                _ts(at),
+                reading.error_kind.value if reading.error_kind else None,
+                json.dumps(buckets),
+            ),
+        )
+
+    def latest_quota_reading(self) -> TimedReading | None:
+        rows = self._rows("SELECT * FROM quota_readings ORDER BY id DESC LIMIT 1")
+        if not rows:
+            return None
+        r = rows[0]
+        buckets = tuple(
+            QuotaBucket(b["id"], b["remaining_fraction"], _dt(b["reset_time"]))
+            for b in json.loads(r["buckets"])
+        )
+        error_kind = ErrorKind(r["error_kind"]) if r["error_kind"] else None
+        return TimedReading(_dt(r["at"]), QuotaReading(buckets, error_kind))
+
+    def add_quota_sample(
+        self, run_type: RunType, pool: Pool, delta: float, job_id: int, at: datetime
+    ) -> None:
+        self._exec(
+            "INSERT INTO quota_samples (run_type, pool, delta, job_id, at) VALUES (?, ?, ?, ?, ?)",
+            (run_type.value, pool.value, delta, job_id, _ts(at)),
+        )
+
+    def quota_samples(self, run_type: RunType, pool: Pool, limit: int) -> list[float]:
+        """The newest ``limit`` samples of ``run_type`` for ``pool``, oldest first."""
+        rows = self._rows(
+            "SELECT delta FROM quota_samples WHERE run_type = ? AND pool = ?"
+            " ORDER BY id DESC LIMIT ?",
+            (run_type.value, pool.value, limit),
+        )
+        return [r["delta"] for r in reversed(rows)]
+
+    # Queue pause --------------------------------------------------------------------
+
+    def pause(self) -> Pause | None:
+        rows = self._rows("SELECT * FROM queue_pause WHERE id = 1")
+        if not rows:
+            return None
+        r = rows[0]
+        until = _dt(r["until"]) if r["until"] else None
+        return Pause(PauseReason(r["reason"]), r["detail"], _dt(r["since"]), until)
+
+    def set_pause(self, pause: Pause) -> None:
+        self._exec(
+            "INSERT INTO queue_pause (id, reason, detail, since, until) VALUES (1, ?, ?, ?, ?)"
+            " ON CONFLICT (id) DO UPDATE SET reason = excluded.reason,"
+            " detail = excluded.detail, since = excluded.since, until = excluded.until",
+            (
+                pause.reason.value,
+                pause.detail,
+                _ts(pause.since),
+                _ts(pause.until) if pause.until else None,
+            ),
+        )
+
+    def clear_pause(self) -> None:
+        self._exec("DELETE FROM queue_pause")
+
 
 def _ts(value: datetime) -> str:
     if value.tzinfo is None:
@@ -716,6 +875,10 @@ def _ts(value: datetime) -> str:
 
 def _dt(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def _default_run_type(lane: Lane) -> RunType:
+    return RunType.REPLAY_PRE_FIX if lane is Lane.REPLAY else RunType.TRIAGE
 
 
 def _json(usage: SessionUsage | None) -> str | None:
@@ -755,6 +918,7 @@ def _job(r: sqlite3.Row) -> Job:
         number=r["number"],
         source=r["source"],
         status=JobStatus(r["status"]),
+        run_type=RunType(r["run_type"]) if r["run_type"] else _default_run_type(Lane(r["lane"])),
         attempts=r["attempts"],
         enqueued_at=_dt(r["enqueued_at"]),
         result=r["result"],

@@ -12,7 +12,8 @@ New issue lifecycle::
                            +-> reproducing -+-> reported       (reproduced / not_reproduced /
                                             |                    platform_unavailable)
                                             +-> needs-info
-    any phase failure -> failed, or back to queued for auth_failed / quota_exhausted
+    any phase failure -> failed, or back to queued for auth_failed / quota_exhausted, or for
+    any other error when the quota re-read right after it shows a pool at 0
 
 An issue marked never-close (reopened after kibitzbot closed it) is never closed again: a
 duplicate Verdict on it ends ``reported`` and its close is refused.
@@ -28,19 +29,22 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from kibitzbot.context import RunContext
 from kibitzbot.drafts import PhaseRecord, WriteKind, WriteOp
 from kibitzbot.github import GitHubApp
+from kibitzbot.harness.agy import QuotaReading
 from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, ProjectProfile
+from kibitzbot.quota import exhausted
 from kibitzbot.render import CommentStyle, render_comment, reply_language
 from kibitzbot.runner import PhaseRunner, SessionRef
 from kibitzbot.store import Job, RunRow, Store
@@ -58,6 +62,8 @@ from kibitzbot.verdict import (
 from kibitzbot.workflow_state import IssueState
 from kibitzbot.writes import EYES, WritePublisher
 
+log = logging.getLogger(__name__)
+
 
 class Disposition(StrEnum):
     REQUEUE = "requeue"
@@ -66,15 +72,38 @@ class Disposition(StrEnum):
     """The issue becomes ``failed``; ``retry`` runs it again."""
 
 
-def failure_disposition(error_kind: ErrorKind) -> Disposition:
+def failure_disposition(error_kind: ErrorKind, recheck: QuotaReading | None = None) -> Disposition:
     """Whether a failed phase ends the event: the single decision point for phase failures.
 
-    Quota-exhaustion detection for other error kinds belongs here too: an error judged to
-    be exhaustion is handled like ``quota_exhausted``.
+    ``auth_failed`` and ``quota_exhausted`` never end it. Any other error kind ends it
+    unless ``recheck``, the quota reading taken right after the failure, puts the failure
+    down to the account: a Gemini pool at 0 (quota exhaustion, whatever the error text
+    said) or a login failure.
     """
     if error_kind in (ErrorKind.AUTH_FAILED, ErrorKind.QUOTA_EXHAUSTED):
         return Disposition.REQUEUE
+    if account_cause(recheck) is not None:
+        return Disposition.REQUEUE
     return Disposition.FAIL
+
+
+def account_cause(recheck: QuotaReading | None) -> str | None:
+    """What ``recheck`` shows is wrong with the account, or ``None``."""
+    if recheck is None:
+        return None
+    if recheck.error_kind is ErrorKind.AUTH_FAILED:
+        return "login expired"
+    empty = exhausted(recheck)
+    if empty:
+        return "quota exhausted: " + ", ".join(f"{pool.value} at 0%" for pool in empty)
+    return None
+
+
+class FailureWatch(Protocol):
+    def phase_failed(self, error_kind: ErrorKind, where: str) -> QuotaReading | None:
+        """Told about every failed phase before its disposition is decided; returns the
+        quota reading taken right after the failure, if one was taken."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +133,7 @@ class TriageWorkflow:
         clone_pool: Path,
         clock: Callable[[], datetime],
         explanation_limit: int,
+        failure_watch: FailureWatch,
     ) -> None:
         self._store = store
         self._github = github
@@ -112,6 +142,7 @@ class TriageWorkflow:
         self._clone_pool = clone_pool
         self._clock = clock
         self._explanation_limit = explanation_limit
+        self._watch = failure_watch
 
     def run(self, job: Job, profile: ProjectProfile) -> JobOutcome:
         snapshot = self._github.issue(job.repo, job.number)
@@ -232,6 +263,26 @@ class TriageWorkflow:
                 note = "; ".join(problems)
             else:
                 verdict_data = _as_json(cast(Verdict, verdict))
+        disposition: Disposition = Disposition.FAIL
+        cause: str | None = None
+        if error_kind is not None:
+            recheck = self._watch.phase_failed(error_kind, f"{job.repo}#{job.number} {phase.value}")
+            disposition = failure_disposition(error_kind, recheck)
+            if error_kind not in (ErrorKind.AUTH_FAILED, ErrorKind.QUOTA_EXHAUSTED):
+                cause = account_cause(recheck)
+            if cause is not None:
+                # agy's error text for an exhausted quota is unknown; the run's agy log
+                # holds it. Keep the occurrence findable.
+                log.warning(
+                    "job %s %s#%s %s: %s treated as %s",
+                    job.id,
+                    job.repo,
+                    job.number,
+                    phase.value,
+                    error_kind.value,
+                    cause,
+                )
+                note = "; ".join(filter(None, [note, f"treated as {cause}"]))
         self._store.finish_run(
             run_id,
             self._clock(),
@@ -244,12 +295,21 @@ class TriageWorkflow:
             note=note,
         )
         if error_kind is not None:
-            return _Stopped(self._settle(job, phase, error_kind))
+            return _Stopped(self._settle(job, phase, error_kind, disposition, cause))
         return _Done(cast(Verdict, verdict), outcome.audit)
 
-    def _settle(self, job: Job, phase: Phase, error_kind: ErrorKind) -> JobOutcome:
+    def _settle(
+        self,
+        job: Job,
+        phase: Phase,
+        error_kind: ErrorKind,
+        disposition: Disposition,
+        cause: str | None,
+    ) -> JobOutcome:
         reason = f"{phase.value}: {error_kind.value}"
-        if failure_disposition(error_kind) is Disposition.REQUEUE:
+        if cause is not None:
+            reason += f" ({cause})"
+        if disposition is Disposition.REQUEUE:
             with self._store.transaction():
                 self._store.set_state(
                     job.repo, job.number, IssueState.QUEUED, self._clock(), last_error=reason

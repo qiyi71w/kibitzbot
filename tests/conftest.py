@@ -14,9 +14,10 @@ from typing import Any
 
 import pytest
 
-from kibitzbot.alerts import RecordingAlerter
+from kibitzbot.alerts import Alerter, RecordingAlerter
 from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
+from kibitzbot.quota import QuotaReader
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.runner import PhaseOutcome, PhaseRunner
 from kibitzbot.service import Orchestrator, ProjectRegistry, WebhookReceiver
@@ -115,6 +116,8 @@ class Env:
     """Shared by every service ``start`` builds, so alerts survive a restart."""
     orchestrator: Orchestrator | None = None
     receiver: WebhookReceiver | None = None
+    quota: QuotaReader | None = None
+    """Quota reader of every service ``start`` builds; ``None`` reads no quota."""
 
     @property
     def db(self) -> Path:
@@ -130,6 +133,7 @@ class Env:
         *,
         runner: PhaseRunner | None = None,
         explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
+        alerter: Alerter | None = None,
     ) -> Orchestrator:
         """A fresh service over the same database, its runner replaying ``script``."""
         store = Store(self.db)
@@ -151,8 +155,9 @@ class Env:
             app_slug="kibitzbot",
             clone_pool=self.tmp / "clones",
             clock=self.clock,
-            alerter=self.alerter,
+            alerter=alerter or self.alerter,
             explanation_limit=explanation_limit,
+            quota=self.quota,
         )
         self.receiver = WebhookReceiver(store, SECRET, self.clock, lambda: None)
         return self.orchestrator

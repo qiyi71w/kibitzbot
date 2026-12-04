@@ -20,6 +20,10 @@ log = logging.getLogger(__name__)
 class AlertKind(StrEnum):
     WRITES_BLOCKED = "writes_blocked"
     """The pre-write secret scan blocked a run's writes."""
+    LOGIN_EXPIRED = "login_expired"
+    """The Harness login has expired: the queue is paused."""
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    """A quota pool is exhausted: the queue is paused until it resets."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -20,7 +20,7 @@ PATTERNS: Sequence[tuple[str, re.Pattern[str]]] = (
     ("google-oauth-refresh-token", re.compile(r"(?<![\w/:])1//[0-9A-Za-z_-]{10,}")),
     ("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
     ("private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
-    ("kuma-push-url", re.compile(r"/api/push/[A-Za-z0-9]")),
+    ("kuma-push-url", re.compile(r"/api/push/[A-Za-z0-9][A-Za-z0-9_-]*")),
 )
 """Pattern name and expression: Google OAuth access (``ya29.``) and refresh (``1//``)
 tokens, GitHub tokens (``ghs_``, ``ghp_``, ``github_pat_`` and the other ``gh?_``

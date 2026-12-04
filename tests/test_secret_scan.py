@@ -85,4 +85,5 @@ def test_alert_reasons_never_carry_a_secret() -> None:
     alert = Alert(AlertKind.WRITES_BLOCKED, f"push to {secret} failed")
 
     assert secret not in alert.reason
+    assert FAKE not in alert.reason
     assert "[redacted kuma-push-url]" in alert.reason

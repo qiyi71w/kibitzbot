@@ -38,6 +38,8 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
   - bot 关闭过的 issue 被 reopen：永久标记“不再关闭”，清掉原来的会话，从头重新分诊。这一步不受限流约束，因为标记之后 bot 不会再关闭它，同一个 issue 只会发生一次。其他人关闭后又 reopen 的 issue 不触发分诊。
 - **👀**：触发策略决定开始分诊时，事件处理当场就加 👀（实际阶段允许时），不等运行结束；加失败或阶段不够时，由这次运行的写入补上或列进 Draft。
 - **队列**存在 SQLite 里。同一时间只有一个运行；持有运行锁的进程才执行运行，所以 `serve` 和 `kibitz retry` 同时存在时也不会并发。live 任务排在 Replay 任务之前。
+- **额度与暂停**（`kibitzbot.quota_guard.QuotaGuard`）：每个任务入队时带一个运行类型（`kibitzbot.quota.RunType`：新 issue、Reporter 或 Maintainer 的 Follow-up、第三方 Follow-up、Replay 修复前、Replay 修复后）。取任务前先读一次额度，这次读数也是 Quota reserve 闸门（纯函数 `kibitzbot.quota.gate`）的输入：受闸门约束的任务不满足条件时留在队列里，后面的任务照常执行。运行结束后再读一次，用前后差值更新该运行类型的 c。登录失效或某个额度池为 0 时队列整体暂停，暂停状态存在 SQLite 里，条件解除后自动恢复。规则见[运维](operations.md#quota-reserve)。
+- **心跳**：`serve` 另起一个线程，每 5 分钟定时读一次额度，再按暂停状态和 live 积压算出 up 或 down，推送到 Uptime Kuma（`kibitzbot.heartbeat`）。运行进行中心跳照常推送。
 
 ## issue 状态机
 
@@ -49,15 +51,15 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
                        ├─▶ reported / failed  需要复现，但 profile 没有可执行的平台（见下）
                        └─▶ reproducing ─┬─▶ reported     reproduced / not_reproduced / platform_unavailable
                                         └─▶ needs-info   复现缺信息
-任一阶段失败 ─▶ failed，或者（auth_failed、quota_exhausted）回到 queued
+任一阶段失败 ─▶ failed，或者回到 queued（auth_failed、quota_exhausted，或失败后重读额度发现某个池为 0）
 ```
 
 - Reproduction 续接 Classification 的会话。
 - **profile 没有可执行平台**（v1 只有 `linux` 可以执行）而 Classification 认为需要复现时，不进入 Reproduction：所需平台取 profile 声明的平台，静态内容取 Classification 的 `static_findings` 和 `code_refs`。只有 Phase runner 交来的静态证据核对（`audit`）为 `passed` 时才出 `platform_unavailable` 报告；否则 issue 进入 `failed`，不产生任何写操作。
 - **复现核查不通过**时，Verdict 已降级为 `not_reproduced`，照常出报告，核查结论记录在运行记录里。
 - **阶段失败**只看 `PhaseOutcome.error_kind`。失败的运行不产生任何写操作或 Draft：
-  - `auth_failed`、`quota_exhausted`：事件不终结，运行回到队列，issue 回到 `queued`，会话保留，下次从未完成的阶段继续；
-  - 其他错误（超时、Soft denial、schema 不符、运行环境错误等）：issue 进入 `failed`，失败原因记录下来，可以用 `kibitz retry` 重跑。
+  - `auth_failed`、`quota_exhausted`：事件不终结，运行回到队列，issue 回到 `queued`，会话保留，下次从未完成的阶段继续；同时队列暂停，直到重新登录或额度重置；
+  - 其他错误（超时、Soft denial、schema 不符、运行环境错误等）：先立即重读一次额度。某个池为 0（或读额度时提示登录）时按上一条处理，因为额度耗尽时 agy 的错误文本未知，判断不依赖文本；否则 issue 进入 `failed`，失败原因记录下来，可以用 `kibitz retry` 重跑。判定点是 `kibitzbot.workflow.failure_disposition`。
   - Verdict 即使没有报错，也要再按该阶段的 schema 校验一次，不符时按 `schema_invalid` 处理。
 - 运行开始时 issue 已经关闭的，不再分诊，记为 `skipped`。
 - 标记了“不再关闭”的 issue 再被判为 duplicate 时，关闭被拒绝，状态记为 `reported`。
@@ -83,4 +85,4 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
 
 ## 状态存储
 
-SQLite 保存：事件（按 delivery 去重）、安装关系、issue 状态与会话、运行队列、每个阶段的运行记录（模型、用量差值、结果、核查结论）、写操作及其去向、Draft 与评审结论、限流计数。
+SQLite 保存：事件（按 delivery 去重）、安装关系、issue 状态与会话、运行队列（含运行类型）、每个阶段的运行记录（模型、用量差值、结果、核查结论）、写操作及其去向、Draft 与评审结论、限流计数、额度读数、c 的样本和队列暂停状态。
