@@ -27,6 +27,7 @@ from pathlib import Path
 from kibitzbot.config import load_config
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.runtime.environment import (
+    CACHE_MOUNT,
     PROXY_ALIAS,
     PROXY_PORT,
     DockerBackend,
@@ -36,6 +37,7 @@ from kibitzbot.runtime.environment import (
     start_proxy,
 )
 from kibitzbot.runtime.phase_runner import RerunSpec
+from kibitzbot.runtime.settings import WORKDIR, WORKSPACE_CUSTOMIZATION_DIRS
 from kibitzbot.service import runtime_config
 from kibitzbot.verdict import Primary
 
@@ -60,6 +62,15 @@ CREDENTIAL_FILES = (
     "2>/dev/null; for p in {paths}; do test -e $p && echo $p; done; true"
 )
 MOUNTS = "awk '{print $5}' /proc/self/mountinfo | sort"
+PIN_CHECK = (
+    f"for d in {' '.join(WORKSPACE_CUSTOMIZATION_DIRS)}; do "
+    "rmdir $d 2>/dev/null && echo $d:removed; "
+    "mv $d moved$d 2>/dev/null && echo $d:renamed; "
+    "touch $d/hooks.json 2>/dev/null && echo $d:written; "
+    'echo "$d:$(ls -A $d | wc -l)"; done'
+)
+"""Each workspace customization directory stays an empty mount point the Exec container
+can neither remove, rename nor fill."""
 
 
 def report(results: list[dict], name: str, ok: bool, **detail: object) -> None:
@@ -116,13 +127,22 @@ def exec_checks(
             r = sandbox.run(CREDENTIAL_FILES.format(paths=" ".join(map(str, private))), ".")
             report(results, "exec-no-credential", r.stdout.strip() == "", found=r.stdout.split())
             r = sandbox.run(MOUNTS, ".")
-            host_mounts = [m for m in r.stdout.split() if m in ("/work", "/cache")]
-            state_like = [m for m in r.stdout.split() if "kibitz" in m or m.startswith("/srv")]
+            mounts = r.stdout.split()
+            pinned = [f"{WORKDIR}/{d}" for d in WORKSPACE_CUSTOMIZATION_DIRS]
+            host_mounts = [m for m in mounts if m == CACHE_MOUNT or m.startswith(WORKDIR)]
+            state_like = [m for m in mounts if "kibitz" in m or m.startswith("/srv")]
             report(
                 results,
                 "exec-mounts-only-worktree-and-cache",
-                sorted(host_mounts) == ["/cache", "/work"] and not state_like,
-                mounts=r.stdout.split(),
+                sorted(host_mounts) == sorted([CACHE_MOUNT, WORKDIR, *pinned]) and not state_like,
+                mounts=mounts,
+            )
+            r = sandbox.run(PIN_CHECK, ".")
+            report(
+                results,
+                "exec-customization-dirs-pinned",
+                r.stdout.split() == [f"{d}:0" for d in WORKSPACE_CUSTOMIZATION_DIRS],
+                got=r.stdout.split(),
             )
             if memory:
                 hog = "head -c 16G /dev/zero | tail > /dev/null && echo survived"

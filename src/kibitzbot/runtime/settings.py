@@ -11,14 +11,16 @@ Three files, written anew for every run because agy rewrites ``settings.json`` o
   are inherited from ``mcp_config.json`` and cannot be listed by name.
 
 Rule syntax and file locations follow observed agy 1.5.23 behaviour (container spike).
+
+The checkout itself contributes only its ``AGENTS.md``/``GEMINI.md``: the run hides the
+directories agy would load workspace customizations from (rules, skills, agents, hooks,
+MCP servers, plugins), see ``WORKSPACE_CUSTOMIZATION_DIRS``.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 CONTAINER_HOME = "/home/agy"
@@ -43,10 +45,10 @@ BASE_TOOLS = ("finish", "read_file", "write_file", "edit_file")
 WEB_SEARCH_TOOL = "search_web"
 """Added to live runs only; Replay runs never get it."""
 
-REPOSITORY_AGENTS_DIR = ".agents/agents"
-"""Where a repository can define its own agents; a run's agent name avoids those."""
-
-_FRONTMATTER_NAME = re.compile(r"^name:\s*['\"]?([^'\"\s]+)", re.MULTILINE)
+WORKSPACE_CUSTOMIZATION_DIRS = (".agents", ".agent", "_agents", "_agent")
+"""Directories at the workspace root agy 1.5.23 loads customizations from, with hooks and
+stdio MCP servers that it runs itself (observed: all four, plugins included). Both
+containers see each as an empty read-only mount (``environment.worktree_mounts``)."""
 
 
 def agy_settings() -> dict[str, Any]:
@@ -109,33 +111,6 @@ def agent_definition(name: str, *, web_search: bool) -> str:
         "# System Prompt\n"
         "You triage GitHub issues for the repository in the working directory.\n"
     )
-
-
-def repository_agent_names(worktree: Path) -> set[str]:
-    """Agent names a checkout defines: file stems and ``name:`` fields in its agents dir."""
-    directory = worktree / REPOSITORY_AGENTS_DIR
-    names: set[str] = set()
-    if not directory.is_dir():
-        return names
-    for path in directory.iterdir():
-        if path.suffix != ".md" or not path.is_file():
-            continue
-        names.add(path.stem)
-        match = _FRONTMATTER_NAME.search(path.read_text(encoding="utf-8", errors="replace"))
-        if match:
-            names.add(match.group(1))
-    return names
-
-
-def agent_name(run_id: str, taken: Iterable[str]) -> str:
-    """A name for the run's agent that no agent of the checkout uses."""
-    used = set(taken)
-    name = f"kibitz-{run_id}"
-    suffix = 0
-    while name in used:
-        suffix += 1
-        name = f"kibitz-{run_id}-{suffix}"
-    return name
 
 
 def home_files(

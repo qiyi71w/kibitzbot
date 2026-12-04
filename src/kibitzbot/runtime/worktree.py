@@ -6,7 +6,9 @@ Git runs without the operator's global or system configuration, so no filter or 
 configured on the host applies to repository content.
 
 The agent's changes to a checkout (scratch tests, small programs) can be taken out as a
-patch and applied to a clean checkout of the same commit, for the Replay re-run.
+patch and applied to a clean checkout of the same commit, for the Replay re-run. Once the
+containers had the checkout, all of it is data, its ``.git`` included: the host never runs
+git with that ``.git`` as the repository (see ``workspace_patch``).
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ import subprocess
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
+
+from kibitzbot.runtime.settings import WORKSPACE_CUSTOMIZATION_DIRS
 
 
 class WorktreeError(RuntimeError):
@@ -36,32 +40,41 @@ def create_worktree(source: Path, commit: str, dest: Path) -> str:
     return resolved
 
 
-def workspace_patch(worktree: Path) -> bytes:
-    """Changes to the checkout against its HEAD as a binary patch, new files included and
-    ignored files left out.
+def workspace_patch(worktree: Path, source: Path, commit: str) -> bytes:
+    """Changes to the checkout against ``commit`` as a binary patch, new files included and
+    ignored files left out, as are the workspace customization directories (emptied before
+    the run and read-only in it, see ``environment.pin_customization_dirs``).
 
-    Only reads the checkout: the index and new objects go to a temporary directory, so this
-    works on a checkout the container user owns.
+    The checkout's files are only read, as the work tree of a private repository created
+    here (its own configuration, index and new objects) that borrows the objects of the
+    run's ``source``. Whatever the containers wrote into the checkout's ``.git`` (filter
+    drivers, an fsmonitor hook, other configuration, refs, objects) is never consulted, and
+    without a configured driver an attribute in the checkout runs nothing.
     """
+    objects = _git(source, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     with tempfile.TemporaryDirectory(prefix="kibitz-patch-") as tmp:
-        objects = Path(tmp) / "objects"
-        objects.mkdir()
+        git_dir = Path(tmp) / "git"
+        _git(None, "init", "--quiet", "--bare", "--template=", str(git_dir))
+        work = worktree.resolve()
         env = {
-            "GIT_INDEX_FILE": str(Path(tmp) / "index"),
-            "GIT_OBJECT_DIRECTORY": str(objects),
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(worktree.resolve() / ".git" / "objects"),
+            "GIT_DIR": str(git_dir),
+            "GIT_WORK_TREE": str(work),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
         }
-        run_git(worktree, ("read-tree", "HEAD"), env=env)
-        run_git(worktree, ("add", "--all"), env=env)
+        run_git(work, ("read-tree", commit), env=env)
+        pinned = [f":(top,exclude){name}" for name in WORKSPACE_CUSTOMIZATION_DIRS]
+        run_git(work, ("add", "--all", "--", ".", *pinned), env=env)
         return run_git(
-            worktree,
-            ("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"),
+            work,
+            ("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", commit),
             env=env,
         )
 
 
 def apply_patch(worktree: Path, patch: bytes) -> None:
-    """Apply a ``workspace_patch`` to a checkout of the same commit."""
+    """Apply a ``workspace_patch`` to a fresh checkout of the same commit. ``git apply``
+    refuses paths into ``.git``, outside the work tree or beyond a symbolic link, so the
+    untrusted patch only changes the checkout's files."""
     if patch.strip():
         run_git(worktree, ("apply", "--binary", "--whitespace=nowarn", "-"), stdin=patch)
 
@@ -91,10 +104,9 @@ def run_git(
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
-        "advice.detachedHead=false",
-        # After a run the container user owns the checkout.
+        "core.fsmonitor=false",
         "-c",
-        "safe.directory=*",
+        "advice.detachedHead=false",
     ]
     if cwd is not None:
         base += ["-C", str(cwd)]

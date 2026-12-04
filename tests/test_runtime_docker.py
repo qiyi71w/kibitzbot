@@ -33,6 +33,7 @@ from kibitzbot.runtime.environment import DockerBackend, RunEnvironment, Runtime
 from kibitzbot.runtime.execution import read_records
 from kibitzbot.runtime.images import PREFIX_LABEL
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RunSpec
+from kibitzbot.runtime.worktree import create_worktree
 from kibitzbot.service import runtime_config
 from kibitzbot.store import Store
 from kibitzbot.testing import local_e2e
@@ -230,6 +231,64 @@ def test_replay_reproduction_reruns_the_claim_in_a_new_exec_container(
     assert rerun["exit_code"] == 1
     assert "AssertionError: 6.0" in rerun["stderr"]
     assert list(backend.layout.runs.iterdir()) == []
+
+
+_PIN_CHECK = (
+    "for d in .agents .agent _agents _agent; do "
+    "rmdir /work/$d 2>/dev/null && echo $d:removed; "
+    "mv /work/$d /work/moved$d 2>/dev/null && echo $d:renamed; "
+    "touch /work/$d/hooks.json 2>/dev/null && echo $d:written; "
+    'echo "$d:$(ls -A /work/$d | wc -l)"; done; ls -A /home/agy | wc -l'
+)
+
+
+def test_workspace_customization_dirs_are_empty_and_pinned_in_both_containers(
+    tmp_path: Path, backend: FakeHarnessBackend
+) -> None:
+    repo = tmp_path / "source"
+    make_repo(
+        repo,
+        {
+            "README.md": "# r\n",
+            ".agent/hooks.json": "{}\n",
+            "_agents/plugins/p/plugin.json": "{}\n",
+            "_agent": "a file\n",
+        },
+    )
+    os.symlink("/home/agy", repo / ".agents")
+    git("-C", str(repo), "add", ".agents")
+    git("-C", str(repo), "commit", "-q", "-m", "link")
+    (tmp_path / "token").write_bytes(b"synthetic-credential\n")
+    (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
+    backend.credentials.install(tmp_path / "token", tmp_path / "scope")
+    run_id = f"pin-{secrets.token_hex(3)}"
+    run_dir = backend.layout.runs / run_id
+    record_dir = backend.layout.records / run_id
+    record_dir.mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    run_dir.chmod(0o2770 if backend.config.shared_group else 0o700)
+    commit = git("-C", str(repo), "rev-parse", "HEAD")
+    create_worktree(repo, commit, run_dir / "work")
+    ctx = RunContext.replay(PROFILE.repo, commit, datetime.now(UTC), repo)
+    spec = RunSpec(run_id, run_dir, record_dir, ctx, ISSUE.number, PROFILE, web_search=False)
+    env = backend.open(spec)
+    try:
+        exec_out = Docker().text(
+            "exec", env.names["exec"], "sh", "-c", _PIN_CHECK.replace("/home/agy", "/")
+        )
+        env.agy_command()
+        launch = json.loads((run_dir / "launch.json").read_text())["docker"]
+        harness_argv = [*launch[1:-1], "--entrypoint", "sh", launch[-1], "-c", _PIN_CHECK]
+        harness_out = Docker().text(*harness_argv)
+    finally:
+        env.close()
+        backend.remove(run_dir)
+
+    pinned = [f"{d}:0" for d in (".agents", ".agent", "_agents", "_agent")]
+    assert exec_out.splitlines()[:-1] == pinned
+    assert harness_out.splitlines()[:-1] == pinned
+    # The link in the checkout did not take the mount to the Harness HOME.
+    assert int(harness_out.splitlines()[-1]) > 0
 
 
 def test_fingerprint_of_an_empty_store_leaves_it_installable(

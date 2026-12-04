@@ -29,6 +29,8 @@ import json
 import logging
 import os
 import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -403,6 +405,47 @@ def wait_log(docker: Docker, name: str, marker: str, timeout: float = 30) -> Non
         time.sleep(0.2)
 
 
+def pin_customization_dirs(worktree: Path) -> None:
+    """Make each of ``settings.WORKSPACE_CUSTOMIZATION_DIRS`` in ``worktree`` an empty, real
+    directory; called before any container of the run gets the worktree.
+
+    Whatever the checkout has under those names (a symbolic link, a file, a directory with
+    content) is removed without following a link or reading anything. The mount target is
+    then the directory itself: Docker resolves a link at a mount target inside the
+    container and would cover its target instead (``/home/agy``, for example)."""
+    for name in settings.WORKSPACE_CUSTOMIZATION_DIRS:
+        path = worktree / name
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            path.mkdir()
+            continue
+        if stat.S_ISDIR(mode):
+            if next(os.scandir(path), None) is None:
+                continue
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        path.mkdir()
+
+
+def worktree_mounts(worktree: Path) -> list[str]:
+    """``--mount`` values putting ``worktree`` at ``/work`` with an empty read-only tmpfs on
+    each workspace customization directory (see ``pin_customization_dirs``).
+
+    Used by both the Harness and the Exec container. In each, those directories are mount
+    points of the container's own mount namespace, so nothing there can remove, rename or
+    fill them (``EBUSY``, ``EROFS``): agy finds no hook, MCP server, rule, skill or plugin of
+    the checkout's, neither at start nor written during the run."""
+    return [
+        f"type=bind,src={worktree.resolve()},dst={settings.WORKDIR}",
+        *(
+            f"type=tmpfs,dst={settings.WORKDIR}/{name},readonly"
+            for name in settings.WORKSPACE_CUSTOMIZATION_DIRS
+        ),
+    ]
+
+
 class ExecSandbox:
     """An Exec container around one worktree: its internal network, the egress proxy for
     the image's package repositories and the container itself (ADR 0006).
@@ -460,8 +503,7 @@ class ExecSandbox:
             *runtime_args(self.config),
             *host_args(hosts),
             *env,
-            "--mount",
-            f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
+            *(arg for mount in worktree_mounts(self.worktree) for arg in ("--mount", mount)),
             "--mount",
             f"type=bind,src={self._cache_dir.resolve()},dst={CACHE_MOUNT}",
             "--entrypoint",
@@ -506,7 +548,6 @@ class RunEnvironment:
         sessions_volume: str,
         session_dir: str,
         web_search: bool,
-        repository_agents: set[str],
         extra_tools: Sequence[McpTool] = (),
     ) -> None:
         self.config = config
@@ -514,7 +555,7 @@ class RunEnvironment:
         self.run_dir = run_dir
         self.record_dir = record_dir
         self.web_search = web_search
-        self.agent = settings.agent_name(run_id, repository_agents)
+        self.agent = f"kibitz-{run_id}"
         self._docker = config.docker
         self._harness_image = harness_image
         self._infra_image = infra_image
@@ -603,6 +644,7 @@ class RunEnvironment:
             agent=self.agent,
             web_search=self.web_search,
         )
+        pin_customization_dirs(self.worktree)
         helper.own(self.run_dir, ["work", "out", "home"])
         helper.own(self._cache_dir.parent, [self._cache_dir.name])
         helper.write_files(self.home, files)
@@ -673,7 +715,7 @@ class RunEnvironment:
             hosts=self._hosts,
             no_proxy=f"{MCP_ALIAS},localhost,127.0.0.1",
             mounts=[
-                f"type=bind,src={self.worktree.resolve()},dst={settings.WORKDIR}",
+                *worktree_mounts(self.worktree),
                 f"type=bind,src={self.log_dir.resolve()},dst={LOG_MOUNT}",
                 f"type=volume,src={sessions},dst={home}/{settings.CONVERSATIONS_DIR},"
                 f"volume-subpath={self._session_dir}/conversations",
@@ -918,7 +960,6 @@ class DockerBackend:
             sessions_volume=self.sessions_volume,
             session_dir=session_key(spec.ctx.mode.value, spec.ctx.repo, spec.issue_number),
             web_search=spec.web_search,
-            repository_agents=set(spec.repository_agents),
             extra_tools=[*self._extra_tools, *self._run_tools(spec)],
         )
         try:
@@ -935,6 +976,7 @@ class DockerBackend:
         exec_image = self._exec_image(spec.profile)
         cache_dir = self.caches().acquire(self._cache_name(spec.profile))
         helper = self.helper
+        pin_customization_dirs(spec.worktree)
         helper.own(spec.worktree.parent, [spec.worktree.name])
         helper.own(cache_dir.parent, [cache_dir.name])
         sandbox = ExecSandbox(

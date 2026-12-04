@@ -41,7 +41,7 @@ from kibitzbot import prompts
 from kibitzbot.context import RunContext, RunMode
 from kibitzbot.followup import format_changes
 from kibitzbot.harness import PhaseResult
-from kibitzbot.harness.agy import WEB_SEARCH_TOOL, AgyHarness, tool_steps
+from kibitzbot.harness.agy import WEB_SEARCH_TOOL, AgyHarness, read_log, tool_steps
 from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import ProjectProfile
@@ -55,7 +55,6 @@ from kibitzbot.runtime.audit import (
 )
 from kibitzbot.runtime.docker import DockerError
 from kibitzbot.runtime.execution import Captured, ExecRecord, read_records
-from kibitzbot.runtime.settings import repository_agent_names
 from kibitzbot.runtime.worktree import (
     WorktreeError,
     apply_patch,
@@ -82,7 +81,6 @@ class RunSpec:
     issue_number: int
     profile: ProjectProfile
     web_search: bool
-    repository_agents: frozenset[str]
 
     @property
     def worktree(self) -> Path:
@@ -355,7 +353,6 @@ class ContainerPhaseRunner:
                 issue_number=issue.number,
                 profile=profile,
                 web_search=ctx.mode is RunMode.LIVE,
-                repository_agents=frozenset(repository_agent_names(run_dir / "work")),
             )
             environment = self.backend.open(spec)
         except (WorktreeError, *_RUNTIME_FAILURES) as exc:
@@ -435,7 +432,7 @@ class ContainerPhaseRunner:
         sandbox: CommandSandbox | None = None
         results: list[Captured] = []
         try:
-            patch = workspace_patch(spec.worktree)
+            patch = workspace_patch(spec.worktree, spec.ctx.source, summary["checkout"])
             (spec.record_dir / "workspace.patch").write_bytes(patch)
             summary["rerun_source"] = str(spec.ctx.source)
             summary["rerun_checkout"] = create_worktree(spec.ctx.source, spec.ctx.commit, worktree)
@@ -489,7 +486,7 @@ class ContainerPhaseRunner:
     @staticmethod
     def _copy_logs(log_dir: Path, record_dir: Path) -> None:
         for log in sorted(log_dir.glob("*.log")):
-            (record_dir / "agy.log").write_bytes(log.read_bytes())
+            (record_dir / "agy.log").write_bytes(read_log(log))
 
 
 def _step_counts(steps: Sequence[Mapping[str, Any]]) -> dict[str, int]:

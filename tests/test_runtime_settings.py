@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -87,16 +86,3 @@ def test_main_agent_whitelists_the_run_tool_set(web_search: bool, tools: list[st
     assert "subagent: false\n" in text
     assert "invoke_subagent" not in text
     assert "run_command" not in text
-
-
-def test_agent_name_avoids_agents_the_repository_defines(tmp_path: Path) -> None:
-    agents = tmp_path / ".agents" / "agents"
-    agents.mkdir(parents=True)
-    (agents / "kibitz-r1.md").write_text("---\nname: helper\n---\n")
-    (agents / "other.md").write_text("---\nname: kibitz-r1-1\n---\n")
-
-    taken = settings.repository_agent_names(tmp_path)
-
-    assert taken == {"kibitz-r1", "helper", "other", "kibitz-r1-1"}
-    assert settings.agent_name("r1", taken) == "kibitz-r1-2"
-    assert settings.agent_name("r2", taken) == "kibitz-r2"
