@@ -18,3 +18,5 @@ www.googleapis.com
 # Image builds only; add while building, remove afterwards:
 #   archive.ubuntu.com, security.ubuntu.com, ports.ubuntu.com   (apt in Ubuntu base images)
 #   storage.googleapis.com                                       (the pinned agy release)
+#   deb.debian.org                                               (apt in Debian-based Exec images, e.g. profiles/images/readboard;
+#                                                                 the first build only, see docs/operations.md)
