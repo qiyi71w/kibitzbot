@@ -16,20 +16,22 @@ Reads stay within the App's Issues (read) and Metadata permissions. Per item:
   plus ``ClosedEvent`` (``stateReason``, ``closer``: pull request or commit) and
   ``ConnectedEvent`` / ``DisconnectedEvent`` (pull requests linked in the sidebar). Every
   connection (comments, timeline items, edit histories) is read page by page to its end.
-  When GraphQL gives nothing for an item or a comment, a text counts as possibly edited up
+  When GraphQL has no record of an item or a comment, a text counts as possibly edited up
   to the item's (or comment's) ``updated_at`` and has no history, so it is withheld for any
   earlier cutoff; so is a text whose edit history cannot be read to its end. An item whose
-  close and link events cannot be read to the end is not stored: the fetch fails and the
-  item is fetched again later.
+  first GraphQL query fails (errors and no data), or whose close and link events cannot be
+  read to the end, is not stored: the fetch fails and the item is fetched again later.
 
 An App without the Pull requests permission does not see pull requests in the issues
 listing, so reconciliation fetches the numbers the listing skips one by one.
 
 Each record carries the time its REST data was read. A record never replaces one read
 later (or one with a later ``updated_at``), so a reconciliation working from an older
-listing cannot undo a webhook refresh. Below the index's ``rate_floor`` a webhook refresh
-fails at once and keeps its mark (``GitHubApp`` raises ``RateLimited``); reconciliation
-waits for the reset instead.
+listing cannot undo a webhook refresh. An item whose fetch fails keeps (or, during
+reconciliation, gets) a refresh mark while the other items go on. Below the index's
+``rate_floor`` webhook refreshes are postponed at once, keeping their marks (``GitHubApp``
+raises ``RateLimited``, also before looking up a repository's installation);
+reconciliation waits for the reset instead.
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
+
+import httpx
 
 from kibitzbot.github import GitHubError, RateLimited, RepoReader, read_pages
 from kibitzbot.index.records import (
@@ -221,17 +225,24 @@ def _thread(reader: IndexReader, repo: str, number: int) -> _Thread | None:
     owner, name = repo.split("/", 1)
     item_variables = {"owner": owner, "name": name, "number": number}
 
-    def query(text: str, variables: Mapping[str, Any]) -> Mapping[str, Any]:
+    def query(
+        text: str, variables: Mapping[str, Any], *, required: bool = False
+    ) -> Mapping[str, Any]:
         response = reader.graphql(repo, text, variables)
         if not response:
             return {}
         if response.get("errors"):
             log.warning("%s#%s: GraphQL errors: %s", repo, number, response["errors"])
+            if required and not response.get("data"):
+                raise GitHubError(
+                    f"{repo}#{number}: GraphQL answered with errors and no data; "
+                    "the item is fetched again later"
+                )
         return response.get("data") or {}
 
-    def item(text: str, after: str | None = None) -> Mapping[str, Any]:
+    def item(text: str, after: str | None = None, *, required: bool = False) -> Mapping[str, Any]:
         variables = item_variables if after is None else {**item_variables, "after": after}
-        data = query(text, variables)
+        data = query(text, variables, required=required)
         return ((data.get("repository") or {}).get("issueOrPullRequest")) or {}
 
     def item_page(text: str, field: str) -> Page:
@@ -244,7 +255,7 @@ def _thread(reader: IndexReader, repo: str, number: int) -> _Thread | None:
             query(COMMENT_EDITS_PAGE, {"id": node_id, "after": after}).get("node") or {}
         ).get("userContentEdits")
 
-    first = item(THREAD_QUERY)
+    first = item(THREAD_QUERY, required=True)
     if not first:
         return None
     timeline, complete = _all_nodes(
@@ -490,11 +501,29 @@ class IndexSync:
         return True
 
     def refresh_marked(self) -> int:
-        """Refresh every marked item; a failure leaves the rest marked for the next call."""
+        """Refresh every marked item. An item that fails stays marked for the next call and
+        the rest go on; ``RateLimited`` postpones them all."""
         marked = self.store.marked()
         for repo, number in marked:
-            self.refresh(repo, number)
+            try:
+                self.refresh(repo, number)
+            except RateLimited:
+                raise
+            except (GitHubError, httpx.HTTPError) as exc:
+                log.warning("issue index: refreshing %s#%s failed: %s", repo, number, exc)
         return len(marked)
+
+    def _isolated(self, repo: str, number: int, fetch: Callable[[], bool]) -> bool | None:
+        """``fetch()`` of one item during reconciliation; ``None`` when it fails, the item
+        then marked for the next ``refresh_marked``."""
+        try:
+            return fetch()
+        except (GitHubError, httpx.HTTPError) as exc:
+            log.warning(
+                "issue index: fetching %s#%s failed, marked for later: %s", repo, number, exc
+            )
+            self.mark(repo, number)
+            return None
 
     def reconcile(self, repo: str, *, full: bool = False) -> SyncReport:
         """Bring ``repo`` up to date. The first reconciliation (or ``full``) walks the whole
@@ -514,10 +543,15 @@ class IndexSync:
         listed_at = self._clock()
         for issue in read_pages(reader, repo, "/issues", params):
             number = int(issue["number"])
-            # The listing entry is as old as the listing: a later refresh stays in force.
-            record = fetch_item(reader, repo, number, listed_at, issue)
-            if record is not None:
-                self.store.put(record)
+
+            def put_listed(number: int = number, issue: Mapping[str, Any] = issue) -> bool:
+                # The listing entry is as old as the listing: a later refresh stays in force.
+                record = fetch_item(reader, repo, number, listed_at, issue)
+                if record is not None:
+                    self.store.put(record)
+                return record is not None
+
+            if self._isolated(repo, number, put_listed):
                 fetched += 1
             listed.add(number)
         top = max([*listed, previous_max], default=0)
@@ -530,12 +564,13 @@ class IndexSync:
                 | (set(open_pull_requests) - listed)
             )
         for number in unlisted:
-            if self._refresh(reader, repo, number):
+            found = self._isolated(repo, number, lambda n=number: self._refresh(reader, repo, n))
+            if found:
                 fetched += 1
-            elif number in known:
+            elif found is False and number in known:
                 removed += 1
         number = top + 1
-        while self._refresh(reader, repo, number):
+        while self._isolated(repo, number, lambda n=number: self._refresh(reader, repo, n)):
             fetched += 1
             number += 1
         self.store.set_synced(repo, started, complete=complete)
