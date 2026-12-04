@@ -161,6 +161,8 @@ kibitz replay report <owner/name>
 
 冒烟要在服务停着的时候跑：`kibitz serve` 只在启动时加载 profile，运行期间又占着运行锁，这时 `replay run` 只把任务排进队列，交给不认识这个 profile 的服务去跑，任务会失败。服务停着时，`replay run` 自己跑完队列；profile 已经在 `profiles_dir` 里，冒烟通过之前不要启动服务。报告第二行的 `<n> evaluated on both versions`（两个版本都跑完且都没有失败的样本数）至少为 5、明细里没有失败的运行，冒烟才算通过；被 Quota reserve 挡住还在排队的样本不算。冒烟没通过、又要恢复其他项目的处理时，先把这个 profile 移出 `profiles_dir` 再启动服务。命令的细节见[开发与测试](development.md#replay)。
 
+**停机期间的投递**：服务停着时，GitHub 发来的投递都会失败（主机的 openresty 连不上服务，返回 502），GitHub 不会自动重投，这段时间新开的 issue 和新评论都不会被分诊。冒烟占用的就是这段停机时间，所以挑接入的各仓库都不太活跃的时段做。冒烟结束、服务重新启动之后，到 App 设置页的 Advanced → Recent Deliveries 里，把停机期间失败的投递逐个 Redeliver；也可以用 `kibitz webhook deliveries` 列出状态码不是 202 的投递，再对每个运行 `kibitz webhook redeliver <编号>`。重投的投递沿用原来的 `X-GitHub-Delivery`。kibitzbot 收到投递、验签通过后，先按这个值把投递存进状态库（这个值是主键，存过的投递不会被删），存过的再到达时直接返回 200 `duplicate delivery`，不会再处理一次；所以多点了一次 Redeliver，或者重投了一个其实已经收到的投递，都不会造成重复分诊。
+
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
