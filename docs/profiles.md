@@ -159,7 +159,7 @@ kibitz replay run <owner/name> <number> <number> <number> <number> <number>
 kibitz replay report <owner/name>
 ```
 
-冒烟要在服务停着的时候跑：`kibitz serve` 只在启动时加载 profile，运行期间又占着运行锁，这时 `replay run` 只把任务排进队列，交给不认识这个 profile 的服务去跑，任务会失败。服务停着时，`replay run` 自己跑完队列；profile 已经在 `profiles_dir` 里，冒烟通过之前不要启动服务。冒烟没通过、又要恢复其他项目的处理时，先把这个 profile 移出 `profiles_dir` 再启动服务。命令的细节见[开发与测试](development.md#replay)。
+冒烟要在服务停着的时候跑：`kibitz serve` 只在启动时加载 profile，运行期间又占着运行锁，这时 `replay run` 只把任务排进队列，交给不认识这个 profile 的服务去跑，任务会失败。服务停着时，`replay run` 自己跑完队列；profile 已经在 `profiles_dir` 里，冒烟通过之前不要启动服务。报告第二行的 `<n> evaluated on both versions`（两个版本都跑完且都没有失败的样本数）至少为 5、明细里没有失败的运行，冒烟才算通过；被 Quota reserve 挡住还在排队的样本不算。冒烟没通过、又要恢复其他项目的处理时，先把这个 profile 移出 `profiles_dir` 再启动服务。命令的细节见[开发与测试](development.md#replay)。
 
 ### 5. 启用 Shadow mode
 
