@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REPORTER, SHADOW, TARGET, Env, profile_yaml
+from conftest import REPORTER, SHADOW, TARGET, Env, profile_yaml, write_config
+from kibitzbot.config import load_config
 from kibitzbot.issue import ChangeKind
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.retention import RetentionSweeper
@@ -605,3 +606,16 @@ def test_retention_removes_expired_sessions_and_agy_logs_only(env: Env, tmp_path
     assert [call.phase for call in env.runner.calls[3:]] == [Phase.CLASSIFICATION]
     assert env.runner.calls[3].session_ref.conversation_id is None
     assert env.state(TARGET, 1) == "reported"
+
+
+def test_retention_periods_are_configurable(env: Env) -> None:
+    defaults = load_config(write_config(env, "http://127.0.0.1:9")).retention
+    assert defaults.state_dir is None
+    assert defaults.session_after_close == timedelta(days=30)
+    assert defaults.agy_logs == timedelta(days=14)
+
+    extra = '[retention]\nstate_dir = "run-state"\nsession_days = 7\nagy_log_days = 2\n'
+    config = load_config(write_config(env, "http://127.0.0.1:9", extra=extra)).retention
+    assert config.state_dir == env.tmp / "run-state"
+    assert config.session_after_close == timedelta(days=7)
+    assert config.agy_logs == timedelta(days=2)

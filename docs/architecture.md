@@ -14,14 +14,16 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
                    ├─ shadow 仓库的评论 ─────▶ Draft 评审（只认运营者的“可以”“撤回”）
                    ├─ 没有 profile 的仓库 ───▶ 忽略
                    ├─ profile 未通过标签核对 ─▶ 忽略（项目暂停）
-                   └─ issues / issue_comment ─▶ 触发策略 ─▶ 忽略 / 记为 skipped / 限流 / 入队
+                   └─ issues / issue_comment ─▶ 触发策略 ─▶ 忽略 / 记为 skipped / 限流 / 入队 / 进入合并窗口
+                                                                    │
+                                     合并窗口结束 ─▶ 批次放行（再查限流、类别、闸门）─▶ 入队 Follow-up
                                                                     │
                        ┌────────────────────────────────────────────┘
                        ▼
                  全局运行队列（同一时间只跑一个运行，live 先于 Replay）
                        │
                        ▼
-                 issue 工作流 ─▶ Phase runner（Classification、Reproduction）
+                 issue 工作流 ─▶ Phase runner（Classification、Reproduction、Follow-up）
                        │
                        ▼
                  计划写操作（评论已渲染）─▶ 写入链路：标签核对 ─▶ 阶段闸门 ─▶ 秘密扫描
@@ -31,11 +33,17 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
 
 - **接收**：服务只监听 `127.0.0.1`，入口只有 `POST /webhook/github`。`X-Hub-Signature-256` 不对返回 401；同一个 `X-GitHub-Delivery` 第二次到达返回 200，不再处理。事件先写进 SQLite 再返回 202，所以进程在确认之后、处理之前退出，事件也不会丢，重启后照常处理。
 - **路由**：读取 GitHub 失败（例如核对标签时网络不通）时，事件留在库里，下一轮再处理。有 profile 的仓库，它的每个 `issues` 和 `issue_comment` 事件（不管是否触发分诊）都把对应 issue 标记给 [issue 索引](#issue-索引)，处理完这一轮事件后重新抓取。
-- **触发策略**是一个纯函数（`kibitzbot.trigger.decide`），输入是事件、issue 当前状态、作者关系、限流计数和 profile，输出是忽略、记为 skipped、开始分诊或限流之一。目前的规则：
+- **触发策略**是一个纯函数（`kibitzbot.trigger.decide`），输入是事件、issue 当前状态、作者关系、限流计数和 profile，输出是忽略、记为 skipped、开始分诊、在时刻 T 运行 Follow-up 或限流之一。目前的规则：
   - Maintainer（作者关系为 OWNER、MEMBER 或 COLLABORATOR）开的 issue 默认不分诊，记为 `skipped`；profile 的 `triage_maintainer_issues: true` 可以改变这一点。Maintainer 在 `skipped` 的 issue 下评论并 @kibitzbot 时开始分诊。
   - 已关闭的 issue、pull request 和 bot 自己产生的事件一律忽略。
   - 非 Maintainer 每人在滚动 1 小时内最多触发 3 次，新 issue 也计入；次数按 GitHub 登录名跨所有接入仓库合计。是否豁免看事件所在仓库里的作者关系：在某个仓库是 Maintainer，那里的触发不计数、不受限；在别的仓库不是 Maintainer，那里的触发计入同一个合计。超出时不运行、不回复，只记录。
-  - bot 关闭过的 issue 被 reopen：永久标记“不再关闭”，清掉原来的会话，从头重新分诊。这一步不受限流约束，因为标记之后 bot 不会再关闭它，同一个 issue 只会发生一次。其他人关闭后又 reopen 的 issue 不触发分诊。
+  - bot 关闭过的 issue 被 reopen：永久标记“不再关闭”，清掉原来的会话，从头重新分诊。这一步不受限流约束，因为标记之后 bot 不会再关闭它，同一个 issue 只会发生一次。其他人关闭后又 reopen 的 issue 不触发分诊，之后的评论照常触发 Follow-up。
+  - Follow-up 事件见下一节。
+- **Follow-up 与合并窗口**：
+  - 已分诊（`reported`、`needs-info`）的 issue 上，bot 以外的人发评论、编辑评论，或者 Reporter 编辑正文，都会把事件放进这个 issue 的合并窗口：窗口没开就打开，开着就把结束时间重置为 10 分钟后。分诊还在排队或进行中时，事件同样进入窗口，窗口等分诊完成再放行（分诊只读 issue 正文）。`stopped`、`failed`、`skipped` 和 bot 没见过的 issue 不触发 Follow-up。
+  - 事件到达时：非 Maintainer 作者已用完每小时 3 次的，或者这个 issue 滚动 24 小时内已经有 6 次 Follow-up 运行的，这个事件只计数，不进窗口，也不重置窗口。Maintainer 两项都豁免。
+  - 窗口结束时（`kibitzbot.trigger.plan_batch`，与扣减在同一个事务里）：每位非 Maintainer 作者按滚动 1 小时计数再查一次，每批扣 1 次，扣了就超限的作者，他在这批里的事件全部移除、只计数；每日次数用完时，非 Maintainer 的事件全部移除。所以同一作者同时在多个 issue 上开着窗口，放行的批次也不会超过他的限额。剩下的事件为空就不运行。
+  - 批次类别取剩下作者里身份最高的：Maintainer > Reporter > 第三方。只有第三方批次过 Quota reserve 闸门（R = 0.20）：放行时不满足就“降级忽略”，不运行、不扣次数；满足就以 `third_party_follow_up` 入队，调度时还会再过一次闸门。Maintainer 批次的队列优先级高于其他 Follow-up（也排在新 issue 之前）。同一个 issue 已有排队中的 Follow-up 时，新批次并入它，运行类型和优先级取两者中较高的。
 - **👀**：触发策略决定开始分诊时，事件处理当场就加 👀（实际阶段允许时），不等运行结束；加失败或阶段不够时，由这次运行的写入补上或列进 Draft。
 - **队列**存在 SQLite 里。同一时间只有一个运行；持有运行锁的进程才执行运行，所以 `serve` 和 `kibitz retry` 同时存在时也不会并发。live 任务排在 Replay 任务之前。
 - **额度与暂停**（`kibitzbot.quota_guard.QuotaGuard`）：每个任务入队时带一个运行类型（`kibitzbot.quota.RunType`：新 issue、Reporter 或 Maintainer 的 Follow-up、第三方 Follow-up、Replay 修复前、Replay 修复后）。取任务前先读一次额度，这次读数也是 Quota reserve 闸门（纯函数 `kibitzbot.quota.gate`）的输入：受闸门约束的任务不满足条件时留在队列里，后面的任务照常执行。运行结束后再读一次，用前后差值更新该运行类型的 c。登录失效或某个额度池为 0 时队列整体暂停，暂停状态存在 SQLite 里，条件解除后自动恢复。规则见[运维](operations.md#quota-reserve)。
@@ -64,7 +72,20 @@ queued ─▶ classifying ─┬─▶ closed-duplicate   Classification 判为 
 - 运行开始时 issue 已经关闭的，不再分诊，记为 `skipped`。
 - 标记了“不再关闭”的 issue 再被判为 duplicate 时，关闭被拒绝，状态记为 `reported`。
 - 写入前的秘密扫描命中时，这次运行的写操作一条都不执行，issue 进入 `failed`。
-- `stopped` 状态属于 Follow-up（Maintainer 表示“有意设计”或“不是问题”）。
+- `stopped` 状态属于 Follow-up（Maintainer 表示“有意设计”或“不是问题”），之后这个 issue 不再推进，运营者可以用 `kibitz retry` 让它重新分诊。
+
+### Follow-up
+
+Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是这一批的变化：每条评论带评论 ID、作者和作者关系，同一条评论在批内多次编辑只给最新内容。Follow-up Verdict 的各字段可以组合：
+
+1. **停止信号**必须能核实，三个条件都满足才算：`maintainer_stop` 不是 `none`；`stop_source_comment_id` 指向本批里一条作者关系为 OWNER、MEMBER 或 COLLABORATOR 的评论；`stop_quote` 不为空并原样出现在这条评论里。核实通过时忽略其他字段：“有意设计”改为 `wontfix`、“不是问题”改为 `invalid`，按 profile 映射重新打标签（没有映射就不打），issue 进入 `stopped`，只发一条确认，确认里引用这段原话，方便 Maintainer 纠正误判。核实不通过时当作没有停止信号，原因记在这次运行记录的备注里。引文核对只能证明理由出自 Maintainer 的原话，这段话是否真的要求停止仍是模型的判断。
+2. 否则依次执行：`classification_change`（重新打标签）、`rerun_reproduction`（续接会话跑 Reproduction，照常核查；profile 没有可执行平台时忽略并记录）、`reply_needed`（发回复）。重跑了 Reproduction 时总会发评论报告结果，issue 按结果进入 `reported` 或 `needs-info`；没有重跑时状态不变。
+3. `recorded_context`（平台、版本等）追加到 issue 的状态里。
+
+- **改判与标签**：新旧 Classification 按 profile 映射成标签后比较，映射到同一个标签（例如 `proposal` 和 `enhancement` 都映射到 `enhancement`）时不产生任何标签写操作。不同时，只移除 bot 自己按映射打上的旧分类标签：写入链路按写入记录核对，只有 bot 执行过添加、且之后没有移除过的标签才会被移除；只在 Draft 里出现过的添加，移除也只出现在 Draft 里。`label_map` 以外的标签、维护者自己加的标签都不动。移除标签是一种写操作（`unlabel`），需要 `labels` 阶段，经过同一个阶段闸门和秘密扫描。
+- **语言**：回复跟随最近一条人发评论（bot 账号的评论除外）的语言，profile 的 `reply_language` 可以强制指定。kibitzbot 按文字所属的书写系统判断（汉字、假名、谚文、西里尔字母），拉丁字母的语言都按英文骨架处理。
+- **失败**：Follow-up 的阶段失败或写入被秘密扫描拦下时，不产生任何写操作，issue 保持原来的状态，失败原因记在 `last_error`；之后的评论照常触发 Follow-up。`auth_failed`、`quota_exhausted` 时运行回到队列，规则与分诊相同。
+- **会话已删除**：issue 的会话文件过了保留期被删除后（见[清理与持久数据](#清理与持久数据)），再触发的 Follow-up 改为从头重新分诊。
 
 ### 崩溃恢复
 
@@ -130,6 +151,7 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 ### 清理与持久数据
 
 - 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要，Replay 重跑时还有 agent 的工作区补丁和重跑记录）另存，agy 日志含账号邮箱，只留本地。
+- **保留期**（`kibitzbot.retention`，`serve` 每小时检查一次，期限可配置，见[运维](operations.md#保留期)）：issue 关闭 30 天后删除它在会话存储里的目录（`live/<owner>/<name>/<number>`），并忘掉 issue 上的会话 ID；关闭后又 reopen 的不删。运行记录里的 agy 日志保留 14 天。MCP 执行记录和运行摘要跟着运行记录走，不随会话删除。删除只发生在配置的状态目录里：会话目录由仓库名和编号算出，必须落在会话存储之内；运行记录里只删名为 `agy.log` 的文件，符号链接不跟随。
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
 - 镜像按周期清理（默认每天一次）：kibitzbot 标记的镜像里，标签不是当前定义的（旧版本）和悬空的层被删除。
 
@@ -192,4 +214,4 @@ Reproduction 的结论只有经过执行证据核对才算数。`reproduced` 和
 
 ## 状态存储
 
-SQLite 保存：事件（按 delivery 去重）、安装关系、issue 状态与会话、运行队列（含运行类型）、每个阶段的运行记录（模型、用量差值、结果、核查结论）、写操作及其去向、Draft 与评审结论、限流计数、额度读数、c 的样本和队列暂停状态。
+SQLite 保存：事件（按 delivery 去重）、安装关系、issue 状态与会话（含当前 Classification、Follow-up 记录的上下文和关闭时间）、运行队列（含运行类型）、每个阶段的运行记录（模型、用量差值、结果、核查结论、备注）、写操作及其去向、Draft 与评审结论、限流计数、Follow-up 事件（及其去向：已放行、限流、降级、丢弃）和合并窗口、额度读数、c 的样本和队列暂停状态。
