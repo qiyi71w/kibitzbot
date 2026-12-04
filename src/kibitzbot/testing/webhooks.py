@@ -64,6 +64,29 @@ def issue_opened(
     }
 
 
+def issue_reopened(
+    repo: str,
+    number: int,
+    sender: str,
+    *,
+    issue_author: str = "reporter",
+    issue_association: str = "NONE",
+) -> dict[str, Any]:
+    return {
+        "action": "reopened",
+        "issue": _issue(
+            number,
+            issue_author,
+            issue_association,
+            title="Synthetic issue",
+            body="Synthetic body.",
+            state="open",
+        ),
+        "repository": {"full_name": repo},
+        "sender": _user(sender),
+    }
+
+
 def issue_comment(
     repo: str,
     number: int,

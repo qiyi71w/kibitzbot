@@ -1,0 +1,233 @@
+"""Issue comments as posted: template fields, heading languages, sanitizing, length limit.
+
+Each test runs an issue at the ``comments`` stage from a signed webhook with scripted
+Verdicts and inspects the comment fake GitHub received.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from conftest import DESKTOP, REPORTER, TARGET, Env
+from kibitzbot.phases import AuditStatus, Phase
+from kibitzbot.testing.fake_runner import (
+    classification_verdict,
+    reproduction_verdict,
+    succeeded,
+)
+from kibitzbot.verdict import Primary, Priority, ReproductionOutcome
+
+NO_REPRO = classification_verdict(needs_reproduction=False)
+
+
+def posted_comment(
+    env: Env,
+    script: list,
+    *,
+    repo: str = TARGET,
+    profile_extra: str = "",
+    explanation_limit: int | None = None,
+) -> str:
+    env.set_profile(stage="comments", extra=profile_extra, repo=repo)
+    limit = {} if explanation_limit is None else {"explanation_limit": explanation_limit}
+    env.start(script, **limit)
+    env.open_issue(1, repo=repo)
+    env.step()
+    [comment] = env.github.comments_of(repo, 1)
+    return comment["body"]
+
+
+def explained(env: Env, explanation: str, **kwargs: object) -> str:
+    """The posted comment for a Classification whose explanation is ``explanation``."""
+    verdict = classification_verdict(needs_reproduction=False, explanation=explanation)
+    return posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))], **kwargs)  # type: ignore[arg-type]
+
+
+def details(body: str) -> str:
+    """The explanation section of a posted comment."""
+    return body.split("**Details:**\n\n", 1)[1].rstrip("\n")
+
+
+# Template fields ----------------------------------------------------------------------
+
+
+def test_bug_shows_classification_and_priority(env: Env) -> None:
+    verdict = classification_verdict(needs_reproduction=False, priority=Priority.P1)
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert body.startswith("### kibitzbot triage\n\n**Classification:** `bug` · **Priority:** `p1`")
+    assert details(body) == "Thanks for the report; this looks like a parser bug."
+
+
+def test_other_classifications_show_no_priority(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.QUESTION, priority=Priority.P3, needs_reproduction=False
+    )
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert "**Classification:** `question`\n" in body
+    assert "Priority" not in body
+
+
+def test_reproduction_shows_rerunnable_commands_and_key_output(env: Env) -> None:
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED)),
+        ],
+    )
+
+    assert "**Reproduction:** reproduced\n\nThe parser raises on the reporter's input." in body
+    assert (
+        "**Commands to rerun:**\n\n```console\n$ python -m pytest tests/test_parser.py\n"
+        "ValueError: bad token\n```\nexit code: `1`"
+    ) in body
+    assert details(body).endswith("I reproduced the error on the current default branch.")
+
+
+def test_platform_unavailable_from_the_reproduction_verdict(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.PLATFORM_UNAVAILABLE,
+        commands=(),
+        required_platform="windows",
+        static_findings="The path handling only differs on Windows.",
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert "**Reproduction:** not possible on the available platforms" in body
+    assert "**Required platform:** `windows`" in body
+    assert "**Static analysis:**\n\nThe path handling only differs on Windows." in body
+
+
+def test_platform_unavailable_from_audited_classification_evidence(env: Env) -> None:
+    verdict = classification_verdict(
+        static_findings="Checked the registry key lookup.",
+        code_refs=("src/registry.py:lookup", "src/paths.py:12"),
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict, audit=AuditStatus.PASSED))], repo=DESKTOP
+    )
+
+    assert "**Required platform:** `windows`, `macos`" in body
+    assert "**Static analysis:**\n\nChecked the registry key lookup." in body
+    assert "**Code references:** `src/registry.py:lookup`, `src/paths.py:12`" in body
+
+
+def test_needs_info_lists_what_to_add(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NEEDS_INFO, missing_info=("OS version", "sample file")
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert "**Information needed:**\n\n- OS version\n- sample file\n" in body
+
+
+def test_duplicate_points_at_the_original_and_the_fix(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=12, fixed_in="#40", needs_reproduction=False
+    )
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert "**Duplicate of:** #12\n\n**Fixed in:** #40\n" in body
+
+
+def test_already_fixed_points_at_the_fix(env: Env) -> None:
+    verdict = classification_verdict(fixed_in="abc1234", needs_reproduction=False)
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert "**Fixed in:** abc1234\n" in body
+    assert "Duplicate of" not in body
+
+
+# Languages ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("verdict_language", "profile_extra", "title", "classification"),
+    [
+        ("zh-CN", "", "### kibitzbot 分诊结果", "**分类:** `bug` · **优先级:** `p2`"),
+        ("en", "", "### kibitzbot triage", "**Classification:** `bug` · **Priority:** `p2`"),
+        ("ja", "", "### kibitzbot triage", "**Classification:** `bug` · **Priority:** `p2`"),
+        # The profile's language wins over the Verdict's, either way.
+        ("en", "reply_language: zh\n", "### kibitzbot 分诊结果", "**分类:**"),
+        ("zh-CN", "reply_language: en\n", "### kibitzbot triage", "**Classification:**"),
+    ],
+)
+def test_heading_language(
+    env: Env, verdict_language: str, profile_extra: str, title: str, classification: str
+) -> None:
+    verdict = classification_verdict(
+        needs_reproduction=False, reply_language=verdict_language, explanation="説明です。"
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict))], profile_extra=profile_extra
+    )
+
+    assert body.startswith(f"{title}\n\n{classification}")
+    assert body.rstrip().endswith("説明です。")
+
+
+# Sanitizing ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("explanation", "expected"),
+    [
+        # Only the Reporter may be @-mentioned.
+        (
+            f"Thanks @{REPORTER}, cc @someone and @example/team.",
+            f"Thanks @{REPORTER}, cc someone and example/team.",
+        ),
+        # Images go, Markdown or HTML.
+        ("Before ![screenshot](https://example.com/a.png) after", "Before  after"),
+        ('Before <img src="https://example.com/a.png" alt="x"> after', "Before  after"),
+        # Links outside the repository keep their text and lose the link.
+        ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
+        ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),
+        ("Read https://example.com/docs first.", "Read  first."),
+        ("Read www.example.com/docs first.", "Read  first."),
+        ("Read <https://example.com/docs> first.", "Read  first."),
+        ("[ref]: https://example.com/docs\nText.", "Text."),
+        ("See https://github.com/example/widgets-fork/issues/3 too.", "See  too."),
+        # References to other repositories become code, so GitHub links nothing.
+        ("Same as example/other#3.", "Same as `example/other#3`."),
+        # Links and references inside the repository stay.
+        (
+            "See [#3](https://github.com/example/widgets/issues/3) and example/widgets#4.",
+            "See [#3](https://github.com/example/widgets/issues/3) and example/widgets#4.",
+        ),
+        (
+            "See https://github.com/example/widgets/pull/5.",
+            "See https://github.com/example/widgets/pull/5.",
+        ),
+    ],
+)
+def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> None:
+    assert details(explained(env, explanation)) == expected
+
+
+def test_explanation_is_cut_at_2000_characters_by_default(env: Env) -> None:
+    text = details(explained(env, "x" * 3000))
+
+    assert len(text) == 2000
+    assert text == "x" * 1999 + "…"
+
+
+def test_explanation_limit_is_configurable(env: Env) -> None:
+    text = details(explained(env, "word " * 100, explanation_limit=50))
+
+    assert len(text) <= 50
+    assert text.endswith("…")

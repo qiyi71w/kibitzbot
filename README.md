@@ -4,12 +4,12 @@
 
 ## 状态
 
-开发中，尚无可部署的版本。目前已有项目骨架、模块之间的契约、agy 的 Harness adapter，以及以 Shadow mode 运行的服务主链路（webhook 接收、触发策略、运行队列、issue 状态机、Draft）；真实的运行环境和对目标仓库的写入还在实现。
+开发中，尚无可部署的版本。目前已有项目骨架、模块之间的契约、agy 的 Harness adapter，以及服务主链路（webhook 接收、触发策略、运行队列、issue 状态机、评论渲染、按写入阶段执行或转成 Draft 的 GitHub 写入）；真实的运行环境还在实现，所有项目目前都停在 Shadow mode。
 
 ## 文档
 
-- [架构](docs/architecture.md)：事件流、触发策略、运行队列和 issue 状态机
-- [运维](docs/operations.md)：配置、命令、Project profile 的核对、Shadow mode 与 Draft 评审
+- [架构](docs/architecture.md)：事件流、触发策略、运行队列、issue 状态机和写入链路
+- [运维](docs/operations.md)：配置、命令、Project profile 的核对、写入阶段与急停开关、Shadow mode 与 Draft 评审
 - [开发与测试](docs/development.md)：环境准备、fixture 测试、真实 Harness 测试、各种 fake 的用法
 - [术语表](GLOSSARY.md)
 - [设计决策（ADR）](docs/adr/)

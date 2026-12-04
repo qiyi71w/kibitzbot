@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
+
 DEFAULT_API_URL = "https://api.github.com"
 
 
@@ -60,6 +62,8 @@ class Config:
     port: int = 8787
     poll_seconds: float = 30.0
     """How often ``serve`` rechecks the queue when no webhook wakes it."""
+    explanation_limit: int = DEFAULT_EXPLANATION_LIMIT
+    """Characters of agent-written text kept per comment section."""
 
     @property
     def lock_file(self) -> Path:
@@ -85,6 +89,11 @@ def load_config(path: Path) -> Config:
     if "script" in runner_options:
         runner_options["script"] = file(runner, "script", "runner")
     port = _require(data, "port", int, "config") if "port" in data else 8787
+    explanation_limit = DEFAULT_EXPLANATION_LIMIT
+    if "explanation_limit" in data:
+        explanation_limit = _require(data, "explanation_limit", int, "config")
+        if explanation_limit < 1:
+            raise ConfigError("config: 'explanation_limit' must be at least 1")
     return Config(
         database=file(data, "database", "config"),
         profiles_dir=file(data, "profiles_dir", "config"),
@@ -103,6 +112,7 @@ def load_config(path: Path) -> Config:
         runner=RunnerConfig(kind=_require(runner, "kind", str, "runner"), options=runner_options),
         port=port,
         poll_seconds=float(data.get("poll_seconds", 30.0)),
+        explanation_limit=explanation_limit,
     )
 
 

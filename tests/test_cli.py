@@ -1,12 +1,10 @@
-"""Operator CLI: ``retry`` end to end over HTTP, ``status`` and ``drafts``."""
+"""Operator CLI: ``retry`` end to end over HTTP, ``status``, ``drafts`` and the config."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from conftest import APP_ID, SHADOW, TARGET, Env
+from conftest import SHADOW, TARGET, Env, write_config
 from kibitzbot.cli import main
 from kibitzbot.config import load_config
 from kibitzbot.service import run_lock
@@ -29,42 +27,10 @@ SCRIPT = """\
 """
 
 
-def write_config(env: Env, api_url: str) -> Path:
-    key = env.tmp / "app.pem"
-    key.write_text(env.private_key)
-    secret = env.tmp / "webhook-secret"
-    secret.write_text("synthetic-webhook-secret\n")
-    script = env.tmp / "script.yaml"
-    script.write_text(SCRIPT)
-    config = env.tmp / "kibitz.toml"
-    config.write_text(
-        f"""\
-database = "state/kibitz.db"
-profiles_dir = "profiles"
-clone_pool = "clones"
-
-[github]
-app_id = {APP_ID}
-private_key_file = "app.pem"
-webhook_secret_file = "webhook-secret"
-api_url = "{api_url}"
-
-[shadow]
-repo = "{SHADOW}"
-operator = "operator"
-
-[runner]
-kind = "fake"
-script = "script.yaml"
-"""
-    )
-    return config
-
-
 def test_retry_runs_the_issue_and_drafts_it(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
     env.github.add_issue(TARGET, 21, title="How to configure?", body="b", author="reporter")
     with serve_http(env.github) as url:
-        config = write_config(env, url)
+        config = write_config(env, url, script=SCRIPT)
         code = main(["--config", str(config), "retry", f"{TARGET}#21"])
 
     assert code == 0
@@ -89,7 +55,7 @@ def test_retry_leaves_the_run_to_the_process_holding_the_queue(
 ) -> None:
     env.github.add_issue(TARGET, 22, title="t", body="b", author="reporter")
     with serve_http(env.github) as url:
-        config = write_config(env, url)
+        config = write_config(env, url, script=SCRIPT)
         with run_lock(load_config(config).lock_file, wait=False):
             code = main(["--config", str(config), "retry", f"{TARGET}#22"])
 
@@ -104,8 +70,18 @@ def test_retry_refuses_a_repository_without_profile(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with serve_http(env.github) as url:
-        config = write_config(env, url)
+        config = write_config(env, url, script=SCRIPT)
         code = main(["--config", str(config), "retry", "example/other#1"])
 
     assert code == 1
     assert "no profile" in capsys.readouterr().err
+
+
+def test_explanation_limit_comes_from_the_config(env: Env) -> None:
+    env.github.add_issue(TARGET, 23, title="How to configure?", body="b", author="reporter")
+    with serve_http(env.github) as url:
+        config = write_config(env, url, script=SCRIPT, extra="explanation_limit = 40\n")
+        assert main(["--config", str(config), "retry", f"{TARGET}#23"]) == 0
+
+    [draft] = env.drafts().values()
+    assert "**Details:**\n\nThe parser options are described in the…\n" in draft["body"]

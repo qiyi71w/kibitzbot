@@ -19,6 +19,10 @@
 | `src/kibitzbot/trigger.py` | 触发策略（纯函数） |
 | `src/kibitzbot/workflow.py`、`workflow_state.py` | issue 状态机与分诊工作流 |
 | `src/kibitzbot/drafts.py` | 写操作与 Draft 的格式和发布 |
+| `src/kibitzbot/writes.py` | 写入链路：标签核对、写入阶段闸门、秘密扫描、执行写操作、转成 Draft |
+| `src/kibitzbot/render.py` | 评论模板与清洗 |
+| `src/kibitzbot/secret_scan.py` | 写前秘密扫描 |
+| `src/kibitzbot/alerts.py` | 告警接口与记录用的实现 |
 | `src/kibitzbot/github.py` | 以 App 身份调用 GitHub REST API |
 | `src/kibitzbot/profiles.py` | Project profile 的 YAML 加载与校验 |
 | `src/kibitzbot/store.py` | SQLite 状态存储 |
@@ -73,7 +77,9 @@ runner = FakePhaseRunner(
 
 服务层（webhook、触发、队列、状态机、Draft）的测试从公开入口驱动：签名过的 webhook、`kibitz retry`、fake GitHub 和工作流 fake runner，断言 issue 状态、Draft 和发往 GitHub 的写请求。共用的搭建在 `tests/conftest.py`：`Env.start(script)` 在同一个 SQLite 文件上新建一套服务对象，再调用一次就相当于进程重启。
 
-- **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。
+- **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。它支持 bot 用到的写操作：建 issue、评论、加 reaction、加标签、关闭 issue（`PATCH`，带 `state_reason`）；和真实 GitHub 一样，加一个仓库里没有的标签会新建这个标签，所以测试能看出 bot 是否新建了标签。`labels_of`、`reactions_of`、`comments_of` 读出 issue 上的结果。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。
+- **告警**：`kibitzbot.alerts.RecordingAlerter` 把告警记在 `alerts` 里，测试通过 `Env.alerter` 断言告警内容。
+- **写入阶段**：`Env.set_profile(stage=...)` 改写测试 profile 的写入阶段，下一次 `Env.start` 生效；运行时覆盖用 `kibitz project stage` 设置，`conftest.write_config` 生成 CLI 用的配置。
 - **webhook 构造**（`kibitzbot.testing.webhooks`）生成带签名的 delivery 和常用事件的 payload。
 - **runner 脚本**（`kibitzbot.testing.runner_script`）从 YAML 读出工作流 fake runner 的脚本，供 `[runner] kind = "fake"` 的 `serve` 和 `retry` 使用。
 

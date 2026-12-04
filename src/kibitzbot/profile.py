@@ -39,6 +39,18 @@ class WriteStage(StrEnum):
 
 _STAGE_ORDER = tuple(WriteStage)
 
+
+def effective_stage(profile_stage: WriteStage, override: WriteStage | None) -> WriteStage:
+    """The stage writes run at: the lower of the profile's stage and the runtime override.
+
+    The override (``kibitz project stage``) can only lower the stage; an override above
+    the profile's stage leaves the profile's stage in effect.
+    """
+    if override is None:
+        return profile_stage
+    return min(profile_stage, override, key=lambda stage: stage.rank)
+
+
 NEEDS_INFO = "needs-info"
 """Label-map key for the needs-info state, next to the eight Classification primaries."""
 

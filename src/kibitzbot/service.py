@@ -24,11 +24,13 @@ from typing import Any
 
 import httpx
 
+from kibitzbot.alerts import Alerter, RecordingAlerter
 from kibitzbot.config import Config
 from kibitzbot.drafts import DraftPublisher, parse_review
 from kibitzbot.github import GitHubApp, GitHubError
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.profiles import load_profiles, missing_labels
+from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.runner import PhaseRunner
 from kibitzbot.store import JobKind, Lane, ReviewDecision, Store
 from kibitzbot.trigger import (
@@ -42,6 +44,7 @@ from kibitzbot.trigger import (
 )
 from kibitzbot.workflow import TriageWorkflow
 from kibitzbot.workflow_state import ACTIVE_STATES, IssueState
+from kibitzbot.writes import WritePublisher
 
 log = logging.getLogger(__name__)
 
@@ -182,6 +185,8 @@ class Orchestrator:
         app_slug: str,
         clone_pool: Path,
         clock: Clock = utc_now,
+        alerter: Alerter | None = None,
+        explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
     ) -> None:
         self.store = store
         self._github = github
@@ -191,8 +196,12 @@ class Orchestrator:
         self._bot_login = f"{app_slug}[bot]"
         self._mention = f"@{app_slug}"
         self._clock = clock
+        self.alerter = alerter or RecordingAlerter()
+        self._writes = WritePublisher(
+            store, github, DraftPublisher(github, shadow_repo), self.alerter, clock
+        )
         self._workflow = TriageWorkflow(
-            store, github, runner, DraftPublisher(github, shadow_repo), clone_pool, clock
+            store, github, runner, self._writes, clone_pool, clock, explanation_limit
         )
 
     # Entry points ---------------------------------------------------------------------
@@ -334,6 +343,7 @@ class Orchestrator:
     ) -> str:
         repo = profile.repo
         now = self._clock()
+        job_id = None
         with self.store.transaction():
             record = self.store.get_issue(repo, number)
             counters = RateCounters(
@@ -346,18 +356,27 @@ class Orchestrator:
                     counters=counters,
                     profile=profile,
                     mention=self._mention,
+                    closed_by_bot=record is not None
+                    and not record.no_close
+                    and self.store.bot_closed(repo, number),
                 )
             )
+            if decision.marks_no_close:
+                self.store.set_no_close(repo, number)
+                self.store.reset_session(repo, number)
             if decision.action is Action.SKIP:
                 self.store.set_state(repo, number, IssueState.SKIPPED, now)
             elif decision.action is Action.TRIAGE:
                 self.store.set_state(repo, number, IssueState.QUEUED, now)
-                self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, repo, number, delivery, now)
+                job_id = self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, repo, number, delivery, now)
                 if decision.counts_toward_limit:
                     self.store.log_trigger(repo, event.actor, now, accepted=True)
             elif decision.action is Action.THROTTLED:
                 self.store.log_trigger(repo, event.actor, now, accepted=False)
-            return self._finish(delivery, f"{decision.action.value}: {decision.reason}")
+            outcome = self._finish(delivery, f"{decision.action.value}: {decision.reason}")
+        if job_id is not None:
+            self._writes.acknowledge(job_id, profile, number)
+        return outcome
 
     # Queue ----------------------------------------------------------------------------
 
@@ -434,6 +453,7 @@ def build_orchestrator(
         app_slug=config.github.app_slug,
         clone_pool=config.clone_pool,
         clock=clock,
+        explanation_limit=config.explanation_limit,
     )
 
 

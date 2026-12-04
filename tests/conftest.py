@@ -14,8 +14,10 @@ from typing import Any
 
 import pytest
 
+from kibitzbot.alerts import RecordingAlerter
 from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
+from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.runner import PhaseOutcome, PhaseRunner
 from kibitzbot.service import Orchestrator, ProjectRegistry, WebhookReceiver
 from kibitzbot.store import Store
@@ -46,11 +48,44 @@ label_map:
 """
 
 
-def profile_yaml(repo: str, platforms: str = "[linux]", extra: str = "") -> str:
+def profile_yaml(
+    repo: str, platforms: str = "[linux]", extra: str = "", *, stage: str = "shadow"
+) -> str:
     return (
         f"repo: {repo}\nexec_image: python:3.12-slim\nreproduction_platforms: {platforms}\n"
-        f"write_stage: shadow\n{LABEL_MAP}{extra}"
+        f"write_stage: {stage}\n{LABEL_MAP}{extra}"
     )
+
+
+def write_config(env: Env, api_url: str, *, script: str = "[]\n", extra: str = "") -> Path:
+    """A ``kibitz.toml`` for the CLI over ``env``'s database and profiles; ``extra`` adds
+    top-level settings and ``script`` is the fake runner's script."""
+    (env.tmp / "app.pem").write_text(env.private_key)
+    (env.tmp / "webhook-secret").write_text(SECRET.decode() + "\n")
+    (env.tmp / "script.yaml").write_text(script)
+    config = env.tmp / "kibitz.toml"
+    config.write_text(
+        f"""\
+database = "state/kibitz.db"
+profiles_dir = "profiles"
+clone_pool = "clones"
+{extra}
+[github]
+app_id = {APP_ID}
+private_key_file = "app.pem"
+webhook_secret_file = "webhook-secret"
+api_url = "{api_url}"
+
+[shadow]
+repo = "{SHADOW}"
+operator = "{OPERATOR}"
+
+[runner]
+kind = "fake"
+script = "script.yaml"
+"""
+    )
+    return config
 
 
 @pytest.fixture(scope="session")
@@ -76,6 +111,8 @@ class Env:
     private_key: str
     clock: Clock = field(default_factory=Clock)
     runner: FakePhaseRunner = field(default_factory=lambda: FakePhaseRunner([]))
+    alerter: RecordingAlerter = field(default_factory=RecordingAlerter)
+    """Shared by every service ``start`` builds, so alerts survive a restart."""
     orchestrator: Orchestrator | None = None
     receiver: WebhookReceiver | None = None
 
@@ -92,6 +129,7 @@ class Env:
         script: Iterable[tuple[Phase, PhaseOutcome]] = (),
         *,
         runner: PhaseRunner | None = None,
+        explanation_limit: int = DEFAULT_EXPLANATION_LIMIT,
     ) -> Orchestrator:
         """A fresh service over the same database, its runner replaying ``script``."""
         store = Store(self.db)
@@ -113,9 +151,17 @@ class Env:
             app_slug="kibitzbot",
             clone_pool=self.tmp / "clones",
             clock=self.clock,
+            alerter=self.alerter,
+            explanation_limit=explanation_limit,
         )
         self.receiver = WebhookReceiver(store, SECRET, self.clock, lambda: None)
         return self.orchestrator
+
+    def set_profile(self, *, stage: str, extra: str = "", repo: str = TARGET) -> None:
+        """Rewrite the target's profile; takes effect at the next ``start``."""
+        path = self.profiles / ("widgets.yaml" if repo == TARGET else "desktop.yaml")
+        platforms = "[linux]" if repo == TARGET else "[windows, macos]"
+        path.write_text(profile_yaml(repo, platforms, extra, stage=stage))
 
     @property
     def store(self) -> Store:

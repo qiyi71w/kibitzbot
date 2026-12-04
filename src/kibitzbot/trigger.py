@@ -4,9 +4,10 @@
 actors' author associations, the rate counters and the profile. It performs no I/O; the
 caller gathers the inputs, applies the ``Decision`` and records rate-limited triggers.
 
-Rules implemented here cover new issues and the Maintainer @-mention on a skipped issue.
-Comment and edit rules (merge window, per-issue daily limit, multi-author batches) and the
-Quota reserve gate extend this same function with further inputs.
+Rules implemented here cover new issues, the Maintainer @-mention on a skipped issue and
+the reopen of an issue kibitzbot closed. Comment and edit rules (merge window, per-issue
+daily limit, multi-author batches) and the Quota reserve gate extend this same function
+with further inputs.
 """
 
 from __future__ import annotations
@@ -71,6 +72,9 @@ class TriggerInput:
     profile: ProjectProfile
     mention: str
     """How the bot is @-mentioned, e.g. ``@kibitzbot``."""
+    closed_by_bot: bool = False
+    """The issue's latest close was kibitzbot's: it executed a close and the issue is not yet
+    marked never-close (after the mark, kibitzbot never closes it again)."""
 
 
 class Action(StrEnum):
@@ -88,6 +92,9 @@ class Decision:
     reason: str
     counts_toward_limit: bool = False
     """The trigger counts against the actor's rolling limit (non-Maintainer actors)."""
+    marks_no_close: bool = False
+    """Mark the issue never-close, permanently: an issue kibitzbot closed was reopened. The
+    triage it starts begins from scratch, in a new session."""
 
 
 def decide(inp: TriggerInput) -> Decision:
@@ -105,6 +112,12 @@ def decide(inp: TriggerInput) -> Decision:
         if is_maintainer(event.actor_association) and not inp.profile.triage_maintainer_issues:
             return Decision(Action.SKIP, "opened by a Maintainer")
         return _rate_limited(inp, Decision(Action.TRIAGE, "new issue"))
+
+    if event.kind is EventKind.ISSUE_REOPENED:
+        if not inp.closed_by_bot:
+            return Decision(Action.IGNORE, "reopened; kibitzbot did not close it")
+        # Not rate limited: the never-close mark it sets means this happens once per issue.
+        return Decision(Action.TRIAGE, "reopened after kibitzbot closed it", marks_no_close=True)
 
     if event.kind is EventKind.COMMENT_CREATED and _is_skipped(inp):
         if is_maintainer(event.actor_association) and _mentions(event.body, inp.mention):

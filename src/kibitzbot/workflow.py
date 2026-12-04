@@ -14,10 +14,14 @@ New issue lifecycle::
                                             +-> needs-info
     any phase failure -> failed, or back to queued for auth_failed / quota_exhausted
 
+An issue marked never-close (reopened after kibitzbot closed it) is never closed again: a
+duplicate Verdict on it ends ``reported`` and its close is refused.
+
 Each phase's Verdict is stored as it completes, so a job that is re-queued or interrupted
 by a restart resumes at the first phase without a Verdict, continuing the issue's stored
-conversation. Writes are planned during the run and published only when the job ends
-without failure; a failed job produces no write and no Draft.
+conversation. Writes are planned during the run (the comment already rendered) and handed
+to ``WritePublisher`` only when the job ends without failure; a failed job produces no
+write and no Draft. A secret-scan finding at that point fails the job as well.
 """
 
 from __future__ import annotations
@@ -32,11 +36,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from kibitzbot.context import RunContext
-from kibitzbot.drafts import DraftPublisher, PhaseRecord, WriteKind, WriteOp, render_draft
+from kibitzbot.drafts import PhaseRecord, WriteKind, WriteOp
 from kibitzbot.github import GitHubApp
 from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, ProjectProfile
+from kibitzbot.render import CommentStyle, render_comment, reply_language
 from kibitzbot.runner import PhaseRunner, SessionRef
 from kibitzbot.store import Job, RunRow, Store
 from kibitzbot.verdict import (
@@ -51,6 +56,7 @@ from kibitzbot.verdict import (
     validation_errors,
 )
 from kibitzbot.workflow_state import IssueState
+from kibitzbot.writes import EYES, WritePublisher
 
 
 class Disposition(StrEnum):
@@ -94,16 +100,18 @@ class TriageWorkflow:
         store: Store,
         github: GitHubApp,
         runner: PhaseRunner,
-        publisher: DraftPublisher,
+        writes: WritePublisher,
         clone_pool: Path,
         clock: Callable[[], datetime],
+        explanation_limit: int,
     ) -> None:
         self._store = store
         self._github = github
         self._runner = runner
-        self._publisher = publisher
+        self._writes = writes
         self._clone_pool = clone_pool
         self._clock = clock
+        self._explanation_limit = explanation_limit
 
     def run(self, job: Job, profile: ProjectProfile) -> JobOutcome:
         snapshot = self._github.issue(job.repo, job.number)
@@ -120,7 +128,7 @@ class TriageWorkflow:
         )
         done = self._store.completed_runs(job.id)
         records: list[PhaseRecord] = []
-        writes = [WriteOp(WriteKind.REACTION, {"content": "eyes"})]
+        writes = [WriteOp(WriteKind.REACTION, {"content": EYES})]
 
         step = self._phase(job, ctx, issue, Phase.CLASSIFICATION, profile, done)
         if isinstance(step, _Stopped):
@@ -163,14 +171,27 @@ class TriageWorkflow:
             final = IssueState.REPORTED
             comment = {**report, "kind": "classification"}
 
+        record = self._store.get_issue(job.repo, job.number)
+        if final is IssueState.CLOSED_DUPLICATE and record is not None and record.no_close:
+            final = IssueState.REPORTED
+        style = CommentStyle(
+            language=reply_language(profile.reply_language, classification.reply_language),
+            reporter=issue.author,
+            repo=job.repo,
+            explanation_limit=self._explanation_limit,
+        )
         mapped = [label for label in labels if label is not None]
         if mapped:
             writes.append(WriteOp(WriteKind.LABELS, {"labels": mapped}))
-        writes.append(WriteOp(WriteKind.COMMENT, comment))
-        if final is IssueState.CLOSED_DUPLICATE:
+        writes.append(
+            WriteOp(
+                WriteKind.COMMENT,
+                {"kind": comment["kind"], "body": render_comment(comment, style)},
+            )
+        )
+        if classification.primary is Primary.DUPLICATE and classification.duplicate_of > 0:
             writes.append(WriteOp(WriteKind.CLOSE, {"state_reason": "duplicate"}))
-        self._publish(job, issue, final, records, writes)
-        return JobOutcome(False, final.value)
+        return self._publish(job, profile, issue, final, records, writes)
 
     def _phase(
         self,
@@ -248,29 +269,28 @@ class TriageWorkflow:
     def _publish(
         self,
         job: Job,
+        profile: ProjectProfile,
         issue: Issue,
         final: IssueState,
         records: list[PhaseRecord],
         writes: list[WriteOp],
-    ) -> None:
-        existing = self._store.draft_for(job.repo, job.number)
-        body = render_draft(
-            job.repo,
-            job.number,
+    ) -> JobOutcome:
+        result = self._writes.publish(
+            job,
+            profile,
             issue.title,
             f"triage run (job {job.id})",
             final.value,
             records,
             writes,
         )
-        shadow, comment_id = self._publisher.post(existing, job.repo, job.number, body)
+        if result.blocked is not None:
+            return self._fail(job, result.blocked)
         now = self._clock()
         with self._store.transaction():
-            self._store.record_draft_post(
-                job, shadow, comment_id, [(op.kind.value, op.payload) for op in writes], now
-            )
             self._store.set_state(job.repo, job.number, final, now)
             self._store.finish_job(job.id, final.value, now)
+        return JobOutcome(False, final.value)
 
 
 def _record(phase: Phase, step: _Done) -> PhaseRecord:
@@ -281,6 +301,7 @@ def _report_base(classification: ClassificationVerdict) -> dict[str, Any]:
     return {
         "primary": classification.primary.value,
         "priority": classification.priority.value,
+        "fixed_in": classification.fixed_in,
         "reply_language": classification.reply_language,
         "explanation": classification.explanation,
     }

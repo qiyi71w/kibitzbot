@@ -1,13 +1,15 @@
 """Write operations and their Shadow mode form: Drafts in the private shadow repository.
 
-A run plans its GitHub writes as ``WriteOp`` values. Every write currently goes to a Draft:
-one Draft issue per target issue in the shadow repository, with each later run appended
-as a comment. A write-stage gate and the pre-write secret scan sit in front of
-``DraftPublisher.publish`` and decide which operations execute directly instead.
+A run plans its GitHub writes as ``WriteOp`` values. ``kibitzbot.writes.WritePublisher``
+runs them through the write-stage gate and the pre-write secret scan: operations above the
+project's effective write stage are not executed but drafted. Drafts go to one Draft
+issue per target issue in the shadow repository, with each later run appended as a
+comment.
 
 Draft text never creates a link, mention or cross-reference: the original issue is cited
 as plain text inside a code span, and everything that came from the issue thread or a
-Verdict is inside a fenced code block, where GitHub renders no references.
+Verdict, including the rendered comment, is inside a fenced code block, where GitHub
+renders no references.
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ class WriteOp:
     kind: WriteKind
     payload: dict[str, Any]
     """``reaction``: ``content``; ``labels``: ``labels``; ``close``: ``state_reason``;
-    ``comment``: the report content the comment template renders (``kind`` plus fields)."""
+    ``comment``: ``kind`` (the report kind) and ``body`` (the rendered comment)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +78,13 @@ def render_draft(
     outcome: str,
     phases: Sequence[PhaseRecord],
     writes: Sequence[WriteOp],
+    *,
+    stage: WriteStage = WriteStage.SHADOW,
+    executed: Sequence[WriteOp] = (),
+    refused: Sequence[tuple[WriteOp, str]] = (),
 ) -> str:
+    """A Draft post: ``writes`` are the drafted operations; ``executed`` were carried out
+    directly at ``stage``; ``refused`` were blocked for the given reason."""
     lines = [
         f"**kibitzbot Draft** · {run_label}",
         "",
@@ -88,15 +96,23 @@ def render_draft(
         "",
         f"Workflow result: {code_span(outcome)}",
         "",
+        f"Effective write stage: {code_span(stage)}",
+        "",
         "### Pending writes",
         "",
     ]
     for index, op in enumerate(writes, 1):
-        stage = f"(stage {code_span(op.kind.required_stage)})"
-        lines.append(f"{index}. {_describe(op)} {stage}")
+        stage_note = f"(stage {code_span(op.kind.required_stage)})"
+        lines.append(f"{index}. {_describe(op)} {stage_note}")
         if op.kind is WriteKind.COMMENT:
             lines[-1] += ":"
-            lines += ["", fenced(json.dumps(op.payload, ensure_ascii=False, indent=2), "json")]
+            lines += ["", fenced(op.payload["body"].rstrip("\n"), "markdown")]
+    if executed:
+        lines += ["", "### Executed writes", ""]
+        lines += [f"- {_describe(op)}" for op in executed]
+    if refused:
+        lines += ["", "### Refused writes", ""]
+        lines += [f"- {_describe(op)}: {reason}" for op, reason in refused]
     lines += ["", "### Verdicts", ""]
     for record in phases:
         audit = record.audit.value if record.audit else "not_applicable"

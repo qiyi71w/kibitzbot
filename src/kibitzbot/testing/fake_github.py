@@ -61,6 +61,8 @@ class FakeRepo:
     head_sha: str
     issues: dict[int, dict[str, Any]] = field(default_factory=dict)
     comments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    reactions: dict[int, list[str]] = field(default_factory=dict)
+    """Reaction contents per issue, as added by the App."""
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,7 @@ class FakeGitHub:
             "user": {"login": author, "type": "User"},
             "author_association": association,
             "created_at": "2026-11-30T08:00:00Z",
+            "labels": [],
         }
         self.repos[repo.casefold()].issues[number] = issue
         self.repos[repo.casefold()].comments.setdefault(number, [])
@@ -140,6 +143,12 @@ class FakeGitHub:
 
     def issues_of(self, repo: str) -> dict[int, dict[str, Any]]:
         return self.repos[repo.casefold()].issues
+
+    def labels_of(self, repo: str, number: int) -> list[str]:
+        return [label["name"] for label in self.repos[repo.casefold()].issues[number]["labels"]]
+
+    def reactions_of(self, repo: str, number: int) -> list[str]:
+        return self.repos[repo.casefold()].reactions.get(number, [])
 
     def comments_of(self, repo: str, number: int) -> list[dict[str, Any]]:
         return self.repos[repo.casefold()].comments[number]
@@ -207,15 +216,40 @@ class FakeGitHub:
                 "user": {"login": "kibitzbot[bot]", "type": "Bot"},
                 "author_association": "NONE",
                 "created_at": "2026-12-01T00:00:00Z",
+                "labels": [],
             }
             repo.issues[number] = issue
             repo.comments[number] = []
             return httpx.Response(201, json=issue)
         if m := re.fullmatch(r"/issues/(\d+)", rest):
             issue = repo.issues.get(int(m.group(1)))
-            if method == "GET" and issue is not None:
+            if issue is None:
+                return _status(404)
+            if method == "GET":
+                return httpx.Response(200, json=issue)
+            if method == "PATCH" and body is not None:
+                issue.update({k: body[k] for k in ("state", "state_reason") if k in body})
                 return httpx.Response(200, json=issue)
             return _status(404)
+        if m := re.fullmatch(r"/issues/(\d+)/reactions", rest):
+            number = int(m.group(1))
+            if method != "POST" or body is None or number not in repo.issues:
+                return _status(404)
+            existing = body["content"] in repo.reactions.setdefault(number, [])
+            if not existing:
+                repo.reactions[number].append(body["content"])
+            return httpx.Response(200 if existing else 201, json={"content": body["content"]})
+        if m := re.fullmatch(r"/issues/(\d+)/labels", rest):
+            issue = repo.issues.get(int(m.group(1)))
+            if method != "POST" or body is None or issue is None:
+                return _status(404)
+            # Like GitHub, adding a label the repository lacks creates that label.
+            for name in body["labels"]:
+                if name.casefold() not in {label.casefold() for label in repo.labels}:
+                    repo.labels.append(name)
+                if name.casefold() not in {la["name"].casefold() for la in issue["labels"]}:
+                    issue["labels"].append({"name": name})
+            return httpx.Response(200, json=issue["labels"])
         if m := re.fullmatch(r"/issues/(\d+)/comments", rest):
             number = int(m.group(1))
             if number not in repo.issues:

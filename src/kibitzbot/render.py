@@ -1,0 +1,267 @@
+"""Issue comment rendering: a fixed template skeleton plus the agent's explanation.
+
+``render_comment`` turns a report (the structured content of one comment) into Markdown.
+The skeleton headings come in Chinese and English; any other language gets the English
+headings. Agent-written text is cleaned by ``sanitize`` before it is placed in the
+comment: it may @-mention only the Reporter, carries no images, links only within the
+target repository, and is cut to the configured length.
+
+Report keys (all optional except where a kind needs them):
+
+- ``kind``: ``classification``, ``duplicate``, ``reproduction``, ``platform_unavailable``
+  or ``needs_info``; any other kind renders only the generic parts.
+- ``primary``, ``priority``: the Classification; the priority is shown for bugs.
+- ``duplicate_of`` (issue number, ``0`` = none), ``fixed_in``: what the issue duplicates
+  or what already fixed it.
+- ``reproduction``: ``outcome``, ``audit``, ``summary``, ``commands``
+  (``command``/``exit_code``/``output_excerpt``).
+- ``platform_unavailable``: ``required_platforms``, ``static_findings``, ``code_refs``.
+- ``needs_info``: ``missing_info``.
+- ``explanation``, ``reproduction_explanation``: the agent's paragraphs for the Reporter.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from kibitzbot.drafts import code_span, fenced
+
+DEFAULT_EXPLANATION_LIMIT = 2000
+"""Characters of agent-written text kept per comment section."""
+
+
+@dataclass(frozen=True, slots=True)
+class CommentStyle:
+    language: str
+    """Reply language; pick it with ``reply_language``."""
+    reporter: str
+    """Login of the Reporter, the only account the comment may @-mention."""
+    repo: str
+    """Target repository (``owner/name``); links may only point into it."""
+    explanation_limit: int = DEFAULT_EXPLANATION_LIMIT
+
+
+def reply_language(profile_language: str | None, source_language: str) -> str:
+    """The comment language: the profile's forced language, else ``source_language``.
+
+    ``source_language`` is the Classification Verdict's ``reply_language`` for a triage
+    comment, or the language of the latest human comment for a Follow-up reply.
+    """
+    return profile_language or source_language
+
+
+@dataclass(frozen=True, slots=True)
+class _Headings:
+    title: str
+    classification: str
+    priority: str
+    duplicate_of: str
+    fixed_in: str
+    reproduction: str
+    reproduced: str
+    not_reproduced: str
+    unconfirmed: str
+    commands: str
+    exit_code: str
+    platform_unavailable: str
+    required_platform: str
+    static_findings: str
+    code_refs: str
+    missing_info: str
+    details: str
+
+
+_ENGLISH = _Headings(
+    title="kibitzbot triage",
+    classification="Classification",
+    priority="Priority",
+    duplicate_of="Duplicate of",
+    fixed_in="Fixed in",
+    reproduction="Reproduction",
+    reproduced="reproduced",
+    not_reproduced="not reproduced",
+    unconfirmed="The execution record did not confirm the claimed reproduction.",
+    commands="Commands to rerun",
+    exit_code="exit code",
+    platform_unavailable="not possible on the available platforms",
+    required_platform="Required platform",
+    static_findings="Static analysis",
+    code_refs="Code references",
+    missing_info="Information needed",
+    details="Details",
+)
+
+_CHINESE = _Headings(
+    title="kibitzbot 分诊结果",
+    classification="分类",
+    priority="优先级",
+    duplicate_of="重复于",
+    fixed_in="已修复于",
+    reproduction="复现",
+    reproduced="已复现",
+    not_reproduced="未复现",
+    unconfirmed="执行记录未能证实所述的复现结果。",
+    commands="可重跑的命令",
+    exit_code="退出码",
+    platform_unavailable="当前平台无法复现",
+    required_platform="所需平台",
+    static_findings="静态检查",
+    code_refs="相关代码",
+    missing_info="需要补充的信息",
+    details="说明",
+)
+
+_CHINESE_NAMES = ("chinese", "中文", "汉语", "漢語", "简体", "繁體", "繁体")
+
+
+def _headings(language: str) -> _Headings:
+    name = language.strip().casefold()
+    if name.startswith("zh") or any(n in name for n in _CHINESE_NAMES):
+        return _CHINESE
+    return _ENGLISH
+
+
+# Sanitizing ---------------------------------------------------------------------------
+
+_MD_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HTML_IMAGE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_HTML_LINK = re.compile(r"<a\b[^>]*?href\s*=\s*[\"']?([^\"'\s>]*)[^>]*>(.*?)</a\s*>", re.I | re.S)
+_MD_LINK = re.compile(r"\[([^\]]*)\]\(\s*<?([^)\s>]*)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+_LINK_DEFINITION = re.compile(r"^[ \t]*\[[^\]]+\]:[ \t]*<?(\S*?)>?(?:[ \t].*)?$", re.MULTILINE)
+_AUTOLINK = re.compile(r"<((?:https?://|www\.)[^>\s]*)>", re.IGNORECASE)
+_BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.IGNORECASE)
+_MENTION = re.compile(r"(?<![\w@`])@([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)?)")
+_CROSS_REFERENCE = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#(\d+)")
+_URL_HOST = re.compile(r"^(?:https?://)?(?:www\.)?", re.IGNORECASE)
+
+
+def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
+    """Agent-written ``text`` made safe to post on ``repo``.
+
+    Drops images; keeps the text of links pointing outside ``repo`` and drops the link;
+    removes ``@`` from every mention except the Reporter's; turns references to other
+    repositories (``owner/name#12``) into code; then cuts to ``limit`` characters.
+    """
+
+    def keep(url: str) -> bool:
+        return _in_repo(url, repo)
+
+    text = _MD_IMAGE.sub("", text)
+    text = _HTML_IMAGE.sub("", text)
+    text = _HTML_LINK.sub(lambda m: m.group(0) if keep(m.group(1)) else m.group(2), text)
+    text = _MD_LINK.sub(lambda m: m.group(0) if keep(m.group(2)) else m.group(1), text)
+    text = _LINK_DEFINITION.sub(lambda m: m.group(0) if keep(m.group(1)) else "", text)
+    text = _AUTOLINK.sub(lambda m: m.group(0) if keep(m.group(1)) else "", text)
+    text = _BARE_URL.sub(lambda m: m.group(0) if keep(m.group(0)) else "", text)
+    text = _MENTION.sub(
+        lambda m: m.group(0) if m.group(1).casefold() == reporter.casefold() else m.group(1),
+        text,
+    )
+    text = _CROSS_REFERENCE.sub(
+        lambda m: m.group(0) if m.group(1).casefold() == repo.casefold() else code_span(m[0]),
+        text,
+    )
+    return _truncate(text.strip(), limit)
+
+
+def _in_repo(url: str, repo: str) -> bool:
+    """Whether ``url`` is an absolute GitHub URL inside ``repo``."""
+    if not re.match(r"(?:https?://|www\.)", url, re.IGNORECASE):
+        return False
+    rest = _URL_HOST.sub("", url).casefold()
+    base = f"github.com/{repo.casefold()}"
+    return rest == base or (rest.startswith(base) and rest[len(base)] in "/#?")
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+# Rendering ----------------------------------------------------------------------------
+
+
+def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
+    """The issue comment for ``report``: skeleton first, the explanation last."""
+    h = _headings(style.language)
+
+    def clean(text: str) -> str:
+        return sanitize(
+            text, reporter=style.reporter, repo=style.repo, limit=style.explanation_limit
+        )
+
+    def line(text: str) -> str:
+        return " ".join(clean(text).split())
+
+    lines = [f"### {h.title}", ""]
+    primary = report.get("primary")
+    if primary:
+        heading = f"**{h.classification}:** {code_span(primary)}"
+        if primary == "bug" and report.get("priority"):
+            heading += f" · **{h.priority}:** {code_span(report['priority'])}"
+        lines += [heading, ""]
+    if report.get("duplicate_of"):
+        lines += [f"**{h.duplicate_of}:** #{int(report['duplicate_of'])}", ""]
+    if report.get("fixed_in"):
+        lines += [f"**{h.fixed_in}:** {line(report['fixed_in'])}", ""]
+    sections: Mapping[str, Callable[[], list[str]]] = {
+        "reproduction": lambda: _reproduction(report, h, clean, style.explanation_limit),
+        "platform_unavailable": lambda: _platform_unavailable(report, h, clean, line),
+    }
+    if report.get("kind") in sections:
+        lines += sections[report["kind"]]()
+    missing = [line(item) for item in report.get("missing_info") or ()]
+    if missing := [item for item in missing if item]:
+        lines += [f"**{h.missing_info}:**", "", *(f"- {item}" for item in missing), ""]
+    paragraphs = [report.get("explanation") or "", report.get("reproduction_explanation") or ""]
+    explanation = clean("\n\n".join(p.strip() for p in paragraphs if p.strip()))
+    if explanation:
+        lines += [f"**{h.details}:**", "", explanation, ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _reproduction(
+    report: Mapping[str, Any], h: _Headings, clean: Callable[[str], str], limit: int
+) -> list[str]:
+    reproduced = report.get("outcome") == "reproduced"
+    lines = [f"**{h.reproduction}:** {h.reproduced if reproduced else h.not_reproduced}", ""]
+    if report.get("summary") and (summary := clean(report["summary"])):
+        lines += [summary, ""]
+    if report.get("audit") == "failed":
+        return [*lines, h.unconfirmed, ""]
+    commands = report.get("commands") or []
+    if commands:
+        lines += [f"**{h.commands}:**", ""]
+    for command in commands:
+        output = _truncate(command["output_excerpt"].rstrip(), limit)
+        lines += [
+            fenced(f"$ {command['command']}\n{output}".rstrip(), "console"),
+            f"{h.exit_code}: {code_span(str(command['exit_code']))}",
+            "",
+        ]
+    return lines
+
+
+def _platform_unavailable(
+    report: Mapping[str, Any],
+    h: _Headings,
+    clean: Callable[[str], str],
+    line: Callable[[str], str],
+) -> list[str]:
+    platforms = ", ".join(code_span(line(p)) for p in report.get("required_platforms") or ())
+    lines = [
+        f"**{h.reproduction}:** {h.platform_unavailable}",
+        "",
+        f"**{h.required_platform}:** {platforms}",
+        "",
+    ]
+    if report.get("static_findings") and (findings := clean(report["static_findings"])):
+        lines += [f"**{h.static_findings}:**", "", findings, ""]
+    refs = [ref for ref in report.get("code_refs") or () if ref.strip()]
+    if refs:
+        lines += [f"**{h.code_refs}:** " + ", ".join(code_span(ref) for ref in refs), ""]
+    return lines

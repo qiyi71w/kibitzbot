@@ -6,7 +6,6 @@ outcomes and asserts the resulting issue state, Drafts and GitHub writes.
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -36,10 +35,12 @@ NO_REPRO = classification_verdict(needs_reproduction=False)
 
 
 def pending_writes(body: str) -> dict[str, Any]:
-    """The comment report and the list of operations a Draft post proposes."""
+    """The rendered comment and the list of operations a Draft post proposes."""
     ops = re.findall(r"^\d+\. (.+?) \(stage", body, re.MULTILINE)
-    comment = re.search(r"report \(stage [^\n]*:\n\n`{3,}json\n(.*?)\n`{3,}", body, re.DOTALL)
-    return {"ops": ops, "comment": json.loads(comment.group(1)) if comment else None}
+    comment = re.search(
+        r"report \(stage [^\n]*:\n\n(`{3,})markdown\n(.*?)\n\1$", body, re.DOTALL | re.MULTILINE
+    )
+    return {"ops": ops, "comment": comment.group(2) if comment else None}
 
 
 def draft_body(env: Env, number: int = 1) -> str:
@@ -66,7 +67,7 @@ def test_no_reproduction_needed_reports(env: Env) -> None:
         "Add labels `bug`",
         "Comment with the `classification` report",
     ]
-    assert writes["comment"]["primary"] == "bug"
+    assert "**Classification:** `bug`" in writes["comment"]
     assert_no_target_writes(env)
 
 
@@ -83,8 +84,8 @@ def test_duplicate_is_closed_with_a_pointer(env: Env) -> None:
         "Comment with the `duplicate` report",
         "Close the issue as `duplicate`",
     ]
-    assert writes["comment"]["duplicate_of"] == 12
-    assert writes["comment"]["fixed_in"] == "#40"
+    assert "**Duplicate of:** #12" in writes["comment"]
+    assert "**Fixed in:** #40" in writes["comment"]
     assert_no_target_writes(env)
 
 
@@ -100,11 +101,8 @@ def test_reproduction_continues_the_conversation_and_reports(env: Env) -> None:
     assert env.state(TARGET, 1) == "reported"
     assert env.runner.calls[1].session_ref.conversation_id == FAKE_CONVERSATION_ID
     comment = pending_writes(draft_body(env))["comment"]
-    assert (comment["kind"], comment["outcome"], comment["audit"]) == (
-        "reproduction",
-        "reproduced",
-        "passed",
-    )
+    assert "**Reproduction:** reproduced" in comment
+    assert "$ python -m pytest tests/test_parser.py" in comment
     assert "### Verdicts" in draft_body(env)
     assert "#### reproduction (audit: passed)" in draft_body(env)
 
@@ -120,7 +118,9 @@ def test_failed_reproduction_audit_still_reports_not_reproduced(env: Env) -> Non
 
     assert env.state(TARGET, 1) == "reported"
     comment = pending_writes(draft_body(env))["comment"]
-    assert (comment["outcome"], comment["audit"]) == ("not_reproduced", "failed")
+    assert "**Reproduction:** not reproduced" in comment
+    assert "did not confirm" in comment
+    assert "$ python -m pytest" not in comment
     runs = env.store.runs_for(TARGET, 1)
     assert [r.audit for r in runs] == [AuditStatus.NOT_APPLICABLE, AuditStatus.FAILED]
 
@@ -137,7 +137,7 @@ def test_reproduction_missing_information_needs_info(env: Env) -> None:
     assert env.state(TARGET, 1) == "needs-info"
     writes = pending_writes(draft_body(env))
     assert writes["ops"][1] == "Add labels `bug`, `needs-info`"
-    assert writes["comment"]["missing_info"] == ["OS version", "sample file"]
+    assert "- OS version\n- sample file" in writes["comment"]
 
 
 def test_agent_judged_other_platform_reports_platform_unavailable(env: Env) -> None:
@@ -153,8 +153,9 @@ def test_agent_judged_other_platform_reports_platform_unavailable(env: Env) -> N
 
     assert env.state(TARGET, 1) == "reported"
     comment = pending_writes(draft_body(env))["comment"]
-    assert (comment["kind"], comment["source"]) == ("platform_unavailable", "reproduction")
-    assert comment["required_platforms"] == ["windows"]
+    assert "not possible on the available platforms" in comment
+    assert "**Required platform:** `windows`" in comment
+    assert "The path handling only differs on Windows." in comment
 
 
 def test_no_executable_platform_reports_from_audited_static_evidence(env: Env) -> None:
@@ -168,11 +169,10 @@ def test_no_executable_platform_reports_from_audited_static_evidence(env: Env) -
     assert env.state(DESKTOP, 1) == "reported"
     assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION]
     comment = pending_writes(draft_body(env))["comment"]
-    assert comment["kind"] == "platform_unavailable"
-    assert comment["source"] == "classification"
-    assert comment["required_platforms"] == ["windows", "macos"]
-    assert comment["static_findings"] == "Checked the registry key lookup."
-    assert comment["code_refs"] == ["src/parser.py:parse"]
+    assert "not possible on the available platforms" in comment
+    assert "**Required platform:** `windows`, `macos`" in comment
+    assert "Checked the registry key lookup." in comment
+    assert "**Code references:** `src/parser.py:parse`" in comment
 
 
 def test_no_executable_platform_with_failed_audit_fails_without_writes(env: Env) -> None:

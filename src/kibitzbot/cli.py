@@ -13,11 +13,13 @@ import re
 import signal
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import NoReturn
 
 from kibitzbot.config import Config, ConfigError, load_config
+from kibitzbot.profile import ProjectProfile, WriteStage, effective_stage
 from kibitzbot.profiles import load_profiles
 from kibitzbot.store import JobStatus, Store
 
@@ -45,6 +47,17 @@ def build_parser() -> argparse.ArgumentParser:
     retry = commands.add_parser("retry", help="queue a triage run for an issue")
     retry.add_argument("issue", metavar="<owner/name>#<number>")
     retry.set_defaults(handler=_retry)
+
+    project = commands.add_parser("project", help="per-project runtime settings")
+    project_commands = project.add_subparsers(dest="project_command", metavar="<command>")
+    stage = project_commands.add_parser(
+        "stage",
+        help="set the runtime write-stage override (emergency stop); "
+        "the effective stage never exceeds the profile's",
+    )
+    stage.add_argument("repo", metavar="<owner/name>")
+    stage.add_argument("stage", choices=[s.value for s in WriteStage])
+    stage.set_defaults(handler=_project_stage)
     return parser
 
 
@@ -124,6 +137,8 @@ def _status(args: argparse.Namespace) -> int:
     store = Store(config.database)
     loaded = load_profiles(config.profiles_dir)
     print(f"profiles: {', '.join(sorted(p.repo for p in loaded.profiles.values())) or 'none'}")
+    for profile in sorted(loaded.profiles.values(), key=lambda p: p.repo.casefold()):
+        print(f"  {_stage_line(profile, store.stage_override(profile.repo))}")
     for error in loaded.errors:
         print(f"  rejected: {error}")
     for status in (JobStatus.RUNNING, JobStatus.QUEUED):
@@ -138,6 +153,26 @@ def _status(args: argparse.Namespace) -> int:
         note = f" - {issue.last_error}" if issue.last_error else ""
         print(f"  {issue.repo}#{issue.number} {issue.state.value}{note}")
     return 0
+
+
+def _project_stage(args: argparse.Namespace) -> int:
+    config = _config(args)
+    profile = load_profiles(config.profiles_dir).profiles.get(args.repo.casefold())
+    if profile is None:
+        print(f"kibitz: {args.repo}: no usable profile", file=sys.stderr)
+        return 1
+    stage = WriteStage(args.stage)
+    Store(config.database).set_stage_override(profile.repo, stage, datetime.now(UTC))
+    print(_stage_line(profile, stage))
+    return 0
+
+
+def _stage_line(profile: ProjectProfile, override: WriteStage | None) -> str:
+    effective = effective_stage(profile.write_stage, override)
+    return (
+        f"{profile.repo}: write stage {effective.value}"
+        f" (profile {profile.write_stage.value}, override {override.value if override else 'none'})"
+    )
 
 
 def _drafts(args: argparse.Namespace) -> int:

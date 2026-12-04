@@ -21,6 +21,7 @@ from typing import Any
 
 from kibitzbot.harness import SessionUsage, TokenUsage
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
+from kibitzbot.profile import WriteStage
 from kibitzbot.workflow_state import IssueState
 
 _SCHEMA = """
@@ -123,6 +124,11 @@ CREATE TABLE IF NOT EXISTS trigger_log (
     at TEXT NOT NULL,
     accepted INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS stage_overrides (
+    repo TEXT PRIMARY KEY COLLATE NOCASE,
+    stage TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -135,6 +141,15 @@ class Lane(StrEnum):
     @property
     def rank(self) -> int:
         return 0 if self is Lane.LIVE else 1
+
+
+class WriteDisposition(StrEnum):
+    EXECUTED = "executed"
+    """Carried out on GitHub."""
+    DRAFTED = "drafted"
+    """Above the effective write stage: shown in a Draft instead."""
+    REFUSED = "refused"
+    """Never allowed, e.g. closing an issue marked never-close."""
 
 
 class JobKind(StrEnum):
@@ -350,6 +365,32 @@ class Store:
             (conversation_id, _json(cumulative), repo, number),
         )
 
+    def reset_session(self, repo: str, number: int) -> None:
+        """Forget the issue's conversation: its next run starts a new one."""
+        self._exec(
+            "UPDATE issues SET conversation_id = NULL, cumulative = NULL"
+            " WHERE repo = ? AND number = ?",
+            (repo, number),
+        )
+
+    def set_no_close(self, repo: str, number: int) -> None:
+        """Mark the issue never-close, permanently: no close of it is executed again."""
+        self._exec("UPDATE issues SET no_close = 1 WHERE repo = ? AND number = ?", (repo, number))
+
+    # Write stage overrides ---------------------------------------------------------
+
+    def set_stage_override(self, repo: str, stage: WriteStage, now: datetime) -> None:
+        self._exec(
+            "INSERT INTO stage_overrides (repo, stage, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT (repo) DO UPDATE SET stage = excluded.stage,"
+            " updated_at = excluded.updated_at",
+            (repo, stage.value, _ts(now)),
+        )
+
+    def stage_override(self, repo: str) -> WriteStage | None:
+        rows = self._rows("SELECT stage FROM stage_overrides WHERE repo = ?", (repo,))
+        return WriteStage(rows[0]["stage"]) if rows else None
+
     # Queue --------------------------------------------------------------------------
 
     def enqueue(
@@ -522,10 +563,10 @@ class Store:
         job: Job,
         shadow: tuple[str, int],
         shadow_comment_id: int | None,
-        writes: list[tuple[str, dict[str, Any]]],
+        writes: list[tuple[str, dict[str, Any], WriteDisposition]],
         now: datetime,
     ) -> int:
-        """Record a Draft post and its drafted writes; the first post creates the Draft."""
+        """Record a Draft post and the writes it shows; the first post creates the Draft."""
         with self.transaction():
             self._conn().execute(
                 "INSERT OR IGNORE INTO drafts (repo, number, shadow_repo, shadow_number,"
@@ -542,13 +583,57 @@ class Store:
                 .lastrowid
                 or 0
             )
-            for op, payload in writes:
-                self._conn().execute(
-                    "INSERT INTO writes (job_id, repo, number, op, payload, disposition,"
-                    " draft_post_id, created_at) VALUES (?, ?, ?, ?, ?, 'drafted', ?, ?)",
-                    (job.id, job.repo, job.number, op, json.dumps(payload), post_id, _ts(now)),
+            for op, payload, disposition in writes:
+                self.record_write(
+                    job.id, job.repo, job.number, op, payload, disposition, now, post_id
                 )
             return post_id
+
+    def record_write(
+        self,
+        job_id: int,
+        repo: str,
+        number: int,
+        op: str,
+        payload: dict[str, Any],
+        disposition: WriteDisposition,
+        now: datetime,
+        draft_post_id: int | None = None,
+    ) -> None:
+        self._exec(
+            "INSERT INTO writes (job_id, repo, number, op, payload, disposition,"
+            " draft_post_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                job_id,
+                repo,
+                number,
+                op,
+                json.dumps(payload),
+                disposition.value,
+                draft_post_id,
+                _ts(now),
+            ),
+        )
+
+    def executed_ops(self, repo: str, number: int, job_id: int) -> set[str]:
+        """Operations already executed for the job, plus a reaction from any earlier job:
+        the issue gets its reaction once."""
+        rows = self._rows(
+            "SELECT DISTINCT op FROM writes WHERE repo = ? AND number = ? AND disposition = ?"
+            " AND (job_id = ? OR op = 'reaction')",
+            (repo, number, WriteDisposition.EXECUTED.value, job_id),
+        )
+        return {r["op"] for r in rows}
+
+    def bot_closed(self, repo: str, number: int) -> bool:
+        """Whether kibitzbot has ever closed the issue."""
+        return bool(
+            self._rows(
+                "SELECT 1 FROM writes WHERE repo = ? AND number = ? AND op = 'close'"
+                " AND disposition = ?",
+                (repo, number, WriteDisposition.EXECUTED.value),
+            )
+        )
 
     def writes_for(self, repo: str, number: int) -> list[tuple[str, dict[str, Any], str]]:
         return [

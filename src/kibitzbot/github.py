@@ -160,7 +160,7 @@ class GitHubApp:
                 return items
             page += 1
 
-    # Writes (Drafts only go to the shadow repository) -------------------------------
+    # Writes (only ``kibitzbot.writes`` and the Draft publisher call these) ------------
 
     def create_issue(self, repo: str, title: str, body: str) -> int:
         return int(
@@ -170,6 +170,22 @@ class GitHubApp:
     def create_comment(self, repo: str, number: int, body: str) -> int:
         return int(
             self._repo("POST", repo, f"/issues/{number}/comments", json={"body": body})["id"]
+        )
+
+    def add_reaction(self, repo: str, number: int, content: str) -> None:
+        self._repo("POST", repo, f"/issues/{number}/reactions", json={"content": content})
+
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> None:
+        """Add existing labels. GitHub creates any label it does not know, so callers pass
+        only names taken from ``labels(repo)``."""
+        self._repo("POST", repo, f"/issues/{number}/labels", json={"labels": labels})
+
+    def close_issue(self, repo: str, number: int, state_reason: str) -> None:
+        self._repo(
+            "PATCH",
+            repo,
+            f"/issues/{number}",
+            json={"state": "closed", "state_reason": state_reason},
         )
 
 
