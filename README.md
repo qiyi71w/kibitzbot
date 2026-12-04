@@ -11,10 +11,10 @@ v1 已部署在一台 aarch64 Linux 主机上运行。私有的测试仓库在�
 需要：一台 Linux 主机（带一块单独的数据卷）、一个接收 Draft 的私有 shadow 仓库、一个 agy 账号，以及一个 GitHub 账号或组织，用来注册 kibitzbot 的 GitHub App。
 
 1. 按[安装](docs/install.md)部署：专用用户、数据卷与配额、出网过滤、rootless Docker 与 gVisor、配置和秘密、[注册 GitHub App](docs/install.md#注册-github-app) 并安装到目标仓库和 shadow 仓库、Harness 镜像与 agy 登录、服务单元和 webhook 入口。
-2. 接入一个仓库，按[接入一个仓库](docs/profiles.md#接入一个仓库)：
-   1. 用 `kibitz profile draft <owner/name>` 在配置的 `profiles_dir` 里生成 profile 草稿，补全后 `kibitz profile validate` 全部 `ok`；
-   2. Replay 冒烟：`sudo systemctl stop kibitz.service` 停掉服务，用 `kibitz replay run <owner/name> <number> ...` 对**至少 5 个已关闭的 issue** 跑 Replay，直到 `kibitz replay report <owner/name>` 的 `<n> evaluated on both versions` 至少为 5、没有失败的运行，见 [Replay 冒烟](docs/profiles.md#4-replay-冒烟)；没通过就回去调整 profile，通过之前不要启动服务；
-   3. 冒烟通过后启动服务（`sudo systemctl start kibitz.service`），profile 以 Shadow mode 启用。停机期间 GitHub 的投递会失败且不会自动重投，启动后要把它们逐个重投，并挑低流量时段做冒烟，见[停机期间的投递](docs/profiles.md#4-replay-冒烟)。
+2. 接入一个仓库，按[接入一个仓库](docs/profiles.md#接入一个仓库)，在部署主机上先准备一个只给 CLI 用的接入工作区（单独的配置、profile 目录和状态库），然后：
+   1. 用 `kibitz profile draft <owner/name>` 在工作区里生成 profile 草稿，补全后 `kibitz profile validate` 全部 `ok`；
+   2. Replay 冒烟：先 `kibitz index sync <owner/name>` 回填 issue 索引，再停掉服务，用 `kibitz replay run` 对**至少 5 个已关闭的 issue** 跑 Replay，直到 `kibitz replay report <owner/name>` 的 `<n> evaluated on both versions` 至少为 5，见 [Replay 冒烟](docs/profiles.md#4-replay-冒烟)。停机期间 GitHub 的投递会失败且不会自动重投，要挑低流量时段做，服务启动后把失败的投递逐个重投；
+   3. 冒烟通过后由 root 把 profile 装进服务的 `profiles_dir`，重启服务，profile 以 Shadow mode 启用，见[启用 Shadow mode](docs/profiles.md#5-启用-shadow-mode)。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
 4. 在仓库里新开一个 issue；维护者开的 issue 默认跳过，在 issue 下评论 `@kibitzbot`（App 的 slug）即开始分诊。运行结束后，shadow 仓库里出现 `Draft: <owner/name> issue <n>`，`kibitz drafts` 列出它，目标仓库没有任何写入。
 

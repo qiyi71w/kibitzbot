@@ -81,11 +81,28 @@ kibitz profile validate --profiles-dir profiles
 
 接入分五步：收集事实、补全草稿、核对、Replay 冒烟、启用 Shadow mode。
 
+**在部署主机上接入**：服务的 `profiles_dir`（`/etc/kibitz/profiles`）归 root、组 `kibitz`，服务身份只能读，服务又会加载那里的每个 profile。所以第 1–4 步在一个只给 CLI 用的接入工作区里做，它有自己的配置、profile 目录和状态库；profile 冒烟通过之后，才由 root 装进 `profiles_dir`（第 5 步）。部署目录和秘密的权限都不用动。准备工作区（每次接入前重做一遍，让工作区里有服务当前的全部 profile）：
+
+```bash
+S=/var/lib/kibitz/onboarding
+sudo install -d -o kibitz -g kibitz -m 0700 $S $S/profiles
+sudo cp -r /etc/kibitz/profiles/. $S/profiles/ && sudo chown -R kibitz:kibitz $S/profiles
+sudo -u kibitz sh -c "sed -e 's|^database = .*|database = \"$S/onboarding.db\"|' \
+  -e 's|^profiles_dir = .*|profiles_dir = \"$S/profiles\"|' /etc/kibitz/kibitz.toml > $S/kibitz.toml"
+K="sudo -u kibitz env KIBITZ_CONFIG=$S/kibitz.toml DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock \
+  DOCKER_CONFIG=/var/lib/kibitz/docker /opt/kibitzbot/current/.venv/bin/kibitz"
+```
+
+- 工作区的配置只换了 `database` 和 `profiles_dir`，App 凭据、运行环境和 clone 池与服务相同。工作区里的文件归 `kibitz`，用 `sudo -u kibitz` 编辑。
+- 状态库是单独的一份。GitHub 的投递只进服务的状态库；工作区里的 `replay run` 跑队列时会先处理库里已收到、还没路由的事件，再按 live 优先跑任务，但它看到的是工作区的库，所以新仓库在冒烟完成之前不会被分诊、不会出 Draft。冒烟结果也只在这份库里，不计入服务那边升档门槛的样本数。
+- 工作区的 profile 目录先复制服务现有的 profile：运行环境按配置的 profile 目录判断哪些 Exec 镜像还在用，定期删掉其余的；只放新 profile 会把其他项目的镜像删掉。
+- 运行锁跟着状态库走，工作区和服务不是同一把锁，`replay run` 不会因为服务在跑而停下。所以第 4 步跑冒烟时要停服务，保证同一时间只有一次运行。第 1–3 步不运行 agent，服务照常运行。
+
 ### 1. 收集事实：`kibitz profile draft`
 
 ```bash
-kibitz profile draft <owner/name>
-kibitz profile draft <owner/name> --profiles-dir <目录>
+$K profile draft <owner/name>                            # 部署主机：写进接入工作区
+kibitz profile draft <owner/name> --profiles-dir <目录>  # 本机：写进指定的目录
 ```
 
 命令只读 GitHub，不做任何写入。它读取仓库默认分支的当前提交，收集：
@@ -140,7 +157,7 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 ### 3. 核对
 
 ```bash
-kibitz profile validate
+$K profile validate
 ```
 
 全部 `ok` 才能继续。项目有自己的 Exec 镜像时，在本机构建一次，确认 `Dockerfile` 能构建成功：
@@ -151,22 +168,37 @@ docker build profiles/images/<镜像名>
 
 ### 4. Replay 冒烟
 
-启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay，全部通过才算冒烟通过。Replay 在指定的历史提交上重跑分诊，在标签空间里比较 bot 按 `label_map` 会打的标签和 issue 实际带的标签，并对照 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像。
+启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay。Replay 在指定的历史提交上重跑分诊，在标签空间里比较 bot 按 `label_map` 会打的标签和 issue 实际带的标签，并对照 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像。
 
 ```bash
-sudo systemctl stop kibitz.service      # 冒烟期间先停服务
-kibitz replay run <owner/name> <number> <number> <number> <number> <number>
-kibitz replay report <owner/name>
+$K index sync <owner/name>              # 第一次是回填：把仓库的历史 issue 收进工作区的索引
+sudo systemctl stop kibitz.service      # 跑冒烟时停服务
+$K replay run <owner/name> <number> <number> <number> <number> <number>
+$K replay report <owner/name>
+sudo systemctl start kibitz.service
 ```
 
-冒烟要在服务停着的时候跑：`kibitz serve` 只在启动时加载 profile，运行期间又占着运行锁，这时 `replay run` 只把任务排进队列，交给不认识这个 profile 的服务去跑，任务会失败。服务停着时，`replay run` 自己跑完队列；profile 已经在 `profiles_dir` 里，冒烟通过之前不要启动服务。报告第二行的 `<n> evaluated on both versions`（两个版本都跑完且都没有失败的样本数）至少为 5、明细里没有失败的运行，冒烟才算通过；被 Quota reserve 挡住还在排队的样本不算。冒烟没通过、又要恢复其他项目的处理时，先把这个 profile 移出 `profiles_dir` 再启动服务。命令的细节见[开发与测试](development.md#replay)。
+- Replay 只从本地 issue 索引选样本，索引里没有的 issue 列为排除（`not in the issue index`），所以先同步索引。索引的保留和对账见[运维](operations.md#issue-索引)。
+- **通过的标准**：报告第二行的 `<n> evaluated on both versions` 至少为 5。一个样本算进去，要求它修复前、修复后两个版本在当前选定的提交上最新的结果都成功；当前版本失败、还在排队（例如被 Quota reserve 挡住）或者还没有结果的样本都不算。
+- 有版本失败时，再执行一次同样的 `replay run`：失败的版本会重新入队，已经成功的不重跑。重跑成功后这个样本就算进去，明细里仍列出早先失败的那次，只作参考，不影响是否通过。命令的细节见[开发与测试](development.md#replay)。
+- 冒烟没跑完或没通过时，可以先启动服务，下次再停服务接着跑：新 profile 还不在服务的 `profiles_dir` 里，服务不会处理这个仓库。
 
 **停机期间的投递**：服务停着时，GitHub 发来的投递都会失败（主机的 openresty 连不上服务，返回 502），GitHub 不会自动重投，这段时间新开的 issue 和新评论都不会被分诊。冒烟占用的就是这段停机时间，所以挑接入的各仓库都不太活跃的时段做。冒烟结束、服务重新启动之后，到 App 设置页的 Advanced → Recent Deliveries 里，把停机期间失败的投递逐个 Redeliver；也可以用 `kibitz webhook deliveries` 列出状态码不是 202 的投递，再对每个运行 `kibitz webhook redeliver <编号>`。重投的投递沿用原来的 `X-GitHub-Delivery`。kibitzbot 收到投递、验签通过后，先按这个值把投递存进状态库（这个值是主键，存过的投递不会被删），存过的再到达时直接返回 200 `duplicate delivery`，不会再处理一次；所以多点了一次 Redeliver，或者重投了一个其实已经收到的投递，都不会造成重复分诊。
 
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
-2. 把 profile 和镜像定义合入 kibitzbot 仓库，部署到服务的 `profiles_dir`，重启 `kibitz serve`（profile 在服务启动时加载）。
+2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 装进服务的 `profiles_dir`，属主和权限与已有的 profile 相同（root 所有，组 `kibitz`，文件 0640，目录 0750），然后重启服务（profile 在服务启动时加载）。profile 引用的是外部镜像、没有镜像目录时，跳过 `images` 那两行：
+
+   ```bash
+   sudo install -d -o root -g kibitz -m 0750 /etc/kibitz/profiles/<owner>
+   sudo install -o root -g kibitz -m 0640 $S/profiles/<owner>/<name>.yaml /etc/kibitz/profiles/<owner>/
+   sudo install -d -o root -g kibitz -m 0750 /etc/kibitz/profiles/images/<镜像名>
+   sudo install -o root -g kibitz -m 0640 $S/profiles/images/<镜像名>/* /etc/kibitz/profiles/images/<镜像名>/
+   sudo systemctl restart kibitz.service
+   ```
+
+   事实报告（`.facts.md`）不用装。服务停机时已经收下、还没处理的投递，在这次重启后按已启用的 profile 处理。启用之前服务处理过的这个仓库的投递都按“没有 profile”忽略了，重投也不会再处理（同一个投递只处理一次）；需要分诊的 issue 用 `kibitz retry <owner/name>#<n>` 排一次。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
 
 此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。提高写入阶段之前要先达到[升档门槛](operations.md#升档门槛)，是否以及何时提高由运营者决定。
