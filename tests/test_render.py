@@ -6,8 +6,11 @@ Verdicts and inspects the comment fake GitHub received.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import time
+from html import unescape
+from urllib.parse import unquote, urlsplit
 
 import cmarkgfm
 import pytest
@@ -28,6 +31,9 @@ from kibitzbot.verdict import Primary, Priority, ReproductionCommand, Reproducti
 NO_REPRO = classification_verdict(needs_reproduction=False)
 SHOT = "https://github.com/example/widgets/raw/main/docs/shot.png"
 GUIDE = "https://github.com/example/widgets/blob/main/docs/guide.md"
+DUPLICATE_NOTE = (
+    "If this is not a duplicate, reply with what differs and a maintainer will review it."
+)
 
 
 def posted_comment(
@@ -188,7 +194,20 @@ def test_duplicate_points_at_the_original_and_the_fix(env: Env) -> None:
     )
     body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
 
-    assert "**Duplicate of:** #12\n\n**Fixed in:** #40\n" in body
+    assert "**Duplicate of:** #12\n\n" in body
+    assert DUPLICATE_NOTE in body
+    assert "**Fixed in:** #40\n" in body
+
+
+def test_duplicate_note_follows_the_comment_language(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=12, needs_reproduction=False
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict))], profile_extra="reply_language: zh\n"
+    )
+
+    assert "**重复于:** #12\n\n如果这不是重复问题，请回复说明区别，维护者会复核。\n" in body
 
 
 def test_already_fixed_points_at_the_fix(env: Env) -> None:
@@ -197,6 +216,7 @@ def test_already_fixed_points_at_the_fix(env: Env) -> None:
 
     assert "**Fixed in:** abc1234\n" in body
     assert "Duplicate of" not in body
+    assert DUPLICATE_NOTE not in body
 
 
 # Languages ------------------------------------------------------------------------------
@@ -273,7 +293,9 @@ def test_heading_language(
             f"\\![指南][guide] ![shot][shot]\n\n[guide]: {GUIDE}\n[shot]: {SHOT}",
             f"\\![指南][guide] \n\n[guide]: {GUIDE}",
         ),
-        ("Build it with vec![1, 2] and ![x][].", "Build it with vec![1, 2] and ![x][]."),
+        # An image reference without a definition here is text; its "!" is escaped, so a
+        # definition elsewhere in the comment cannot make it an image. It shows the same.
+        ("Build it with vec![1, 2] and ![x][].", "Build it with vec\\![1, 2] and \\![x][]."),
         # Links outside the repository keep their text and lose the link.
         ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
         ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),
@@ -459,11 +481,25 @@ def shown_by_github(markdown: str) -> str:
     return cmarkgfm.github_flavored_markdown_to_html(markdown, options=Options.CMARK_OPT_UNSAFE)
 
 
+def outside_the_repository(url: str) -> bool:
+    """Whether a link GitHub shows leaves ``TARGET`` once a browser resolves its path;
+    an anchor within the comment (a footnote) stays."""
+    if url.startswith("#"):
+        return False
+    parts = urlsplit(unescape(url))
+    path = posixpath.normpath(unquote(parts.path) or "/")
+    return (
+        parts.scheme not in ("http", "https")
+        or parts.netloc.casefold() not in ("github.com", "www.github.com")
+        or not f"{path}/".casefold().startswith(f"/{TARGET}/".casefold())
+    )
+
+
 def assert_no_media_or_outside_links(markdown: str) -> None:
     html = shown_by_github(markdown)
     assert "<img" not in html
     urls = re.findall(r'\b(?:href|src)="([^"]*)"', html)
-    assert [url for url in urls if not url.startswith(IN_REPO)] == []
+    assert [url for url in urls if outside_the_repository(url)] == []
 
 
 @pytest.mark.parametrize(
@@ -575,6 +611,86 @@ def test_a_no_break_space_cannot_hide_a_definition_from_the_cleaning(env: Env) -
     )
 
     assert_no_media_or_outside_links(body)
+
+
+@pytest.mark.parametrize(
+    "explanation",
+    [
+        f"[x]({IN_REPO}/&#46;&#46;/&#46;&#46;/torvalds/linux)",
+        f"[x]({IN_REPO}/\\.\\./\\.\\./torvalds/linux)",
+        f"See <{IN_REPO}/&#46;&#46;/&#46;&#46;/torvalds/linux> now.",
+        f"See [x].\n\n[x]: {IN_REPO}/&#46;&#46;/&#46;&#46;/torvalds/linux",
+        f"![p][ref\\]id]\n\n[ref\\]id]: {IN_REPO}/raw/main/p.png",
+        f"See [a].\n\n[a]: ><{IN_REPO}>",
+        f"See {IN_REPO}\u00a0https://evil.example/p now.",
+        f"See {IN_REPO}>www.evil.example now.",
+        f"See {IN_REPO}\u3000https://evil.example/p now.",
+    ],
+    ids=[
+        "entity-destination",
+        "escaped-destination",
+        "entity-autolink",
+        "entity-definition",
+        "escaped-label-image",
+        "angle-quirk-definition",
+        "glued-no-break-space",
+        "glued-angle",
+        "glued-ideographic-space",
+    ],
+)
+def test_links_cannot_leave_the_repository(env: Env, explanation: str) -> None:
+    """Destinations judged as GitHub reads them: entities and backslash escapes decoded,
+    labels with escaped brackets, a bare URL running as far as GitHub links it."""
+    assert_no_media_or_outside_links(explained(env, explanation))
+
+
+def test_an_image_cannot_use_a_definition_in_another_field(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NOT_REPRODUCED,
+        commands=(),
+        summary=f"[r]: {IN_REPO}/raw/main/p.png",
+        explanation="Look at ![p][r] and ![r].",
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert_no_media_or_outside_links(body)
+
+
+def test_a_cut_leaves_no_partial_link() -> None:
+    texts = [
+        f"see {IN_REPO}/blob/main/docs/guide.md now",
+        f"see [guide]({IN_REPO}/blob/main/docs/guide.md) now",
+        f"see <{IN_REPO}/issues/3> now",
+        f"see www.github.com/{TARGET}/issues/3 now",
+        f"`x`{IN_REPO}/issues/3 now",
+    ]
+    for text in texts:
+        for limit in range(3, len(text) + 2):
+            out = sanitize(text, reporter="alice", repo=TARGET, limit=limit)
+            assert len(out) <= limit, (text, limit, out)
+            assert_no_media_or_outside_links(out)
+
+
+def test_what_the_cleaning_misses_still_shows_no_outside_link(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Were a cleaning step to miss a construct, the check of the result as GitHub reads it
+    # still keeps the link out of the comment.
+    monkeypatch.setattr(render, "_inline_links", lambda text, keep: text)
+
+    text = "Read [docs](//evil.example/) `a`."
+    out = sanitize(text, reporter="alice", repo=TARGET, limit=99)
+    body = explained(env, text)
+
+    assert_no_media_or_outside_links(out)
+    assert_no_media_or_outside_links(body)
+    assert "**Details:**" in body
 
 
 @pytest.mark.parametrize(
