@@ -636,7 +636,7 @@ def _assemble(
 
 def _fit(code: _Code, space: int, measure: Callable[[_Code, str], int]) -> str:
     """A start of ``code``'s text, as GitHub shows it, that takes at most ``space``
-    characters written out: the longest, short of what padding costs ("" when none fits)."""
+    characters written out ("" for none)."""
     room = space - measure(code, "")
     if code.info is None:
         if code.text[:1] == " " == code.text[-1:] and code.text.strip(" "):
