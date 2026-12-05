@@ -477,6 +477,10 @@ class ExecSandbox:
         d = self.config.docker
         d("network", "create", "--internal", "--label", f"{MANAGED_LABEL}=true", self.network)
         env = ["--env", "HOME=/tmp", "--env", "NO_PROXY=localhost,127.0.0.1"]
+        # In the shared-group layout the worktree's owner is not the container user, and git
+        # refuses a repository owned by another user unless it is trusted.
+        env += ["--env", "GIT_CONFIG_COUNT=1", "--env", "GIT_CONFIG_KEY_0=safe.directory"]
+        env += ["--env", f"GIT_CONFIG_VALUE_0={settings.WORKDIR}"]
         hosts: dict[str, str] = {}
         if self._exec_image.egress:
             hosts[PROXY_ALIAS] = start_proxy(

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import socket
 import tempfile
 from collections.abc import Iterator
@@ -289,6 +290,39 @@ def test_workspace_customization_dirs_are_empty_and_pinned_in_both_containers(
     assert harness_out.splitlines()[:-1] == pinned
     # The link in the checkout did not take the mount to the Harness HOME.
     assert int(harness_out.splitlines()[-1]) > 0
+
+
+def test_git_reads_the_checkout_history_in_the_exec_container(
+    tmp_path: Path, backend: FakeHarnessBackend, source: tuple[Path, str]
+) -> None:
+    """Commands run as the container user; in the shared-group layout the checkout belongs
+    to another user. git must still read its history (triage evidence)."""
+    repo, commit = source
+    shutil.copytree(
+        Path(__file__).parents[1] / "profiles" / "images" / "readboard",
+        tmp_path / "images" / "readboard",
+    )
+    profile = dataclasses.replace(PROFILE, exec_image="readboard")
+    (tmp_path / "token").write_bytes(b"synthetic-credential\n")
+    (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
+    backend.credentials.install(tmp_path / "token", tmp_path / "scope")
+    run_id = f"git-{secrets.token_hex(3)}"
+    run_dir = backend.layout.runs / run_id
+    record_dir = backend.layout.records / run_id
+    record_dir.mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    run_dir.chmod(0o2770 if backend.config.shared_group else 0o700)
+    create_worktree(repo, commit, run_dir / "work")
+    ctx = RunContext.replay(profile.repo, commit, datetime.now(UTC), repo)
+    spec = RunSpec(run_id, run_dir, record_dir, ctx, ISSUE.number, profile, web_search=False)
+    env = backend.open(spec)
+    try:
+        log = env.exec.run("git log -1 --format=%H", ".")
+    finally:
+        env.close()
+        backend.remove(run_dir)
+
+    assert (log.exit_code, log.stdout.strip()) == (0, commit), log.stderr
 
 
 def test_fingerprint_of_an_empty_store_leaves_it_installable(
