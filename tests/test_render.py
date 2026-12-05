@@ -568,6 +568,8 @@ def test_a_reference_defined_in_another_field_cannot_take_a_code_delimiter(env: 
         "> - Run:\n>   ~~~\n>   Foo<B>\n> - Done.",
         # "- - -" is a thematic break, not a list item.
         "- - -\n  ~~~\nFoo<B>\n  ~~~",
+        # Four spaces before the first line make an indented block, whatever it holds.
+        "    ```sh\n    echo hello\n    ```",
     ],
 )
 def test_code_is_shown_as_written_or_not_at_all(env: Env, explanation: str) -> None:
@@ -577,6 +579,16 @@ def test_code_is_shown_as_written_or_not_at_all(env: Env, explanation: str) -> N
     assert written is not None
     assert shown is not None
     assert shown[1] in (written[1], [])
+
+
+def test_cut_code_shows_a_start_of_its_text(env: Env) -> None:
+    # GitHub drops the spaces at both ends of " a bc "; a cut keeps showing a start of it.
+    body = details(explained(env, "A ` then `` a bc ``", explanation_limit=19))
+    shown = render._read(body)
+
+    assert len(body) <= 19
+    assert shown is not None
+    assert [(block, "a bc".startswith(code)) for block, code in shown[1]] == [(False, True)]
 
 
 @pytest.mark.parametrize(

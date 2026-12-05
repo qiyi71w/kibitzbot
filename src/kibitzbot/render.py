@@ -633,10 +633,14 @@ def _assemble(
 
 
 def _fit(code: _Code, space: int, measure: Callable[[_Code, str], int]) -> str:
-    """The longest start of ``code``'s text that takes at most ``space`` characters written
-    out ("" when none fits)."""
+    """The longest start of ``code``'s text, as GitHub shows it, that takes at most ``space``
+    characters written out ("" when none fits)."""
     room = space - measure(code, "")
     if code.info is None:
+        if code.text[:1] == " " == code.text[-1:] and code.text.strip(" "):
+            # GitHub drops a space at both ends: cut what it shows, between both.
+            kept = code.text[1:-1][: max(room - 2, 0)]
+            return f" {kept} " if kept.strip(" ") else ""
         if code.text[:1] == "`":
             room -= 2  # padded at both ends
         kept = code.text[: max(room, 0)]
@@ -963,7 +967,7 @@ def _comment(
     paragraphs = [report.get("explanation") or ""]
     if not _unconfirmed(report):
         paragraphs.append(report.get("reproduction_explanation") or "")
-    explanation = clean("\n\n".join(p.strip() for p in paragraphs if p.strip()))
+    explanation = clean("\n\n".join(p.rstrip().lstrip("\r\n") for p in paragraphs if p.strip()))
     if explanation:
         lines += [f"**{h.details}:**", "", explanation, ""]
     return "\n".join(lines).rstrip() + "\n"
