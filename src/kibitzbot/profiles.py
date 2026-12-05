@@ -110,15 +110,18 @@ def missing_labels(profile: ProjectProfile, repo_labels: Iterable[str]) -> list[
 
 @dataclass(frozen=True, slots=True)
 class ProfileSet:
-    """Every profile in a directory, plus the files that failed to load."""
+    """Every profile in a directory, the file each came from, plus the files that failed to
+    load."""
 
     profiles: Mapping[str, ProjectProfile]
     errors: tuple[ProfileError, ...]
+    paths: Mapping[str, Path]
 
 
 def load_profiles(directory: Path) -> ProfileSet:
     """Load ``*.yaml`` under ``directory``; a repository declared twice is rejected."""
     profiles: dict[str, ProjectProfile] = {}
+    paths: dict[str, Path] = {}
     sources: dict[str, str] = {}
     errors: list[ProfileError] = []
     for path in sorted(directory.rglob("*.yaml")):
@@ -131,10 +134,12 @@ def load_profiles(directory: Path) -> ProfileSet:
         if key in sources:
             errors.append(ProfileError(str(path), [f"repo also declared in {sources[key]}"]))
             profiles.pop(key, None)
+            paths.pop(key, None)
             continue
         sources[key] = str(path)
         profiles[key] = profile
-    return ProfileSet(profiles, tuple(errors))
+        paths[key] = path
+    return ProfileSet(profiles, tuple(errors), paths)
 
 
 def _platforms(value: Any, problems: list[str]) -> tuple[Platform, ...]:

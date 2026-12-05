@@ -105,7 +105,7 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | `kibitz index sync <owner/name> [--full]` | 立即对账一个仓库的 issue 索引（第一次是回填），见 [issue 索引](#issue-索引) |
 | `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
 | `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
-| `kibitz replay run <owner/name> <number> [<number> ...] [--again]` | 对已关闭、有修复 PR 的 issue 选样本，排入修复前、修复后两个 Replay 任务并运行队列，见[开发与测试](development.md#replay) |
+| `kibitz replay run <owner/name> <number> [<number> ...] [--again] [--candidate <目录>]` | 对已关闭、有修复 PR 的 issue 选样本，排入修复前、修复后两个 Replay 任务并运行队列，见[开发与测试](development.md#replay)；服务持有运行锁时只排队，由服务执行。`--candidate` 改用目录里还没部署的候选 profile，见[架构](architecture.md#候选-profile-的-replay-任务) |
 | `kibitz replay report [<owner/name>]` | 各项目的 Replay 指标和每次运行的明细，用于[升档门槛](#升档门槛) |
 | `kibitz credentials install (--from-volume <卷> \| --files <token> <scope>)` | 把 agy 登录复制进凭据存储，见 [agy 凭据](#agy-凭据) |
 | `kibitz credentials status` | 凭据存储里有没有登录及其指纹 |

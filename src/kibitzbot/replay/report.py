@@ -20,6 +20,10 @@ with another fix, or superseded before it ran, is listed, not scored:
 
 A phase that failed produces no score; the job and its error are listed. A sample is
 evaluated on both versions once both of those jobs exist and neither failed.
+
+``score_project`` scores the samples and jobs of the service's deployed profile. A
+candidate profile's (``ReplaySample.candidate``) are kept apart and never stand in for
+them, whatever their issue and commit.
 """
 
 from __future__ import annotations
@@ -205,7 +209,7 @@ def latest_result(store: Store, sample: ReplaySample, kind: JobKind) -> Job | No
     commit = sample.commit_for(kind)
     jobs = [
         j
-        for j in store.replay_jobs(sample.repo, sample.number)
+        for j in store.replay_jobs(sample.repo, sample.number, sample.candidate)
         if j.kind is kind
         and j.status is JobStatus.DONE
         and not (j.result or "").startswith("superseded")
@@ -308,7 +312,7 @@ def render(project: ProjectScore, profile: ProjectProfile, store: Store) -> list
             f"  #{sample.number} {sample.title!r} by {author}; fix PR #{sample.fix_pr}"
             f" (merge {sample.merge_commit}, pre-fix {sample.pre_fix_commit}); labels: {labels}"
         )
-        jobs = store.replay_jobs(sample.repo, sample.number)
+        jobs = store.replay_jobs(sample.repo, sample.number, sample.candidate)
         scored = {score.job.id: score for s, score in project.jobs if s.number == sample.number}
         for job in jobs:
             score = scored.get(job.id)
