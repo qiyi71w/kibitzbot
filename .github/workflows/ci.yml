@@ -9,6 +9,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A run takes about two minutes; a hang fails the job instead of holding it for hours.
+    timeout-minutes: 10
     steps:
       # This repository uses SHA-256 object IDs; checkout initializes such a clone from v6.0.3 on.
       - uses: actions/checkout@v7
