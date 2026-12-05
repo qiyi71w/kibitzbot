@@ -7,10 +7,12 @@ import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from conftest import APP_ID, TARGET, Env
+from kibitzbot import clone_pool
 from kibitzbot.clone_pool import CloneError, ClonePool
 from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
@@ -50,6 +52,32 @@ def test_missing_branch_fails_the_sync(tmp_path: Path) -> None:
 
     with pytest.raises(CloneError, match=TARGET):
         pool.sync(TARGET, "develop")
+
+
+def test_a_clone_another_process_installed_first_is_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = make_bare_repo(tmp_path / "remotes" / TARGET, {"a": "a\n"})
+    remote = f"{tmp_path / 'remotes'}/{{repo}}"
+    pool, other = ClonePool(tmp_path / "pool", remote), ClonePool(tmp_path / "pool", remote)
+    real_run_git = clone_pool.run_git
+    raced = False
+
+    def clone_while_the_other_installs(
+        cwd: Path | None, args: tuple[str, ...], **kwargs: Any
+    ) -> bytes:
+        nonlocal raced
+        out = real_run_git(cwd, args, **kwargs)
+        if args[0] == "clone" and not raced:
+            raced = True
+            other.sync(TARGET, "main")
+        return out
+
+    monkeypatch.setattr(clone_pool, "run_git", clone_while_the_other_installs)
+
+    assert pool.sync(TARGET, "main") == (tmp_path / "pool" / TARGET, first)
+    assert raced
+    assert [p.name for p in (tmp_path / "pool" / TARGET).parent.iterdir()] == ["widgets"]
 
 
 def _recorder(seen: list[str]) -> type[BaseHTTPRequestHandler]:

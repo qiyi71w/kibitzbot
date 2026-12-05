@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1410,6 +1410,19 @@ def _unknown_label(root: Path) -> str:
     return f"{profile}: labels missing from repository: kind/bug"
 
 
+def _symlinked(root: Path) -> str:
+    real = root.parent / "candidate-real"
+    root.rename(real)
+    root.symlink_to(real)
+    return f"{root}: a symbolic link"
+
+
+def _undecodable_allowlist(root: Path) -> str:
+    allowlist = root / "images" / "widgets" / images.EGRESS_FILE
+    allowlist.write_bytes(b"\xff\n")
+    return f"{allowlist}: cannot read"
+
+
 @pytest.mark.usefixtures("trusted")
 @pytest.mark.parametrize(
     "spoil",
@@ -1425,6 +1438,8 @@ def _unknown_label(root: Path) -> str:
             id="other-writable-image-file",
         ),
         pytest.param(lambda root, _: _linked(root), id="symlink-in-image"),
+        pytest.param(lambda root, _: _symlinked(root), id="candidate-dir-is-a-symlink"),
+        pytest.param(lambda root, _: _undecodable_allowlist(root), id="undecodable-allowlist"),
         pytest.param(lambda root, _: _unknown_label(root), id="label-not-in-repository"),
     ],
 )
@@ -1892,10 +1907,32 @@ def test_a_candidate_definition_changed_before_the_rerun_fails_the_job_instead_o
     assert len(service.queue_replay(TARGET, ISSUE, candidate=candidate)[1]) == 2
 
 
+def _unreadable(definition: Path) -> str:
+    definition.chmod(0o000)
+    return "Permission denied"
+
+
+def _undecodable(definition: Path) -> str:
+    (definition / images.EGRESS_FILE).write_bytes(b"\xff\n")
+    return "can't decode"
+
+
 @pytest.mark.usefixtures("trusted")
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(
+            _unreadable,
+            id="unreadable",
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root reads a file whatever its mode"
+            ),
+        ),
+        pytest.param(_undecodable, id="undecodable-allowlist"),
+    ],
+)
 def test_a_candidate_job_whose_definition_became_unreadable_fails_and_the_queue_goes_on(
-    env: Env, history: History
+    env: Env, history: History, spoil: Callable[[Path], str]
 ) -> None:
     _standard_index(env, history)
     _quota(env)
@@ -1905,7 +1942,7 @@ def test_a_candidate_job_whose_definition_became_unreadable_fails_and_the_queue_
     _, jobs = service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
     env.github.add_issue(TARGET, 1, title="t", body="b", author="someone")
     definition = root / "images" / "widgets"
-    definition.chmod(0o000)
+    reason = spoil(definition)
     try:
         env.step()
         # Live work arriving after the failed candidate jobs still runs.
@@ -1917,7 +1954,7 @@ def test_a_candidate_job_whose_definition_became_unreadable_fails_and_the_queue_
     for job in jobs:
         result = env.store.job(job).result or ""
         assert result.startswith("failed: classification: candidate Exec image definition")
-        assert "Permission denied" in result
+        assert reason in result
     assert runner.calls == [(1, "live", Phase.CLASSIFICATION)]
 
 
@@ -2022,16 +2059,31 @@ def test_the_backend_builds_a_candidate_exec_image_only_from_its_definition_as_r
 
 
 @pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize("named", [False, True], ids=["built-from-definition", "named-as-is"])
 def test_image_pruning_keeps_a_candidate_image_until_its_jobs_are_done(
-    env: Env, history: History
+    env: Env, history: History, named: bool
 ) -> None:
     _standard_index(env, history)
     _quota(env)
     service = _start(env, FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 2))
-    candidate = service.load_candidate(_candidate_dir(env), TARGET)
+    root = _candidate_dir(env)
+    if named:
+        # An image the bot built earlier, named by its tag: used as is, no definition.
+        profile = root / "example" / "widgets.yaml"
+        profile.write_text(
+            profile.read_text().replace(
+                "exec_image: widgets", "exec_image: kibitz-exec-widgets:111111111111"
+            )
+        )
+    candidate = service.load_candidate(root, TARGET)
     service.queue_replay(TARGET, ISSUE, candidate=candidate)
-    assert candidate.snapshot.image_digest is not None
-    tag = images.exec_tag("kibitz", "widgets", candidate.snapshot.image_digest)
+    digest = candidate.snapshot.image_digest
+    assert (digest is None) == named
+    tag = (
+        "kibitz-exec-widgets:111111111111"
+        if digest is None
+        else images.exec_tag("kibitz", "widgets", digest)
+    )
     old = "kibitz-exec-widgets:000000000000"
     stored = FakeImages([tag, old])
     backend = DockerBackend(

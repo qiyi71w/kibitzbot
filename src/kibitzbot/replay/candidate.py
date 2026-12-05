@@ -54,6 +54,8 @@ class Candidate:
 def load_candidate(directory: Path, repo: str) -> Candidate:
     """``repo``'s profile in the candidate ``directory``, checked for ownership, write
     permissions and format, with the digests its jobs record."""
+    if directory.is_symlink():
+        raise CandidateError(f"{directory}: a symbolic link; candidate files must be real files")
     try:
         root = directory.resolve(strict=True)
     except OSError as exc:
@@ -76,7 +78,11 @@ def load_candidate(directory: Path, repo: str) -> Candidate:
         raise CandidateError(str(exc)) from None
     if profile.repo.casefold() != repo.casefold():
         raise CandidateError(f"{path}: changed while it was read (now for {profile.repo})")
-    image = images.exec_image(profile.exec_image, root)
+    try:
+        image = images.exec_image(profile.exec_image, root)
+    except (OSError, UnicodeDecodeError) as exc:
+        where = root / images.PROFILE_IMAGES_DIR / profile.exec_image / images.EGRESS_FILE
+        raise CandidateError(f"{where}: cannot read: {exc}") from None
     if image.definition is not None:
         _check_definition(root, image.definition.context)
     snapshot = CandidateSnapshot(
@@ -115,7 +121,7 @@ def definition_problem(snapshot: CandidateSnapshot, profile: ProjectProfile) -> 
         found = images.content_digest(image.definition.context)
     except CandidateError as exc:
         return f"candidate Exec image definition: {exc}"
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return f"candidate Exec image definition {where} cannot be read: {exc}"
     if found != snapshot.image_digest:
         return (
@@ -127,16 +133,17 @@ def definition_problem(snapshot: CandidateSnapshot, profile: ProjectProfile) -> 
 
 def retained_images(store: Store, prefix: str) -> set[str]:
     """Tags of the candidate Exec images queued or running Replay jobs still need, built
-    from their recorded definitions: image pruning keeps them."""
+    from their recorded definitions or named as is: image pruning keeps them."""
     tags = set()
     for snapshot in store.unfinished_candidates():
-        if snapshot.image_digest is None:
-            continue
         try:
             name = snapshot_profile(snapshot).exec_image
         except ProfileError:
-            continue  # the job fails before it builds anything
-        tags.add(images.exec_tag(prefix, name, snapshot.image_digest))
+            continue  # the job fails before it uses any image
+        if snapshot.image_digest is None:
+            tags.add(name)
+        else:
+            tags.add(images.exec_tag(prefix, name, snapshot.image_digest))
     return tags
 
 

@@ -81,14 +81,14 @@ kibitz profile validate --profiles-dir profiles
 
 ## 接入一个仓库
 
-接入分五步：收集事实、补全草稿、核对、Replay 冒烟、启用 Shadow mode。全程不停服务：冒烟样本由服务在实时任务之间执行，GitHub 的投递照常送达。
+接入分五步：收集事实、补全草稿、核对、Replay 冒烟、启用 Shadow mode。前四步不停服务：冒烟样本由服务在实时任务之间执行，GitHub 的投递照常送达；第 5 步启用时重启一次服务，profile 在启动时加载。
 
-**在部署主机上接入**：命令都在服务的配置上运行，用的是服务的状态库和运行锁。新 profile 在启用之前不装进服务的 `profiles_dir`（`/etc/kibitz/profiles`），服务不加载它，新仓库在启用之前也就不会被分诊。冒烟用一个候选目录：布局与 `profiles_dir` 相同（profile YAML 加 `images/<镜像名>/`），只交给 `kibitz replay run --candidate` 使用，见[架构](architecture.md#候选-profile-的-replay-任务)。草稿在归 `kibitz` 的草稿目录里写和改，每次改完由 root 装进候选目录（第 3 步）。准备这两个目录：
+**在部署主机上接入**：命令都在服务的配置上运行，用的是服务的状态库和运行锁。新 profile 在启用之前不装进服务的 `profiles_dir`（`/etc/kibitz/profiles`），服务不加载它，新仓库在启用之前也就不会被分诊。冒烟用一个候选目录：布局与 `profiles_dir` 相同（profile YAML 加 `images/<镜像名>/`），只交给 `kibitz replay run --candidate` 使用，见[架构](architecture.md#候选-profile-的-replay-任务)。草稿在归 `kibitz` 的草稿目录里写和改，每次改完装进候选目录（第 3 步）。草稿目录归服务账号，root 不在里面读写：root 跟着其中的符号链接，可能读到或改动别处的文件。准备这两个目录：
 
 ```bash
 W=/var/lib/kibitz/onboarding   # 草稿目录：归 kibitz，用 sudo -u kibitz 编辑
 C=/etc/kibitz/candidate        # 候选目录：归 root，组 kibitz
-sudo install -d -o kibitz -g kibitz -m 0700 $W
+sudo -u kibitz install -d -m 0700 $W
 sudo install -d -o root -g kibitz -m 0750 $C
 K="sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock \
   DOCKER_CONFIG=/var/lib/kibitz/docker /opt/kibitzbot/current/.venv/bin/kibitz"
@@ -157,23 +157,23 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 
 ### 3. 核对
 
-每次改完草稿，由 root 把它装进候选目录。草稿目录归 `kibitz`、权限 0700，所以路径都写在 `sudo sh -c` 里面，由 root 去读，不靠调用者的 shell 展开。先装 profile：
+每次改完草稿，把它装进候选目录：由 `kibitz` 读出草稿，经管道交给 root 写进候选目录。先装 profile：
 
 ```bash
-sudo sh -c 'set -e
-W=/var/lib/kibitz/onboarding C=/etc/kibitz/candidate
+sudo -u kibitz cat /var/lib/kibitz/onboarding/<owner>/<name>.yaml | sudo sh -c 'set -e
+C=/etc/kibitz/candidate
 install -d -o root -g kibitz -m 0750 "$C/<owner>"
-install -o root -g kibitz -m 0640 "$W/<owner>/<name>.yaml" "$C/<owner>/"'
+install -o root -g kibitz -m 0640 /dev/stdin "$C/<owner>/<name>.yaml"'
 ```
 
-profile 有自己的镜像目录时，再把候选目录里的整个镜像目录换成草稿里的这一份：
+profile 有自己的镜像目录时，再把候选目录里的整个镜像目录换成草稿里的这一份。`tar -h` 以 `kibitz` 的身份读草稿，把其中的符号链接换成它指向的文件内容，root 只解包：
 
 ```bash
-sudo sh -c 'set -e
-W=/var/lib/kibitz/onboarding C=/etc/kibitz/candidate I=<镜像名>
+sudo -u kibitz tar -C /var/lib/kibitz/onboarding/images -chf - <镜像名> | sudo sh -c 'set -e
+C=/etc/kibitz/candidate I=<镜像名>
 install -d -o root -g kibitz -m 0750 "$C/images"
 rm -rf "$C/images/$I"
-cp -rT --preserve=mode "$W/images/$I" "$C/images/$I"
+tar -C "$C/images" -xpf - --no-same-owner "$I"
 chown -R root:kibitz "$C/images/$I"
 chmod -R go-w,g+rX "$C/images/$I"'
 ```
@@ -261,22 +261,23 @@ $K replay report <owner/name>
 1. 把服务现有的 profile 复制进草稿目录：
 
    ```bash
-   sudo sh -c 'set -e
+   sudo -u kibitz sh -c 'set -e
    W=/var/lib/kibitz/onboarding D=/etc/kibitz/profiles
-   install -d -o kibitz -g kibitz -m 0700 "$W/<owner>"
-   install -o kibitz -g kibitz -m 0600 "$D/<owner>/<name>.yaml" "$W/<owner>/"'
+   mkdir -p -m 0700 "$W/<owner>"
+   cp "$D/<owner>/<name>.yaml" "$W/<owner>/"'
    ```
 
    profile 用自己的镜像目录时，即使镜像不改也要把镜像目录一起复制：候选目录里没有 `images/<镜像名>/` 时，`exec_image` 会被当作镜像引用直接使用。
 
    ```bash
-   sudo sh -c 'set -e
+   sudo -u kibitz sh -c 'set -e
    W=/var/lib/kibitz/onboarding D=/etc/kibitz/profiles I=<镜像名>
-   install -d -o kibitz -g kibitz -m 0700 "$W/images"
+   mkdir -p -m 0700 "$W/images"
    rm -rf "$W/images/$I"
-   cp -rT --preserve=mode "$D/images/$I" "$W/images/$I"
-   chown -R kibitz:kibitz "$W/images/$I"'
+   cp -rT --preserve=mode "$D/images/$I" "$W/images/$I"'
    ```
+
+   这两步都以 `kibitz` 的身份执行：服务本来就能读 `profiles_dir`，复制出来的文件直接归 `kibitz`。
 
 2. 在草稿里改，按第 3 步装进候选目录并核对。
 3. 跑样本、看报告：
