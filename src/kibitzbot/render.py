@@ -29,6 +29,7 @@ Report keys (all optional except where a kind needs them):
 from __future__ import annotations
 
 import bisect
+import heapq
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -90,6 +91,7 @@ class _Headings:
     classification: str
     priority: str
     duplicate_of: str
+    duplicate_note: str
     fixed_in: str
     reproduction: str
     reproduced: str
@@ -113,6 +115,9 @@ _ENGLISH = _Headings(
     classification="Classification",
     priority="Priority",
     duplicate_of="Duplicate of",
+    duplicate_note=(
+        "If this is not a duplicate, reply with what differs and a maintainer will review it."
+    ),
     fixed_in="Fixed in",
     reproduction="Reproduction",
     reproduced="reproduced",
@@ -140,6 +145,7 @@ _CHINESE = _Headings(
     classification="分类",
     priority="优先级",
     duplicate_of="重复于",
+    duplicate_note="如果这不是重复问题，请回复说明区别，维护者会复核。",
     fixed_in="已修复于",
     reproduction="复现",
     reproduced="已复现",
@@ -182,10 +188,13 @@ two or three; only constructs nested to join anew after each removal take more."
 _UNESCAPED = r"(?<!\\)((?:\\\\)*)"
 """Opens an image pattern: its ``!`` is not backslash-escaped (``\\![x]`` is a literal
 ``!`` before a link); group 1 keeps the escaped backslashes before it."""
-_LABEL = r"\[([^\]]{1,999})\]"
-"""A link label: at most 999 characters (GFM 0.29-gfm, 4.7), which also bounds every
-match attempt."""
-_MD_IMAGE_REFERENCE = re.compile(_UNESCAPED + r"!\[([^\]]{0,999})\]\[([^\]]{0,999})\]")
+_LABEL_TEXT = r"(?:[^\\\[\]]|\\[\s\S]){1,999}"
+"""A link label's text: brackets in it only backslash-escaped (``[ref\\]id]``), at most
+999 of its characters (GFM 0.29-gfm, 4.7), which also bounds every match attempt."""
+_LABEL = rf"\[({_LABEL_TEXT})\]"
+_MD_IMAGE_REFERENCE = re.compile(
+    _UNESCAPED + r"!\[((?:[^\\\]]|\\[\s\S]){0,999})\]\[((?:[^\\\[\]]|\\[\s\S]){0,999})\]"
+)
 """``![alt][label]`` and ``![label][]``."""
 _MD_IMAGE_SHORTCUT = re.compile(_UNESCAPED + r"!" + _LABEL + r"(?![\[(])")
 """``![label]``."""
@@ -196,7 +205,7 @@ _DEFINITION_LINE = re.compile(rf"^{_CONTAINERS}{_LABEL}:[^\n]*\n?", re.MULTILINE
 container block defines its label for the whole document (GFM 0.29-gfm, 4.7, example
 187)."""
 _LINK_DEFINITION = re.compile(
-    rf"^{_CONTAINERS}\[[^\]]{{1,999}}\]:[ \t]*(<[^<>\n]*>|\S*)[^\n]*", re.MULTILINE
+    rf"^{_CONTAINERS}\[{_LABEL_TEXT}\]:[ \t]*(<[^<>\n]*>|\S*)[^\n]*", re.MULTILINE
 )
 """The same line, with the definition's destination."""
 _BRACKETED = re.compile(_LABEL)
@@ -234,6 +243,27 @@ _AUTOLINK = re.compile(r"<((?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|www\.)[^<>\x00-\x20]
 _EMAIL_AUTOLINK = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>")
 """An email autolink (CommonMark 0.29, 6.5), with a looser domain."""
 _BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.IGNORECASE)
+"""A bare URL as the cleaning finds it; GitHub may link more of the text after it (see
+``_RUN_END``)."""
+_RUN_END = re.compile(r"[ \t\n\r<]")
+"""Where a link GitHub makes of a bare URL ends at the latest: a space, tab, line break or
+``<``. Whatever comes before is in its run (``>``, a no-break space, a backtick, even inline
+code); trailing punctuation can only make the link shorter."""
+_URL_START = re.compile(r"https?://|www\.", re.IGNORECASE)
+_INNER_URL_START = re.compile(r"(?<![A-Za-z])https?://|(?<=[\s>*_~(])www\.", re.IGNORECASE)
+"""Where GitHub can start a link of its own inside a run, once something before ends the
+text (a link's ``)``, inline code): a scheme not after a letter, ``www.`` after whitespace,
+``>``, ``*``, ``_``, ``~`` or ``(``. A ``www.`` inside a path (``docs/www.md``) is not one."""
+_URL_BREAK = re.compile(r"[\s<>]")
+"""Where the text of a bare URL ends (``_BARE_URL``)."""
+_MAX_URL_STARTS = 8
+"""URL starts one run may hold before every URL in it is dropped. Each start is judged
+against the rest of the run, so the bound keeps the work linear; written text has one or
+two in a run."""
+_ESCAPED_PUNCTUATION = re.compile(r"\\([!-/:-@\[-`{-~])")
+"""A backslash escape, which GitHub reads as the character alone (CommonMark 0.31, 2.4)."""
+_LINK_OR_IMAGE = re.compile(r'<a href="([^"]*)"|<img ')
+"""A link (its escaped destination) or an image in cmark-gfm's HTML."""
 _MENTION = re.compile(
     r"(?:@|&#0*64;|&#[xX]0*40;|&commat;)++([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)?)?"
 )
@@ -306,31 +336,42 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int, one_line: bool 
 
     The cleaning drops HTML comments, closed or not, and the tags of every HTML element
     (links, images, media, frames, SVG and MathML among them), keeping the text between
-    them; drops images (inline, and reference-style with the definitions only they used);
-    keeps the text of links pointing outside ``repo`` and drops the link, judging each link
-    by its destination whatever its text holds (paired brackets included) and wherever its
-    definition stands (block quotes, list items); keeps no link whose parentheses hold
-    brackets past its destination; drops autolinks of any scheme outside ``repo`` and
-    email autolinks; removes ``@`` from every mention except the Reporter's, wherever it
-    stands and however it is written; turns references to other repositories
-    (``owner/name#12``) into code; escapes a ``<`` opening a line, so no HTML block starts
-    (one could hold the rest of the comment, template and code included, as raw HTML), and
-    every backtick and the first of three or more tildes in a row, so the prose writes no
-    code (a cut one could hold the rest of the comment). Then cuts to ``limit``
-    characters, never inside code it keeps or writes.
+    them; drops images (inline, and reference-style with the definitions only they used)
+    and escapes the ``!`` of an image reference with no definition in ``text`` (one in
+    another field of the comment could make it an image); keeps the text of links
+    pointing outside ``repo`` and drops the link, judging each link by its destination as
+    GitHub reads it (HTML entities and backslash escapes decoded) whatever its text holds
+    (paired brackets included) and wherever its definition stands (block quotes, list
+    items); keeps no link whose parentheses hold brackets past its destination; drops
+    autolinks of any scheme outside ``repo``, email autolinks, and bare URLs outside
+    ``repo``, each judged as far as GitHub would link it (``_bare_urls``); removes ``@``
+    from every mention except the Reporter's, wherever it stands and however it is
+    written; turns references to other repositories (``owner/name#12``) into code;
+    escapes a ``<`` opening a line, so no HTML block starts (one could hold the rest of the
+    comment, template and code included, as raw HTML), and every backtick and the first of
+    three or more tildes in a row, so the prose writes no code (a cut one could hold the
+    rest of the comment). Then cuts to ``limit`` characters, never inside code it keeps or
+    writes, nor inside or right after a URL GitHub would link with the ``…``.
 
     Removing one construct can join the text around it into another (``[@](x)bob``), so
     the steps repeat until none changes the text. Only the first ``limit`` times
     ``_INPUT_FACTOR`` characters are read, and every step takes time linear in its input;
     prose still changing after ``_MAX_PASSES`` rounds loses every character markup needs.
+
+    Last, GitHub's parser must read the result as showing no image and linking only into
+    ``repo`` (``_links_only_inside``); otherwise the whole text is cleaned, and failing
+    that, cleaned with every character markup needs and every bare URL removed.
     """
     tokens: dict[str, tuple[bool, str]] = {}
     kept = _keep_code(
         text, reporter=reporter, repo=repo, limit=limit, one_line=one_line, tokens=tokens
     )
-    if kept and _renders_as_twin(*kept, tokens):
+    if kept and _renders_as_twin(*kept, tokens) and _links_only_inside(kept[0], repo):
         return kept[0]
-    return _clean_all(text, reporter=reporter, repo=repo, limit=limit, one_line=one_line)
+    whole = _clean_all(text, reporter=reporter, repo=repo, limit=limit, one_line=one_line)
+    if _links_only_inside(whole, repo):
+        return whole
+    return _clean_all(text, reporter=reporter, repo=repo, limit=limit, one_line=one_line, bare=True)
 
 
 def _keep_code(
@@ -348,6 +389,8 @@ def _keep_code(
     prose, codes = _protect_code(prepared, fences=not one_line)
     if not _holds(prepared, codes):
         return None
+    if _capped(text, limit):
+        prose = prose[: _url_free_end(prose)]
     return _finish(prose, codes, reporter=reporter, repo=repo, limit=limit, tokens=tokens)
 
 
@@ -361,10 +404,15 @@ def _holds(markdown: str, codes: list[_Code]) -> bool:
     ] == [_read_back(code, code.text) for code in codes]
 
 
-def _clean_all(text: str, *, reporter: str, repo: str, limit: int, one_line: bool) -> str:
-    """``text`` cleaned whole, its code as prose: shown with its delimiters, not as code."""
+def _clean_all(
+    text: str, *, reporter: str, repo: str, limit: int, one_line: bool, bare: bool = False
+) -> str:
+    """``text`` cleaned whole, its code as prose: shown with its delimiters, not as code;
+    with ``bare``, also without any character markup needs (see ``_without_markup``)."""
     prepared = _prepared(text, limit, one_line)
-    return _finish(prepared, [], reporter=reporter, repo=repo, limit=limit, tokens={})[0]
+    if _capped(text, limit):
+        prepared = prepared[: _url_free_end(prepared)]
+    return _finish(prepared, [], reporter=reporter, repo=repo, limit=limit, tokens={}, bare=bare)[0]
 
 
 def _prepared(text: str, limit: int, one_line: bool) -> str:
@@ -372,6 +420,22 @@ def _prepared(text: str, limit: int, one_line: bool) -> str:
     the characters slots are made of; with ``one_line``, its words joined by spaces."""
     text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
     return " ".join(text.split()) if one_line else text
+
+
+def _capped(text: str, limit: int) -> bool:
+    """Whether ``sanitize`` reads only a start of ``text``. The prose it reads then must not
+    end in a URL (``_url_free_end``): one the cut shortens links elsewhere (``…/issues/123``
+    cut to ``…/issues/1``). Code set apart first keeps the URLs it holds."""
+    return len(text) > limit * _INPUT_FACTOR
+
+
+def _url_free_end(text: str, start: int = 0) -> int:
+    """Where ``text`` ends without the URL (starting at ``start`` or later) that runs into its
+    end, if any: cut text must not end in one, since what is left of it, or a "…" written
+    after it, would make GitHub link somewhere else."""
+    begin = max(start, *(text.rfind(char) + 1 for char in " \t\n\r<"))
+    url = _URL_START.search(text, begin)
+    return url.start() if url else len(text)
 
 
 def _finish(
@@ -382,9 +446,11 @@ def _finish(
     repo: str,
     limit: int,
     tokens: dict[str, tuple[bool, str]],
+    bare: bool = False,
 ) -> tuple[str, str]:
-    """``prose`` cleaned, its code delimiters escaped, with references to other
-    repositories as code, and put together with ``codes`` (see ``_assemble``)."""
+    """``prose`` cleaned (with ``bare``, without markup at all), its code delimiters
+    escaped, with references to other repositories as code, and put together with
+    ``codes`` (see ``_assemble``)."""
 
     def keep(url: str) -> bool:
         return _in_repo(url, repo)
@@ -393,7 +459,7 @@ def _finish(
         codes.append(_Code(reference, None))
         return f"\ue000{len(codes) - 1}\ue001"
 
-    prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep, code=protect)
+    prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep, code=protect, bare=bare)
     prose = _escape_html_block_starts(_CODE_DELIMITER.sub(r"\1\\\2", prose), keep)
     # Markdown whitespace only: a no-break space is text to GitHub, and stripping it could
     # turn what the cleaning saw as text into a definition or an HTML block.
@@ -407,9 +473,10 @@ def _clean_markup(
     repo: str,
     keep: Callable[[str], bool],
     code: Callable[[str], str],
+    bare: bool = False,
 ) -> str:
     """The prose steps of ``sanitize``, up to the references to other repositories, which
-    ``code`` writes as code."""
+    ``code`` writes as code; with ``bare``, ``_without_markup`` instead of the rounds."""
 
     def mention(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -417,27 +484,100 @@ def _clean_markup(
             return match.group(0)
         return name
 
-    for _ in range(_MAX_PASSES):
+    for _ in range(0 if bare else _MAX_PASSES):
         cleaned = _HTML_COMMENT.sub("", text)
         cleaned = _inline_links(cleaned, keep)
         cleaned = _drop_image_references(cleaned)
         cleaned = _html_tags(cleaned)
         cleaned = _LINK_DEFINITION.sub(
-            lambda m: m.group(0) if keep(m[1].strip("<>")) else "", cleaned
+            lambda m: m.group(0) if keep(_destination(m[1])) else "", cleaned
         )
         cleaned = _AUTOLINK.sub(lambda m: m.group(0) if keep(m[1]) else "", cleaned)
         cleaned = _EMAIL_AUTOLINK.sub("", cleaned)
-        cleaned = _BARE_URL.sub(lambda m: m.group(0) if keep(m[0]) else "", cleaned)
+        cleaned = _bare_urls(cleaned, keep)
         cleaned = _MENTION.sub(mention, cleaned)
         if cleaned == text:
             break
         text = cleaned
     else:
-        text = _BARE_URL.sub("", text.translate(_MARKUP))
+        text = _without_markup(text)
     return _CROSS_REFERENCE.sub(
         lambda m: m.group(0) if m.group(1).casefold() == repo.casefold() else code(m[0]),
         text,
     )
+
+
+def _without_markup(text: str) -> str:
+    """``text`` without ``[``, ``]``, ``(``, ``)``, ``<``, ``>``, ``!``, ``@`` and ``&``,
+    then without bare URLs: no link, image, HTML, entity or mention is left to write."""
+    return _BARE_URL.sub("", text.translate(_MARKUP))
+
+
+def _bare_urls(text: str, keep: Callable[[str], bool]) -> str:
+    """``text`` without the bare URLs ``keep`` refuses, each judged as far as GitHub may
+    link it. A run (up to ``_RUN_END``) that holds a bare URL is split where GitHub can
+    begin a link: at each bare URL and each ``_INNER_URL_START`` (after a link's ``)``,
+    say). Each part keeps its URL only if both readings stay in the repository, the link
+    running to the end of the run and the link ending where the next part begins, and
+    neither holds a backtick or ``~~~`` (escaping them later would put a backslash in the
+    link). A refused part loses its URL text, up to whitespace, ``<`` or ``>``.
+
+    A run with more than ``_MAX_URL_STARTS`` starts loses every URL in it, and positions
+    are read with cursors that only move forward, so the work stays linear in ``text``."""
+    ends = [match.start() for match in _RUN_END.finditer(text)]
+    breaks = [match.start() for match in _URL_BREAK.finditer(text)]
+    inner = [match.start() for match in _INNER_URL_START.finditer(text)]
+    firsts = [match.start() for match in _BARE_URL.finditer(text)]
+
+    def cursor(positions: list[int]) -> Callable[[int], int]:
+        """The first of ``positions`` at or after its argument, which must not decrease
+        from call to call; the end of ``text`` when there is none."""
+        at = 0
+
+        def following(start: int) -> int:
+            nonlocal at
+            while at < len(positions) and positions[at] < start:
+                at += 1
+            return positions[at] if at < len(positions) else len(text)
+
+        return following
+
+    def kept(link: str) -> bool:
+        return keep(link) and "`" not in link and "~~~" not in link
+
+    run_end = cursor(ends)
+    url_break = cursor(breaks)
+    out: list[str] = []
+    done = 0
+    index = 0
+    inside = 0
+    while index < len(firsts):
+        first = firsts[index]
+        end = run_end(first)
+        run = index
+        while index < len(firsts) and firsts[index] < end:
+            index += 1
+        while inside < len(inner) and inner[inside] <= first:
+            inside += 1
+        nested = inside
+        while inside < len(inner) and inner[inside] < end:
+            inside += 1
+        ordered = list(dict.fromkeys(heapq.merge(firsts[run:index], inner[nested:inside])))
+        bounded = len(ordered) <= _MAX_URL_STARTS
+        for number, start in enumerate(ordered):
+            stop = ordered[number + 1] if number + 1 < len(ordered) else end
+            url_end = min(stop, url_break(start))
+            out.append(text[done:start])
+            if bounded and kept(text[start:end]) and kept(text[start:stop]):
+                out.append(text[start:url_end])
+            done = url_end
+    out.append(text[done:])
+    return "".join(out)
+
+
+def _destination(written: str) -> str:
+    """A link definition's destination: inside its ``<>`` when written in them."""
+    return written[1:-1] if written[:1] == "<" and written[-1:] == ">" else written
 
 
 def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
@@ -602,12 +742,14 @@ def _assemble(
     out: list[str] = []
     twin: list[str] = []
     length = 0
+    prose_from = 0
     last: _Code | None = None
     for lead, piece in parts:
         if isinstance(piece, str):
             text = (lead + piece)[: room - length]
             out.append(text)
             twin.append(text)
+            prose_from = length
             length += len(text)
             if text.strip():
                 last = None
@@ -631,7 +773,15 @@ def _assemble(
     if not cut:
         return "".join(out), "".join(twin)
     ending = "\n…" if last is not None and last.info is not None else "…"
-    return "".join(out).rstrip() + ending, "".join(twin).rstrip() + ending
+    body, twin_body = "".join(out).rstrip(), "".join(twin).rstrip()
+    if last is None:
+        # The text ends in prose, the same in both: a URL GitHub would link running into
+        # its end would take the "…" too (and a cut one would link elsewhere).
+        dropped = len(body) - _url_free_end(body, prose_from)
+        if dropped:
+            body = body[: len(body) - dropped].rstrip()
+            twin_body = twin_body[: len(twin_body) - dropped].rstrip()
+    return body + ending, twin_body + ending
 
 
 def _fit(code: _Code, space: int, measure: Callable[[_Code, str], int]) -> str:
@@ -828,13 +978,14 @@ def _html_tags(text: str) -> str:
 
 def _drop_image_references(text: str) -> str:
     """``text`` without reference-style images, nor the definitions no remaining link
-    refers to. Brackets whose label has no definition are text, not an image."""
+    refers to. Brackets whose label has no definition here are text, not an image; their
+    ``!`` is escaped, so a definition elsewhere in the comment cannot make them one."""
     defined = {_label(label) for label in _DEFINITION_LINE.findall(text)}
     labels: set[str] = set()
 
     def drop(match: re.Match[str], label: str) -> str:
         if _label(label) not in defined:
-            return match.group(0)
+            return match.group(1) + "\\" + match.group(0)[len(match.group(1)) :]
         labels.add(_label(label))
         return match.group(1)
 
@@ -859,9 +1010,15 @@ def _label(label: str) -> str:
 
 
 def _in_repo(url: str, repo: str) -> bool:
-    """Whether ``url`` is an absolute GitHub URL inside ``repo``. A path a browser would
-    normalize (``.`` or ``..`` segments, backslashes, percent-encoded dots or slashes) may
-    leave the repository and counts as outside."""
+    """Whether ``url`` is an absolute GitHub URL inside ``repo``, both as written and as
+    GitHub reads a link destination (backslash escapes and HTML entities decoded). A path
+    a browser would normalize (``.`` or ``..`` segments, backslashes, percent-encoded dots
+    or slashes) may leave the repository and counts as outside."""
+    decoded = unescape(_ESCAPED_PUNCTUATION.sub(r"\1", url))
+    return _inside(url, repo) and _inside(decoded, repo)
+
+
+def _inside(url: str, repo: str) -> bool:
     if not re.match(r"(?:https?://|www\.)", url, re.IGNORECASE):
         return False
     rest = _URL_HOST.sub("", url).casefold()
@@ -872,6 +1029,26 @@ def _in_repo(url: str, repo: str) -> bool:
         return False
     base = f"github.com/{repo.casefold()}"
     return rest == base or (rest.startswith(base) and rest[len(base)] in "/#?")
+
+
+def _links_only_inside(markdown: str, repo: str) -> bool:
+    """Whether GitHub's parser reads ``markdown`` as showing no image and linking only
+    into ``repo`` or within the comment (a footnote). Raw HTML is left out: the cleaning
+    drops every tag that could link or show media. An ``ftp:`` link counts as text: GitHub
+    drops it, however it is written, where cmark-gfm makes one of a bare ``ftp://``."""
+    try:
+        html = cmarkgfm.github_flavored_markdown_to_html(
+            markdown, options=Options.CMARK_OPT_FOOTNOTES
+        )
+    except UnicodeEncodeError:
+        return False
+    for match in _LINK_OR_IMAGE.finditer(html):
+        if match[1] is None:
+            return False
+        href = unescape(match[1])
+        if not (href.startswith("#") or href[:4].casefold() == "ftp:" or _in_repo(href, repo)):
+            return False
+    return True
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -890,7 +1067,9 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
     GitHub's parser must read the whole comment as it reads its twin (see
     ``_renders_as_twin``), since one field can change how another reads: a reference
     defined in one can take the delimiter of code in another. Otherwise every field is
-    cleaned whole, its code as prose."""
+    cleaned whole, its code as prose. Either way GitHub's parser must read the comment as
+    showing no image and linking only into the repository (``_links_only_inside``), or
+    every field is cleaned with no markup left (see ``sanitize``)."""
     tokens: dict[str, tuple[bool, str]] = {}
     twins: list[str] = []
     held = True
@@ -914,7 +1093,7 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
 
         return clean
 
-    def whole(one_line: bool) -> Callable[[str], str]:
+    def whole(one_line: bool, bare: bool = False) -> Callable[[str], str]:
         def clean(text: str) -> str:
             return _clean_all(
                 text,
@@ -922,6 +1101,7 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
                 repo=style.repo,
                 limit=style.explanation_limit,
                 one_line=one_line,
+                bare=bare,
             )
 
         return clean
@@ -930,9 +1110,14 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
     if held:
         order = iter(twins)
         twin = _comment(report, style, lambda _: next(order), lambda _: next(order), whole(True))
-        if _renders_as_twin(comment, twin, tokens):
+        if _renders_as_twin(comment, twin, tokens) and _links_only_inside(comment, style.repo):
             return comment
-    return _comment(report, style, whole(False), whole(True), whole(True))
+    comment = _comment(report, style, whole(False), whole(True), whole(True))
+    if _links_only_inside(comment, style.repo):
+        return comment
+    return _comment(
+        report, style, whole(False, bare=True), whole(True, bare=True), whole(True, bare=True)
+    )
 
 
 def _comment(
@@ -956,6 +1141,8 @@ def _comment(
         lines += [f"**{h.duplicate_of}:** #{int(report['duplicate_of'])}", ""]
     if report.get("fixed_in"):
         lines += [f"**{h.fixed_in}:** {line(report['fixed_in'])}", ""]
+    if primary == "duplicate":
+        lines += [h.duplicate_note, ""]
     sections: Mapping[str, Callable[[], list[str]]] = {
         "reproduction": lambda: _reproduction(report, h, clean, style.explanation_limit),
         "platform_unavailable": lambda: _platform_unavailable(report, h, clean, plain),

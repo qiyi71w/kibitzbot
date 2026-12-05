@@ -224,7 +224,7 @@ GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，�
 3. **秘密扫描**（`kibitzbot.secret_scan`）：先扫描这次运行的全部对外文本，即要直接发出的评论、Draft（含渲染好的评论预览和 Verdict）；没有 Draft 时单独扫描 Verdict，所以结论不随写入阶段变化。有写操作要直接执行时，再扫描发布途中降档会转成的 Draft。命中时一条写操作都不执行，工作流把运行记为 `failed`，并通过告警接口（`kibitzbot.alerts`）发出只含模式名和位置的告警。告警对象构造时会对原因再做一次脱敏，任何告警都带不出秘密。
 4. **执行与 Draft**：逐条执行并记录，再把转成 Draft 的写操作发到 shadow 仓库：每个 issue 对应一个 Draft issue，之后的运行在它下面追加评论。新建 Draft issue 前先在 SQLite 记下这次尝试和发起它的任务，恢复时按标题找回已建好但未记录的 Draft issue，不重复新建：是本任务建的，就作为本任务的首帖登记；是别的任务建的（那个任务已被取代，例如 reopen 之后），就登记为那个任务的帖子，本任务的 Draft 照常追加在它下面。详见[运维](operations.md#写入阶段)。
 
-评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（代码原样保留；用 GitHub 的 Markdown 解析器 cmark-gfm 核对每段原文读出的代码正好是保留的代码，并对照整条评论和把代码内容换成占位符的副本，有一项不符时各段整段清洗，用反引号或 `~` 写的代码当作普通文字；其余文字只留对 Reporter 的 @、去掉图片和仓库外链接，反引号转义；最后截断到配置的长度），规则见[运维](operations.md#评论内容)。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
+评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（代码原样保留；用 GitHub 的 Markdown 解析器 cmark-gfm 核对每段原文读出的代码正好是保留的代码，并对照整条评论和把代码内容换成占位符的副本，有一项不符时各段整段清洗，用反引号或 `~` 写的代码当作普通文字；其余文字只留对 Reporter 的 @、去掉图片和仓库外链接，反引号转义；最后截断到配置的长度）。发出前再用 cmark-gfm 读一遍整条评论，出现图片或指向仓库外的链接时改为整段清洗，仍有就去掉所有标记字符。规则见[运维](operations.md#评论内容)。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
 
 所有对 GitHub 的请求都使用 App 签发的安装 token：用 App 私钥签 JWT，换取对应仓库安装的 token（1 小时有效），私钥不离开 Orchestrator 进程。App 没有安装的公开仓库（例如只做 Replay 的项目），用 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据，写操作在发请求前就被拒绝；没有配置时这类仓库读不了（fail closed）。服务、issue 索引和接入命令都经 `kibitzbot.github.GitHubApp` 这一个入口做这个选择，见[运维](operations.md#没有安装-app-的公开仓库)。选择结果按仓库缓存；收到安装事件（`installation`、`installation_repositories`）后，服务的各个 GitHub client 都丢掉缓存，下一次读、写和 clone 认证按新的安装关系重新选择。
 
