@@ -407,7 +407,12 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
             "1. Run:\n   ```sh\n   echo '<b>x</b>'\n   ```\n2. Done.",
         ),
         ("> ```\n> Foo<B>\n>\n> ```\n> ok", "> ```\n> Foo<B>\n> \n> ```\n> ok"),
+        ("- ~~~\n  Foo<B>\n  ~~~\n- next", "- ```\n  Foo<B>\n  ```\n- next"),
         ("```\r\nFoo<B>\r\n```\r\nDone.", "```\nFoo<B>\n```\nDone."),
+        # A line indented less than an unclosed fence ends the list item, and the fence.
+        ("10. Run:\n    ~~~\n    x\n11. Done.", "10. Run:\n    ```\n    x\n    ```\n11. Done."),
+        # An empty block is kept, and so is what follows it.
+        ("Before:\n```\n```\nafter `<b>`.", "Before:\n```\n\n```\nafter `<b>`."),
         # The prose around code is cleaned as before.
         (
             "See [x](//evil.example/) and `[x](//evil.example/)`.",
@@ -531,6 +536,37 @@ def test_a_line_opening_an_html_block_cannot_take_the_template_after_it(env: Env
     assert_no_media_or_outside_links(body)
 
 
+def test_a_reference_defined_in_another_field_cannot_take_a_code_delimiter(env: Env) -> None:
+    # Alone, the explanation's "[label`x]" defines nothing and its code stays code; in the
+    # comment, the summary's definition makes it a reference that takes the backtick.
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NOT_REPRODUCED,
+        commands=(),
+        summary=f"[label`x]: {IN_REPO}",
+        explanation=f"Read [look][label`x] {IMAGE} | demo` tail.",
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert_no_media_or_outside_links(body)
+
+
+def test_a_code_element_of_the_prose_cannot_stand_in_for_kept_code() -> None:
+    # The first span (over three lines) is prose, yet GitHub reads it as code with the
+    # same text as the kept span, whose opening delimiter the tag attribute takes.
+    payload = 'x"> ![p][ref\\]id]'
+    rest = f"\n\n[ref\\]id]: {IN_REPO}/raw/main/p.png"
+    text = f'`\n{payload}\n`\n\nRead <span title="``{payload}`` tail.{rest}'
+    twin = f'`\n{payload}\n`\n\nRead <span title="``\ue0000\ue001`` tail.{rest}'
+
+    assert not render._renders_as_twin(text, twin, {"\ue0000\ue001": (False, payload)})
+
+
 def test_cutting_never_leaves_code_open() -> None:
     def cut(text: str, limit: int) -> str:
         return sanitize(text, reporter="alice", repo="example/widgets", limit=limit)
@@ -538,10 +574,19 @@ def test_cutting_never_leaves_code_open() -> None:
     block = cut("```\n" + "a\n" * 50 + "```", 30)
 
     assert cut("`" + "a" * 50 + "` tail", 20) == "`" + "a" * 17 + "`…"
+    assert cut("``a`b`` tail", 7) == "``a``…"
     assert cut("See o/r#12345.", 11) == "See `o/r#`…"
     assert len(block) <= 30
     assert block.startswith("```\na\n")
     assert block.endswith("\n```\n…")
+
+
+def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(render, "_renders_as_twin", lambda *_: False)
+
+    out = sanitize("See `<b>x</b>` o/r#12345.", reporter="alice", repo="example/widgets", limit=17)
+
+    assert out == "See `x` ``o/r#``…"
 
 
 @pytest.mark.parametrize(
@@ -565,6 +610,7 @@ def test_cutting_never_leaves_code_open() -> None:
         "```\n" * 30000,
         "\\`" * 50000,
         "x" + "`" * 1599 + " " + "`a` " * 1599,
+        " " * 3000 + "~~~\n" + "\n" * 5000,
     ],
     ids=[
         "at-run",
@@ -585,6 +631,7 @@ def test_cutting_never_leaves_code_open() -> None:
         "fences",
         "escaped-backticks",
         "wide-delimiters",
+        "indented-fence-rows",
     ],
 )
 def test_sanitizing_hostile_input_stays_fast(text: str) -> None:
