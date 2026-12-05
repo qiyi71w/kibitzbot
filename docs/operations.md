@@ -160,15 +160,26 @@ bot 对目标仓库的写操作分四级开放，从低到高：
 
 ### 升档门槛
 
-升档按项目判断，以下五项都满足之后，才把这个项目的 profile `write_stage` 调到 `shadow` 以上：
+升档按项目判断：项目自己的五项和跨项目的合计都满足之后，才把这个项目的 profile `write_stage` 调到 `shadow` 以上。
+
+**项目自己的条件**（看 `kibitz replay report <owner/name>`）：
 
 | 条件 | 门槛 | 在哪里看 |
 |---|---|---|
-| Replay 样本数 | 至少 40 个 | `kibitz replay report <owner/name>` 的 `samples: …; <n> evaluated on both versions`：修复前、修复后两个版本都已跑完且都没有失败的样本数。`runnable` 里还包括排队中、只跑完一个版本或运行失败的样本，不能用来判断这一项 |
+| Replay 样本数 | 至少 40 个；项目的合格 issue 不到 40 个时，全部合格样本都跑完 | 报告第二行 `samples: <a> selected, <b> runnable, <c> excluded; <n> evaluated on both versions`。`<n>` 是修复前、修复后两个版本都已跑完且都没有失败的样本数。合格样本不到 40 个时，要对索引里**每个**已关闭的 issue 执行 `replay run`，并且 `<n>` 等于 `<b>`：没有修复 PR、不在索引里、正文改过又无法还原的 issue 会被排除（计入 `<c>`），其余的都要跑完。`runnable` 里还包括排队中、只跑完一个版本或运行失败的样本，所以单看 `<b>` 不能判断这一项 |
 | Classification 一致率 | ≥ 80% | 同一份报告的 `Classification agreement (pre-fix only)` |
 | 修复前的重复误判 | 0 | `pre-fix duplicate misjudgments: 0 of <n>` |
 | 修复后的“已修复”识别率 | ≥ 70% | `post-fix "fixed" recognition` |
 | Draft 评审通过 | 至少 10 份 | `kibitz drafts` 中 `latest review: approve` 的 Draft 数 |
+
+**跨项目的合计**（看不带参数的 `kibitz replay report`，它列出每个项目）：样本少的项目单独算出的比率波动大，所以还要把所有项目的 Replay 结果合在一起，衡量 bot 整体的判断质量：
+
+- 各项目 `<n> evaluated on both versions` 之和至少 40；
+- 各项目一致率的分子之和除以分母之和 ≥ 80%（报告的比率写成 `命中/分母 (百分比)`）；
+- 各项目“已修复”识别率的分子之和除以分母之和 ≥ 70%；
+- 各项目修复前的重复误判都是 0。
+
+合计只算当前部署的版本跑出的结果：改了阶段提示词、Harness 设置或 agy 版本之后，用 `replay run … --again` 重跑再计算。参与合计的项目可以是只做 Replay、不启用 live 分诊的仓库（App 没有安装在上面，Replay 只读取公开内容）。
 
 - 各项的计分口径见[开发与测试](development.md#运行与报告)：一致率不计没有可映射标签的 issue，阶段失败的运行不打分，比率后面的分母就是实际计入的运行数。`reproduction confirmed` 只作参考，不是门槛。
 - Replay 的运行不开放 `search_web`，live 运行开放，所以 Replay 的分数衡量的是不带搜索的配置；带搜索的 live 配置由 Shadow mode 下的 Draft 评审来评估。
