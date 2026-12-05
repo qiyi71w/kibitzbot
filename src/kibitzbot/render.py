@@ -263,6 +263,8 @@ _FENCE_OPEN = re.compile(
 indentation, then the fence and its info string. A marker takes the spaces after it
 (CommonMark 0.31, 5.1 and 5.2), so nothing is read two ways."""
 _QUOTE_MARKER = r"[ ]{0,3}>[ ]?+"
+_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}|$)")
+"""A line opening a list item, up to the column its content starts at."""
 _INFO = re.compile(r"[\w+#.-]{1,32}")
 """An info string (language name) kept on a fenced block written anew."""
 _TICKS = re.compile(r"`+")
@@ -337,35 +339,9 @@ def _keep_code(
     one_line: bool,
     tokens: dict[str, tuple[bool, str]],
 ) -> tuple[str, str]:
-    """``text`` cleaned around its code, which is kept, and its twin (see ``_assemble``)."""
+    """``text`` cleaned around its code, which is kept, and its twin (see ``_assemble``);
+    references to other repositories become kept code too."""
     prose, codes = _protect_code(_prepared(text, limit, one_line), fences=not one_line)
-    return _finish(prose, codes, reporter=reporter, repo=repo, limit=limit, tokens=tokens)
-
-
-def _clean_all(text: str, *, reporter: str, repo: str, limit: int, one_line: bool) -> str:
-    """``text`` cleaned whole, its code as prose."""
-    prepared = _prepared(text, limit, one_line)
-    return _finish(prepared, [], reporter=reporter, repo=repo, limit=limit, tokens={})[0]
-
-
-def _prepared(text: str, limit: int, one_line: bool) -> str:
-    """What ``sanitize`` reads of ``text``: its start, line endings as line feeds, without
-    the characters slots are made of; with ``one_line``, its words joined by spaces."""
-    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
-    return " ".join(text.split()) if one_line else text
-
-
-def _finish(
-    prose: str,
-    codes: list[_Code],
-    *,
-    reporter: str,
-    repo: str,
-    limit: int,
-    tokens: dict[str, tuple[bool, str]],
-) -> tuple[str, str]:
-    """``prose`` cleaned, with references to other repositories as code too, and put
-    together with ``codes`` (see ``_assemble``)."""
 
     def keep(url: str) -> bool:
         return _in_repo(url, repo)
@@ -376,6 +352,27 @@ def _finish(
 
     prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep, code=protect)
     return _assemble(_escape_html_block_starts(prose, keep).strip(), codes, limit, tokens)
+
+
+def _clean_all(text: str, *, reporter: str, repo: str, limit: int, one_line: bool) -> str:
+    """``text`` cleaned whole, its code as prose. What the cleaned text still writes as code
+    (references to other repositories among it) is then set apart and put back like kept
+    code, so a cut never leaves a delimiter open."""
+
+    def keep(url: str) -> bool:
+        return _in_repo(url, repo)
+
+    prepared = _prepared(text, limit, one_line)
+    cleaned = _clean_markup(prepared, reporter=reporter, repo=repo, keep=keep, code=code_span)
+    prose, codes = _protect_code(cleaned, fences=not one_line)
+    return _assemble(_escape_html_block_starts(prose, keep).strip(), codes, limit, {})[0]
+
+
+def _prepared(text: str, limit: int, one_line: bool) -> str:
+    """What ``sanitize`` reads of ``text``: its start, line endings as line feeds, without
+    the characters slots are made of; with ``one_line``, its words joined by spaces."""
+    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
+    return " ".join(text.split()) if one_line else text
 
 
 def _clean_markup(
@@ -422,9 +419,10 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
     """``text`` with each code segment replaced by a slot, and the segments by number.
 
     A fenced block runs to its closing fence, to the end of its block quote, to a line
-    indented less than the fence (one that ends the list item holding it), or to the end
-    of the text; its lines are kept without their markers and indentation. Whether GitHub
-    reads it the same way is checked on the result."""
+    that ends the list item holding it (indented less than the item's content, CommonMark
+    0.31, 5.2), or to the end of the text; its lines are kept without their markers and
+    indentation. A list item ends at a line indented less than its content after a blank
+    line. Whether GitHub reads all this the same way is checked on the result."""
     codes: list[_Code] = []
 
     def slot(code: _Code) -> str:
@@ -433,11 +431,18 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
 
     lines = text.split("\n")
     prose: list[str] = []
+    item = 0  # the content column of the list item the text stands in; 0 for none
+    blank = False
     index = 0
     while index < len(lines):
         opening = _FENCE_OPEN.fullmatch(lines[index]) if fences else None
         if opening and not (opening[3][0] == "`" and "`" in opening[4]):
             quote, indent, fence = opening[1], len(opening[2]), opening[3]
+            if opening[2].strip():  # the fence opens a list item
+                ends = indent
+                item = item if quote else indent
+            else:
+                ends = item if not quote and 0 < item <= indent else 0
             inside = re.compile(rf"(?:{_QUOTE_MARKER}){{{quote.count('>')}}}")
             closing = re.compile(
                 rf" {{0,{indent + 3}}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*"
@@ -450,7 +455,7 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
                 if closing.fullmatch(line):
                     index += 1
                     break
-                if spaces < indent and line.strip():
+                if spaces < ends and line.strip():
                     break
                 body.append(line[min(indent, spaces) :])
                 index += 1
@@ -458,8 +463,18 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
             info = words[0] if words and _INFO.fullmatch(words[0]) else ""
             code = _Code("\n".join(body), info, quote + opening[2], quote + " " * indent)
             prose.append(slot(code))
+            blank = False
             continue
-        prose.append(_protect_inline_code(lines[index], slot))
+        line = lines[index]
+        if not line.strip():
+            blank = True
+        else:
+            if start := _LIST_ITEM.match(line):
+                item = len(start[0])
+            elif blank and len(line) - len(line.lstrip(" ")) < item:
+                item = 0
+            blank = False
+        prose.append(_protect_inline_code(line, slot))
         index += 1
     return "\n".join(prose), codes
 

@@ -411,6 +411,8 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         ("```\r\nFoo<B>\r\n```\r\nDone.", "```\nFoo<B>\n```\nDone."),
         # A line indented less than an unclosed fence ends the list item, and the fence.
         ("10. Run:\n    ~~~\n    x\n11. Done.", "10. Run:\n    ```\n    x\n    ```\n11. Done."),
+        # Outside a list item, lines indented less than the fence stay in it.
+        ("Example:\n\n  ~~~\nFoo<B>\n  ~~~", "Example:\n\n  ```\n  Foo<B>\n  ```"),
         # An empty block is kept, and so is what follows it.
         ("Before:\n```\n```\nafter `<b>`.", "Before:\n```\n\n```\nafter `<b>`."),
         # The prose around code is cleaned as before.
@@ -428,7 +430,10 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         ("Run `a | <b>x</b>`.", "Run `a | <b>x</b>`."),
         # Where GitHub would not read the code as written (a tag around a delimiter, "|"
         # splitting a table cell), the whole text is cleaned, code included.
-        ('Read <a href="//evil.example/" title="`x">` now and `<b>y</b>`.', "Read ` now and `y`."),
+        (
+            'Read <a href="//evil.example/" title="`x">` now and `<b>y</b>`.',
+            "Read `` now and ``y`.",
+        ),
         ("| a |\n|---|\n| `<b>x</b>|y` |", "| a |\n|---|\n| `x|y` |"),
         # A line opening like an HTML block is escaped, so code after it stays code;
         # a kept autolink opening a line stays a link.
@@ -556,6 +561,28 @@ def test_a_reference_defined_in_another_field_cannot_take_a_code_delimiter(env: 
     assert_no_media_or_outside_links(body)
 
 
+def test_text_cleaned_whole_closes_code_it_cuts(env: Env) -> None:
+    # The table's code makes the comment fall back to cleaning every field whole; the
+    # summary's long block, cut, must still end before Details.
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NOT_REPRODUCED,
+        commands=(),
+        summary="~~~\n" + "a" * 50 + "\n~~~",
+    )
+    table = classification_verdict(explanation="| a |\n|---|\n| `<b>x</b>|y` |")
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(table)),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+        explanation_limit=40,
+    )
+
+    assert "<p><strong>Details:</strong></p>" in shown_by_github(body)
+    assert "<b>" not in body
+
+
 def test_a_code_element_of_the_prose_cannot_stand_in_for_kept_code() -> None:
     # The first span (over three lines) is prose, yet GitHub reads it as code with the
     # same text as the kept span, whose opening delimiter the tag attribute takes.
@@ -586,7 +613,7 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
 
     out = sanitize("See `<b>x</b>` o/r#12345.", reporter="alice", repo="example/widgets", limit=17)
 
-    assert out == "See `x` ``o/r#``…"
+    assert out == "See `x` `o/r#12`…"
 
 
 @pytest.mark.parametrize(
