@@ -29,6 +29,7 @@ Report keys (all optional except where a kind needs them):
 from __future__ import annotations
 
 import bisect
+import heapq
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -521,37 +522,51 @@ def _bare_urls(text: str, keep: Callable[[str], bool]) -> str:
     neither holds a backtick or ``~~~`` (escaping them later would put a backslash in the
     link). A refused part loses its URL text, up to whitespace, ``<`` or ``>``.
 
-    A run with more than ``_MAX_URL_STARTS`` starts loses every URL in it, so each run is
-    read a bounded number of times and the work stays linear in ``text``."""
+    A run with more than ``_MAX_URL_STARTS`` starts loses every URL in it, and positions
+    are read with cursors that only move forward, so the work stays linear in ``text``."""
     ends = [match.start() for match in _RUN_END.finditer(text)]
     breaks = [match.start() for match in _URL_BREAK.finditer(text)]
     inner = [match.start() for match in _INNER_URL_START.finditer(text)]
-    matches = list(_BARE_URL.finditer(text))
+    firsts = [match.start() for match in _BARE_URL.finditer(text)]
 
-    def following(positions: list[int], start: int) -> int:
-        after = bisect.bisect_left(positions, start)
-        return positions[after] if after < len(positions) else len(text)
+    def cursor(positions: list[int]) -> Callable[[int], int]:
+        """The first of ``positions`` at or after its argument, which must not decrease
+        from call to call; the end of ``text`` when there is none."""
+        at = 0
+
+        def following(start: int) -> int:
+            nonlocal at
+            while at < len(positions) and positions[at] < start:
+                at += 1
+            return positions[at] if at < len(positions) else len(text)
+
+        return following
 
     def kept(link: str) -> bool:
         return keep(link) and "`" not in link and "~~~" not in link
 
+    run_end = cursor(ends)
+    url_break = cursor(breaks)
     out: list[str] = []
     done = 0
     index = 0
-    while index < len(matches):
-        first = matches[index].start()
-        end = following(ends, first)
-        starts = {first}
-        index += 1
-        while index < len(matches) and matches[index].start() < end:
-            starts.add(matches[index].start())
+    inside = 0
+    while index < len(firsts):
+        first = firsts[index]
+        end = run_end(first)
+        run = index
+        while index < len(firsts) and firsts[index] < end:
             index += 1
-        starts.update(inner[bisect.bisect_right(inner, first) : bisect.bisect_left(inner, end)])
-        ordered = sorted(starts)
+        while inside < len(inner) and inner[inside] <= first:
+            inside += 1
+        nested = inside
+        while inside < len(inner) and inner[inside] < end:
+            inside += 1
+        ordered = list(dict.fromkeys(heapq.merge(firsts[run:index], inner[nested:inside])))
         bounded = len(ordered) <= _MAX_URL_STARTS
         for number, start in enumerate(ordered):
             stop = ordered[number + 1] if number + 1 < len(ordered) else end
-            url_end = min(stop, following(breaks, start))
+            url_end = min(stop, url_break(start))
             out.append(text[done:start])
             if bounded and kept(text[start:end]) and kept(text[start:stop]):
                 out.append(text[start:url_end])
