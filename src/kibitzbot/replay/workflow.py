@@ -14,6 +14,12 @@ touches the issue's live state or conversation and makes no GitHub write and no 
 workflow has no GitHub client at all. Phase failures are settled as in live triage
 (``kibitzbot.workflow.failure_disposition``): back to the queue for an account problem,
 otherwise the job ends failed. Phase records go to the shared run table under the job.
+
+A candidate profile's job (``kibitzbot.replay.candidate``) runs on the candidate's own
+sample, with the profile snapshot the caller passes, and its Exec containers come from the
+candidate's image definition (``RunContext.exec_images``). Before each phase the definition
+is checked again; one removed, changed or no longer trusted since the job was queued ends
+the job failed, with that reason.
 """
 
 from __future__ import annotations
@@ -25,10 +31,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
-from kibitzbot.context import RunContext
+from kibitzbot.context import ExecImages, RunContext
 from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import ProjectProfile
+from kibitzbot.replay.candidate import definition_problem
 from kibitzbot.replay.clone import (
     ReplayCloneError,
     SourceClones,
@@ -78,14 +85,18 @@ class ReplayWorkflow:
         self._watch = failure_watch
 
     def run(self, job: Job, profile: ProjectProfile) -> JobOutcome:
-        sample = self._store.replay_sample(job.repo, job.number)
+        """Run the job with ``profile``: the service's, or a candidate job's snapshot."""
+        row = self._store.replay_job(job.id)
+        sample = self._store.replay_sample(job.repo, job.number, row.candidate_key)
         if sample is None or sample.excluded is not None:
             return self._finish(job, "failed: the sample is not runnable")
-        row = self._store.replay_job(job.id)
         commit = sample.commit_for(job.kind)
         if row.commit != commit:
             # Queued for an earlier selection of the sample, with another fix.
             return self._finish(job, f"superseded: selected again at {commit}")
+        exec_images = None
+        if row.candidate is not None:
+            exec_images = ExecImages(Path(row.candidate.directory), row.candidate.image_digest)
         clone = self._work_dir / f"job-{job.id}"
         remove_clone(clone)  # left over from an interrupted run
         try:
@@ -95,7 +106,9 @@ class ReplayWorkflow:
             return self._finish(job, f"failed: {exc}")
         try:
             self._store.set_replay_source(job.id, str(clone), facts)
-            ctx = RunContext.replay(job.repo, facts["commit"], sample.created_at, clone)
+            ctx = RunContext.replay(
+                job.repo, facts["commit"], sample.created_at, clone, exec_images
+            )
             issue = Issue(
                 sample.number, sample.title, sample.body or "", sample.author, sample.created_at
             )
@@ -139,6 +152,10 @@ class ReplayWorkflow:
             row = done[phase]
             return parse_verdict(phase, row.verdict), row.audit
         replay = self._store.replay_job(job.id)
+        if replay.candidate is not None:
+            problem = definition_problem(replay.candidate, profile)
+            if problem is not None:
+                return self._finish(job, f"failed: {phase.value}: {problem}")
         session = SessionRef(replay.conversation_id, replay.cumulative)
         run_id = self._store.start_run(
             job, phase, profile.model_for(phase), session.conversation_id, self._clock()
@@ -187,6 +204,11 @@ class ReplayWorkflow:
         if disposition is Disposition.REQUEUE:
             self._store.requeue_job(job.id, reason)
             return JobOutcome(True, reason)
+        if replay.candidate is not None and error_kind is ErrorKind.RUNTIME_ERROR:
+            # The run environment refuses a candidate definition changed during the phase.
+            problem = definition_problem(replay.candidate, profile)
+            if problem is not None:
+                reason = f"{phase.value}: {problem}"
         return self._finish(job, f"failed: {reason}")
 
     def _finish(self, job: Job, result: str) -> JobOutcome:

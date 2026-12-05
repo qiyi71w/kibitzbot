@@ -44,6 +44,9 @@ _Avoid_: 管理员、owner、成员
 bot 照常处理事件，但所有 GitHub 写操作只记录、不发布的运行模式。
 _Avoid_: dry run、演练模式
 
+**Publish mode**:
+bot 处理事件并直接执行全部 GitHub 写操作的运行模式；与 Shadow mode 相对。
+
 **Draft**:
 Shadow mode 下被拦截、等待人工评审的一组写操作，连同产生它的 Verdict。
 _Avoid_: 预览、草案、pending comment
@@ -75,3 +78,6 @@ _Avoid_: 跟进、resume、重跑
 **Project profile**:
 一个接入项目的设定：工具链、可用的复现平台、Classification 到该仓库已有标签的映射、启用的功能和回复语言。
 _Avoid_: 项目配置文件、adapter
+
+**Candidate profile**:
+还没部署、只交给 Replay 使用的 Project profile；用它跑出的结果不计入升档门槛。

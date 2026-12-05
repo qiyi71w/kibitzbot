@@ -33,9 +33,9 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
 
 - **接收**：服务只监听 `127.0.0.1`，入口只有 `POST /webhook/github`。`X-Hub-Signature-256` 不对返回 401；同一个 `X-GitHub-Delivery` 第二次到达返回 200，不再处理。事件先写进 SQLite 再返回 202，所以进程在确认之后、处理之前退出，事件也不会丢，重启后照常处理。
 - **路由**：读取 GitHub 失败（例如核对标签时网络不通）时，事件留在库里，下一轮再处理。有 profile 的仓库，它的每个 `issues` 和 `issue_comment` 事件（不管是否触发分诊）都把对应 issue 标记给 [issue 索引](#issue-索引)，处理完这一轮事件后重新抓取。
-- **触发策略**是一个纯函数（`kibitzbot.trigger.decide`），输入是事件、issue 当前状态、作者关系、限流计数和 profile，输出是忽略、记为 skipped、开始分诊、在时刻 T 运行 Follow-up 或限流之一。目前的规则：
+- **触发策略**是一个纯函数（`kibitzbot.trigger.decide`），输入是事件、issue 当前状态、作者关系、限流计数和 profile，输出是忽略、记为 skipped、开始分诊、重新打开、在时刻 T 运行 Follow-up 或限流之一。目前的规则：
   - Maintainer（作者关系为 OWNER、MEMBER 或 COLLABORATOR）开的 issue 默认不分诊，记为 `skipped`；profile 的 `triage_maintainer_issues: true` 可以改变这一点。Maintainer 在 `skipped` 的 issue 下评论并 @kibitzbot 时开始分诊。
-  - 已关闭的 issue、pull request 和 bot 自己产生的事件一律忽略。
+  - pull request 和 bot 自己产生的事件一律忽略。已关闭 issue 上的事件也忽略，只有一个例外：bot 以 duplicate 实际执行关闭的 issue 上，Reporter 发的新评论排队一次重新打开（issue 有“不再关闭”标记时不算），见[写操作与 Draft](#写操作与-draft)。这一步不受限流约束，因为执行之后 issue 带上“不再关闭”标记，同一个 issue 只会发生一次。
   - 非 Maintainer 每人在滚动 1 小时内最多触发 3 次，新 issue 也计入；次数按 GitHub 登录名跨所有接入仓库合计。是否豁免看事件所在仓库里的作者关系：在某个仓库是 Maintainer，那里的触发不计数、不受限；在别的仓库不是 Maintainer，那里的触发计入同一个合计。超出时不运行、不回复，只记录。
   - bot 关闭过的 issue 被 reopen：永久标记“不再关闭”，清掉原来的会话，从头重新分诊。这一步不受限流约束，因为标记之后 bot 不会再关闭它，同一个 issue 只会发生一次。其他人关闭后又 reopen 的 issue 不触发分诊，之后的评论照常触发 Follow-up。
   - Follow-up 事件见下一节。
@@ -46,7 +46,7 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
   - 批次类别取剩下作者里身份最高的：Maintainer > Reporter > 第三方。只有第三方批次过 Quota reserve 闸门（R = 0.20）：放行时不满足就“降级忽略”，不运行、不扣次数；满足就以 `third_party_follow_up` 入队，调度时还会再过一次闸门。Maintainer 批次的队列优先级高于其他 Follow-up（也排在新 issue 之前）。同一个 issue 已有排队中、还没得出 Follow-up Verdict 的 Follow-up 时，新批次并入它，运行类型和优先级取两者中较高的。Follow-up 正在运行，或者已经得出 Follow-up Verdict、因暂停或 GitHub 失败退回队列等着续跑时，它已经读过自己的批次：窗口等它结束，再作为新的 Follow-up 放行，所以每份 Verdict 只核对它实际读到的那一批。
 - **👀**：触发策略决定开始分诊时，事件处理当场就加 👀（实际阶段允许时），不等运行结束；加失败或阶段不够时，由这次运行的写入补上或列进 Draft。
 - **队列**存在 SQLite 里。同一时间只有一个运行；持有运行锁的进程才执行运行，所以 `serve` 和 `kibitz retry` 同时存在时也不会并发。live 任务排在 Replay 任务之前。每取一个任务之前，先路由已落库的事件、放行到期的合并窗口：期间到达的 live 工作排到 Replay 任务前面，任务也能看到这些事件的结果（例如 reopen 设下的“不再关闭”标记）。正在跑的运行不会被打断。
-- **额度与暂停**（`kibitzbot.quota_guard.QuotaGuard`）：每个任务入队时带一个运行类型（`kibitzbot.quota.RunType`：新 issue、Reporter 或 Maintainer 的 Follow-up、第三方 Follow-up、Replay 修复前、Replay 修复后）。取任务前先读一次额度，这次读数也是 Quota reserve 闸门（纯函数 `kibitzbot.quota.gate`）的输入：受闸门约束的任务不满足条件时留在队列里，后面的任务照常执行。运行结束后再读一次，用前后差值更新该运行类型的 c。登录失效或某个额度池为 0 时队列整体暂停，暂停状态存在 SQLite 里，条件解除后自动恢复。领取任务的事务里也会再看一次暂停状态，所以暂停只要在领取之前写入（例如心跳线程的读数），各类新任务都留在队列里，恢复后按原来的顺序领取。规则见[运维](operations.md#quota-reserve)。
+- **额度与暂停**（`kibitzbot.quota_guard.QuotaGuard`）：每个任务入队时带一个运行类型（`kibitzbot.quota.RunType`：新 issue、Reporter 或 Maintainer 的 Follow-up、第三方 Follow-up、Replay 修复前、Replay 修复后；重新打开任务不运行阶段，按新 issue 的类型入队，不受闸门约束）。取任务前先读一次额度，这次读数也是 Quota reserve 闸门（纯函数 `kibitzbot.quota.gate`）的输入：受闸门约束的任务不满足条件时留在队列里，后面的任务照常执行。运行结束后再读一次，用前后差值更新该运行类型的 c。登录失效或某个额度池为 0 时队列整体暂停，暂停状态存在 SQLite 里，条件解除后自动恢复。领取任务的事务里也会再看一次暂停状态，所以暂停只要在领取之前写入（例如心跳线程的读数），各类新任务都留在队列里，恢复后按原来的顺序领取。规则见[运维](operations.md#quota-reserve)。
 - **心跳**：`serve` 另起一个线程，每 5 分钟定时读一次额度，再按暂停状态和 live 积压算出 up 或 down，推送到 Uptime Kuma（`kibitzbot.heartbeat`）。运行进行中心跳照常推送。
 
 ## issue 状态机
@@ -72,6 +72,7 @@ clone 池 fetch 失败（任何阶段之前）─▶ failed
   - Verdict 即使没有报错，也要再按该阶段的 schema 校验一次，不符时按 `schema_invalid` 处理。
 - 运行开始时 issue 已经关闭的，不再分诊，记为 `skipped`。
 - 标记了“不再关闭”的 issue 再被判为 duplicate 时，关闭被拒绝，状态记为 `reported`。
+- `closed-duplicate` 的 issue 被重新打开（维护者重新打开，或 Reporter 回复后 bot 重新打开）时回到 `queued`，从头重新分诊。
 - 写入前的秘密扫描命中时，这次运行的写操作一条都不执行，issue 进入 `failed`。
 - `stopped` 状态属于 Follow-up（Maintainer 表示“有意设计”或“不是问题”），之后这个 issue 不再推进，运营者可以用 `kibitz retry` 让它重新分诊。
 
@@ -83,7 +84,7 @@ Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是�
 2. 否则依次执行：`classification_change`（重新打标签）、`rerun_reproduction`（续接会话跑 Reproduction，照常核查；profile 没有可执行平台时忽略并记录）、`reply_needed`（发回复）。重跑了 Reproduction 时总会发评论报告结果，issue 按结果进入 `reported` 或 `needs-info`；没有重跑时状态不变。
 3. `recorded_context`（平台、版本等）追加到 issue 的状态里。
 
-- **改判与标签**：新旧 Classification 按 profile 映射成标签后比较，映射到同一个标签（例如 `proposal` 和 `enhancement` 都映射到 `enhancement`）时不产生任何标签写操作。不同时，只移除 bot 自己按映射打上的旧分类标签：写入链路按写入记录核对，只有 bot 执行过添加、且之后没有移除过的标签才会被移除；执行添加时只把 issue 当时还没有的标签记为 bot 加的，issue 上已经有的同名标签（例如维护者先加的）不算；这份归属在发出添加请求之前就记下，GitHub 已执行、但回包丢失而重试时仍算 bot 加的；只在 Draft 里出现过的添加，移除也只出现在 Draft 里。`label_map` 以外的标签、维护者自己加的标签都不动。移除标签是一种写操作（`unlabel`），需要 `labels` 阶段，经过同一个阶段闸门和秘密扫描。
+- **改判与标签**：新旧 Classification 按 profile 映射成标签后比较，映射到同一个标签（例如 `proposal` 和 `enhancement` 都映射到 `enhancement`）时不产生任何标签写操作。不同时，只移除 bot 自己按映射打上的旧分类标签：写入链路按写入记录核对，只有 bot 执行过添加、且之后没有移除过的标签才会被移除；执行添加时只把 issue 当时还没有的标签记为 bot 加的，issue 上已经有的同名标签（例如维护者先加的）不算；这份归属在发出添加请求之前就记下，GitHub 已执行、但回包丢失而重试时仍算 bot 加的；只在 Draft 里出现过的添加，移除也只出现在 Draft 里。`label_map` 以外的标签、维护者自己加的标签都不动。移除标签是一种写操作（`unlabel`），和其他写操作一样在 `publish` 阶段执行、在 `shadow` 阶段转成 Draft，经过同一个阶段闸门和秘密扫描。
 - **语言**：回复跟随最近一条人发评论（bot 账号的评论除外）的语言，profile 的 `reply_language` 可以强制指定，这时各阶段的提示词也要求 agent 用这个语言写说明段。kibitzbot 按文字所属的书写系统判断（汉字、假名、谚文、西里尔字母），拉丁字母的语言都按英文骨架处理。
 - **失败**：Follow-up 的阶段失败或写入被秘密扫描拦下时，不产生任何写操作，issue 保持原来的状态，失败原因记在 `last_error`；之后的评论照常触发 Follow-up。`auth_failed`、`quota_exhausted` 时运行回到队列，规则与分诊相同。
 - **会话已删除**：issue 的会话文件过了保留期被删除后（见[清理与持久数据](#清理与持久数据)），再触发的 Follow-up 改为从头重新分诊。
@@ -160,14 +161,25 @@ Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出�
 
    容器关闭后，worktree 连同其中的 `.git` 都只当作数据：取补丁时，git 用的是在本次运行目录（状态卷上）里临时新建的私有仓库（自己的配置、索引和新对象，借用 `RunContext.source` 的对象），以 worktree 作工作区，并以本次运行的提交为基准，不使用服务的 `/tmp`。容器写进 `.git` 的过滤器驱动、fsmonitor hook 和其他配置都不会生效，worktree 里的属性文件在没有配置驱动时也不执行任何命令。git 存入任何内容之前，先只用 `lstat` 统计新增和改动的文件：未被忽略的新文件（边由 git 列出边统计），以及类型或大小与该提交不同的已跟踪文件。超过 10000 个文件或 32 MiB 时立即停止统计并结束列出文件的 git 进程，不取补丁，重跑判为失败，原因写进 `audit_problems`。agent 自己写的测试和小程序只有几 KB，构建产物通常已被忽略，这个上限让补丁在内存里和运行记录里都远小于服务的内存上限。应用补丁用的是宿主新建的干净 worktree，`git apply` 拒绝写进 `.git`、写到 worktree 之外或经符号链接写出去的路径。宿主读 Harness 日志目录时不跟随符号链接，也不读非普通文件。
 
-任一步不通过（包括重跑本身没能启动），`audit` 为 `failed`，Verdict 的 `outcome` 降级为 `not_reproduced`，`error_kind` 保持为空：这不算阶段失败。不通过的原因和降级记在运行摘要（`run.json` 的 `audit_problems`、`downgraded`）里。
+任一步不通过（包括重跑本身没能启动），`audit` 为 `failed`，Verdict 的 `outcome` 降级为 `not_reproduced`，`error_kind` 保持为空：这不算阶段失败。不通过的原因和降级记在运行摘要（`run.json` 的 `audit_problems`、`downgraded`）里。唯一的例外是候选 profile 的任务在重跑时发现镜像定义已不是排队时记录的那份：这时该阶段按 `runtime_error` 失败，见[候选 profile 的 Replay 任务](#候选-profile-的-replay-任务)。
 
 ### 清理与持久数据
 
 - 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要，Replay 重跑时还有 agent 的工作区补丁和重跑记录）另存，agy 日志含账号邮箱，只留本地。
 - **保留期**（`kibitzbot.retention`，`serve` 每小时检查一次，期限可配置，见[运维](operations.md#保留期)）：issue 关闭 30 天后删除它在会话存储里的目录（`live/<owner>/<name>/<number>`），并忘掉 issue 上的会话 ID；关闭后又 reopen 的不删。运行记录里的 agy 日志保留 14 天。MCP 执行记录和运行摘要跟着运行记录走，不随会话删除。删除只发生在配置的状态目录里：会话目录由仓库名和编号算出，必须落在会话存储之内；运行记录里只删名为 `agy.log` 的文件，符号链接不跟随。
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
-- 镜像按周期清理（默认每天一次）：只清理本实例的镜像。镜像名带实例的前缀（`RuntimeConfig.prefix`，默认 `kibitz`，例如 `kibitz-harness:<哈希>`），并带有记录前缀的标签；其中标签不是当前定义的（旧版本）和悬空的层被删除。共用一个 Docker daemon 的实例要用不同的前缀，彼此的镜像互不覆盖、互不清理。
+- 镜像按周期清理（默认每天一次）：只清理本实例的镜像。镜像名带实例的前缀（`RuntimeConfig.prefix`，默认 `kibitz`，例如 `kibitz-harness:<哈希>`），并带有记录前缀的标签；其中标签不是当前定义的（旧版本）和悬空的层被删除。排队中和运行中的候选 Replay 任务所用的候选镜像不算旧版本，照样保留（见[候选 profile 的 Replay 任务](#候选-profile-的-replay-任务)）。共用一个 Docker daemon 的实例要用不同的前缀，彼此的镜像互不覆盖、互不清理。
+
+## 候选 profile 的 Replay 任务
+
+`kibitz replay run <owner/name> <number> … --candidate <目录>` 用一份还没部署的 profile（候选 profile）排 Replay 任务，任务由服务在实时任务之间执行，不用停服务。全程只有服务的一个状态库和一把运行锁。
+
+- **读取与校验**：目录的布局和 `profiles_dir` 相同，即 profile YAML 加 `images/<名字>/` 镜像定义。命令从中找到目标仓库的 profile，按服务加载 profile 的规则校验格式，再核对仓库的标签（`kibitzbot.replay.candidate`、`Orchestrator.load_candidate`）。服务已加载的同名 profile 不参与；目标仓库也可以是服务没有 profile 的仓库。
+- **信任边界**（[ADR 0005](adr/0005-project-profiles-live-in-kibitzbot.md)）：候选目录本身、到 profile 文件为止的每一级目录和 profile 文件，以及 `images/`、profile 用到的镜像定义目录和其中的全部文件与子目录，都必须属于 root，组和其他人没有写权限，也不能是符号链接。不满足时命令拒绝排队，并指出是哪个路径。
+- **排队**：任务写进服务的状态库。每个任务记下候选标记、profile 文件内容的快照和它的 SHA-256、候选目录的位置，以及所用镜像定义的内容摘要（profile 直接写镜像名时没有这一项）。命令照常尝试拿运行锁，服务持锁时只排队，并提示由服务执行。
+- **身份**：profile 摘要和镜像定义摘要一起构成候选的身份，Replay 的样本选择、任务和结果都按身份分开（`ReplaySample.candidate`、`CandidateSnapshot.key`）。候选与已部署 profile 互不复用、互不顶替，同一 issue、同一提交也是如此；候选重新选样或排除样本，不改变已部署 profile 的样本、排队任务和计分。同一身份内照旧是“失败的重试，成功的跳过，除非 `--again`”；改了 profile 或镜像定义就是新身份，再跑时直接排队。
+- **执行**：服务按原来的通道顺序取任务，live 先于 Replay，一次一个，正在跑的任务不会被打断；候选任务和其他 Replay 任务一样受 Quota reserve 约束。执行时用快照里的 profile，不查服务加载的 profile。Exec container 的镜像定义从候选目录的 `images/` 读取（`RunContext.exec_images`），首次运行和复现核查的重跑都是如此；直接写镜像名的 profile 照旧把它当作镜像引用。每个阶段开始前重新核对镜像定义：已删除、读不了、内容与记录的摘要不同，或者不再满足上面的所有权要求时，任务以对应的原因失败（`failed: <阶段>: candidate Exec image definition …`），不使用改动后的定义。构建镜像时，运行环境先把定义复制到一个私有的临时目录，副本的摘要与记录一致才从副本构建，所以核对之后才改动的定义也不会被构建；不一致时该阶段失败，任务同样以上面的原因结束。复现核查的重跑遇到这种情况也按阶段失败处理，不算核查不通过。
+- **计分**：升档门槛只用已部署 profile 的样本和结果。`replay report` 在已部署 profile 的一节之后，按候选（profile 摘要和镜像定义摘要）各列一节，用快照里的 profile 计分，给出候选自己的样本数和各项指标（`kibitzbot.replay.report.score_candidate`）；仓库还没有已部署 profile 时也照样列出。同一 issue、同一提交上较新的候选结果不会顶替已部署 profile 的结果。
 
 ## issue 索引
 
@@ -217,12 +229,14 @@ GraphQL 的评论、关闭和关联事件、编辑历史每页最多 100 条，�
 
 ## 写操作与 Draft
 
-工作流在运行中计划写操作（👀、映射后的标签、评论、以 duplicate 关闭），运行成功结束后一并交给写入链路（`kibitzbot.writes.WritePublisher`），这是对 GitHub 写入的唯一入口：
+工作流在运行中计划写操作（👀、映射后的标签、评论、以 duplicate 关闭、重新打开），运行成功结束后一并交给写入链路（`kibitzbot.writes.WritePublisher`），这是对 GitHub 写入的唯一入口：
 
 1. **标签核对**：标签名对照仓库此刻已有的标签，仓库里没有的去掉。GitHub 收到不存在的标签会新建它，所以这一步保证 bot 从不新建标签。
-2. **阶段闸门**：实际写入阶段 = min(profile 的 `write_stage`, 运行时覆盖)，每条写请求发出前都从 SQLite 重新读取（在这条写入需要的读取之后，例如加标签前读 issue 当前的标签），所以 `kibitz project stage` 改了覆盖之后，下一次写入就生效：已经发出的写入保留，其后超出新阶段的写入转成 Draft。需要的阶段不高于实际阶段的写操作直接执行，高于的转成 Draft；标记了“不再关闭”的 issue，以及 bot 关闭过（因而已被 reopen）的 issue，关闭操作一律拒绝。同一次运行已经执行过的写操作不再重复（崩溃后续跑时适用），👀 每个 issue 只加一次。
+2. **阶段闸门**：写入阶段只有两级，从低到高为 `shadow` 和 `publish`。实际写入阶段 = min(profile 的 `write_stage`, 运行时覆盖)，每条写请求发出前都从 SQLite 重新读取（在这条写入需要的读取之后，例如加标签前读 issue 当前的标签），所以 `kibitz project stage` 把覆盖改成 `shadow` 之后，下一次写入就生效：已经发出的写入保留，其后的写入转成 Draft。实际阶段为 `publish` 时写操作直接执行，为 `shadow` 时转成 Draft；标记了“不再关闭”的 issue，以及 bot 关闭过（因而已被 reopen）的 issue，关闭操作一律拒绝。同一次运行已经执行过的写操作不再重复（崩溃后续跑时适用），👀 每个 issue 只加一次。
 3. **秘密扫描**（`kibitzbot.secret_scan`）：先扫描这次运行的全部对外文本，即要直接发出的评论、Draft（含渲染好的评论预览和 Verdict）；没有 Draft 时单独扫描 Verdict，所以结论不随写入阶段变化。有写操作要直接执行时，再扫描发布途中降档会转成的 Draft。命中时一条写操作都不执行，工作流把运行记为 `failed`，并通过告警接口（`kibitzbot.alerts`）发出只含模式名和位置的告警。告警对象构造时会对原因再做一次脱敏，任何告警都带不出秘密。
 4. **执行与 Draft**：逐条执行并记录，再把转成 Draft 的写操作发到 shadow 仓库：每个 issue 对应一个 Draft issue，之后的运行在它下面追加评论。新建 Draft issue 前先在 SQLite 记下这次尝试和发起它的任务，恢复时按标题找回已建好但未记录的 Draft issue，不重复新建：是本任务建的，就作为本任务的首帖登记；是别的任务建的（那个任务已被取代，例如 reopen 之后），就登记为那个任务的帖子，本任务的 Draft 照常追加在它下面。详见[运维](operations.md#写入阶段)。
+
+**重新打开**：Reporter 回复触发的重新打开任务（任务类型 `reopen`）不运行任何阶段，只把一条重新打开的写操作交给这条链路，照常经过阶段闸门、秘密扫描和写入记录：`publish` 下用更新 issue 状态的接口把 issue 设为打开，`shadow` 下只进 Draft，issue 保持关闭。任务先读 issue 的当前状态：仍然关闭时，GitHub 记录的关闭者必须是 App 自己，否则不发请求、也不进 Draft（触发策略里的“bot 关闭过”包括结果不明的关闭请求，这个请求可能其实没有生效，之后由人关闭）；已经打开的（例如维护者先重新打开了，或者上次请求已执行但回包丢失）不再发请求。issue 打开之后，任务自己完成“维护者重新打开 bot 关闭的 issue”的那套处理：标记“不再关闭”，清掉会话，结束这个 issue 未完成的分诊任务，排队一次从头开始的分诊。GitHub 为 App 自己的重新打开发来的 `reopened` 事件按 bot 事件忽略，所以这套处理挂在任务上，不依赖这个事件。评论里的 duplicate 提示据此分两种，见[运维](operations.md#评论内容)。
 
 评论由 `kibitzbot.render` 生成：模板骨架加 agent 的说明段，agent 撰写的文字先清洗（代码原样保留；用 GitHub 的 Markdown 解析器 cmark-gfm 核对每段原文读出的代码正好是保留的代码，并对照整条评论和把代码内容换成占位符的副本，有一项不符时各段整段清洗，用反引号或 `~` 写的代码当作普通文字；其余文字只留对 Reporter 的 @、去掉图片和仓库外链接，反引号转义；最后截断到配置的长度）。发出前再用 cmark-gfm 读一遍整条评论，出现图片或指向仓库外的链接时改为整段清洗，仍有就去掉所有标记字符。规则见[运维](operations.md#评论内容)。语言取 profile 的 `reply_language`，没有时取调用方给的语言来源，分诊评论用 Verdict 的 `reply_language`。
 

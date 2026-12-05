@@ -33,6 +33,8 @@ log = logging.getLogger(__name__)
 
 _TOKEN_MARGIN = timedelta(minutes=5)
 _PAGE = 100
+REQUEST_TIMEOUT = 30.0
+"""Seconds the client waits for one GitHub response before giving up on it."""
 _HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -89,6 +91,8 @@ class IssueSnapshot:
     issue: Issue
     open: bool
     is_pull_request: bool
+    closed_by: str | None = None
+    """Login of whoever made the close in effect; ``None`` for an open issue."""
 
 
 APP_SOURCE = "the kibitzbot App's installation token"
@@ -134,7 +138,7 @@ class GitHubApp:
         self._installation_lookup = installation_lookup
         self._public_read_installation = public_read_installation
         self._http = httpx.Client(
-            base_url=api_url, transport=transport, timeout=30.0, headers=_HEADERS
+            base_url=api_url, transport=transport, timeout=REQUEST_TIMEOUT, headers=_HEADERS
         )
         self._tokens: dict[int, tuple[str, datetime]] = {}
         self._lock = threading.Lock()
@@ -316,6 +320,7 @@ class GitHubApp:
             )
             for c in read_pages(self, repo, f"/issues/{number}/comments")
         )
+        closer = data.get("closed_by") or {}
         return IssueSnapshot(
             issue=Issue(
                 number=data["number"],
@@ -327,6 +332,7 @@ class GitHubApp:
             ),
             open=data["state"] == "open",
             is_pull_request="pull_request" in data,
+            closed_by=closer.get("login") if data["state"] != "open" else None,
         )
 
     # Writes (only ``kibitzbot.writes`` and the Draft publisher call these) ------------
@@ -364,6 +370,9 @@ class GitHubApp:
             f"/issues/{number}",
             json={"state": "closed", "state_reason": state_reason},
         )
+
+    def reopen_issue(self, repo: str, number: int) -> None:
+        self._repo("PATCH", repo, f"/issues/{number}", json={"state": "open"})
 
     # The App's own webhook (operator setup: ``kibitz webhook``) ----------------------
 

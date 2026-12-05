@@ -1,8 +1,8 @@
 """Write operations and their Shadow mode form: Drafts in the private shadow repository.
 
 A run plans its GitHub writes as ``WriteOp`` values. ``kibitzbot.writes.WritePublisher``
-runs them through the write-stage gate and the pre-write secret scan: operations above the
-project's effective write stage are not executed but drafted. Drafts go to one Draft
+runs them through the write-stage gate and the pre-write secret scan: in Publish mode they
+are executed, in Shadow mode they are drafted. Drafts go to one Draft
 issue per target issue in the shadow repository, with each later run appended as a
 comment.
 
@@ -24,7 +24,6 @@ from typing import Any
 
 from kibitzbot.github import GitHubApp, read_pages
 from kibitzbot.phases import AuditStatus, Phase
-from kibitzbot.profile import WriteStage
 
 APPROVE_COMMAND = "可以"
 WITHDRAW_COMMAND = "撤回"
@@ -37,20 +36,8 @@ class WriteKind(StrEnum):
     """Remove labels kibitzbot added earlier (a changed Classification)."""
     COMMENT = "comment"
     CLOSE = "close"
-
-    @property
-    def required_stage(self) -> WriteStage:
-        """Lowest write stage at which this operation is executed instead of drafted."""
-        return _REQUIRED_STAGE[self]
-
-
-_REQUIRED_STAGE = {
-    WriteKind.REACTION: WriteStage.LABELS,
-    WriteKind.LABELS: WriteStage.LABELS,
-    WriteKind.UNLABEL: WriteStage.LABELS,
-    WriteKind.COMMENT: WriteStage.COMMENTS,
-    WriteKind.CLOSE: WriteStage.CLOSE_DUPLICATES,
-}
+    REOPEN = "reopen"
+    """Reopen an issue kibitzbot closed (its Reporter replied)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +46,7 @@ class WriteOp:
     payload: dict[str, Any]
     """``reaction``: ``content``; ``labels`` and ``unlabel``: ``labels``; ``close``:
     ``state_reason``; ``comment``: ``kind`` (the report kind) and ``body`` (the rendered
-    comment)."""
+    comment); ``reopen``: nothing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,12 +71,12 @@ def render_draft(
     phases: Sequence[PhaseRecord],
     writes: Sequence[WriteOp],
     *,
-    stage: WriteStage = WriteStage.SHADOW,
     executed: Sequence[WriteOp] = (),
     refused: Sequence[tuple[WriteOp, str]] = (),
 ) -> str:
     """A Draft post: ``writes`` are the drafted operations; ``executed`` were carried out
-    directly at ``stage``; ``refused`` were blocked for the given reason."""
+    directly before the stage was lowered to ``shadow``; ``refused`` were blocked for the
+    given reason."""
     lines = [
         f"**kibitzbot Draft** · {run_label}",
         "",
@@ -101,14 +88,11 @@ def render_draft(
         "",
         f"Workflow result: {code_span(outcome)}",
         "",
-        f"Effective write stage: {code_span(stage)}",
-        "",
         "### Pending writes",
         "",
     ]
     for index, op in enumerate(writes, 1):
-        stage_note = f"(stage {code_span(op.kind.required_stage)})"
-        lines.append(f"{index}. {_describe(op)} {stage_note}")
+        lines.append(f"{index}. {_describe(op)}")
         if op.kind is WriteKind.COMMENT:
             lines[-1] += ":"
             lines += ["", fenced(op.payload["body"].rstrip("\n"), "markdown")]
@@ -143,6 +127,8 @@ def _describe(op: WriteOp) -> str:
         return "Remove labels " + ", ".join(code_span(label) for label in op.payload["labels"])
     if op.kind is WriteKind.CLOSE:
         return f"Close the issue as {code_span(op.payload['state_reason'])}"
+    if op.kind is WriteKind.REOPEN:
+        return "Reopen the issue"
     return f"Comment with the {code_span(op.payload['kind'])} report"
 
 

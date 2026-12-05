@@ -35,7 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,6 +60,7 @@ from kibitzbot.runtime.images import ExecImage
 from kibitzbot.runtime.mcp import McpServer, McpTool
 
 if TYPE_CHECKING:
+    from kibitzbot.context import ExecImages
     from kibitzbot.profile import ProjectProfile
     from kibitzbot.runtime.phase_runner import RerunSpec, RunSpec
 
@@ -848,12 +849,22 @@ class QuotaProbe:
         self.config.docker.remove_networks([self.network])
 
 
+def _holds(context: Path, digest: str | None) -> bool:
+    """Whether an image definition can still be read and has the recorded content."""
+    try:
+        return images.content_digest(context) == digest
+    except OSError:
+        return False
+
+
 class DockerBackend:
     """Run environments on a Docker daemon, plus the stores and caches they share.
 
     ``extra_tools`` are offered on every run's MCP server next to ``exec_command``;
     ``run_tools`` builds further tools for one run from its ``RunSpec`` (for example the
-    issue-index queries, bound to the run's ``RunContext.as_of``).
+    issue-index queries, bound to the run's ``RunContext.as_of``). ``retained_images``
+    lists image tags pruning keeps besides the current definitions' (the candidate Exec
+    images unfinished Replay jobs still need).
     """
 
     def __init__(
@@ -862,6 +873,7 @@ class DockerBackend:
         *,
         extra_tools: Sequence[McpTool] = (),
         run_tools: Callable[[RunSpec], Sequence[McpTool]] = lambda spec: (),
+        retained_images: Callable[[], Iterable[str]] = lambda: (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.config = config
@@ -869,6 +881,7 @@ class DockerBackend:
         self._docker = config.docker
         self._extra_tools = extra_tools
         self._run_tools = run_tools
+        self._retained_images = retained_images
         self._clock = clock
         self._harness_image: str | None = None
         self._infra_image: str | None = None
@@ -912,13 +925,15 @@ class DockerBackend:
         )
 
     def current_images(self) -> set[str]:
+        """Tags pruning keeps: the current Harness, infra and ``profiles_dir`` Exec
+        definitions', and ``retained_images``."""
         prefix = self.config.prefix
         definitions = [
             images.harness_definition(prefix),
             images.infra_definition(prefix),
             *images.exec_definitions(self.config.profiles_dir, prefix),
         ]
-        return {d.tag for d in definitions}
+        return {d.tag for d in definitions} | set(self._retained_images())
 
     @property
     def infra_image(self) -> str:
@@ -927,13 +942,41 @@ class DockerBackend:
             self._infra_image = images.ensure(self._docker, definition)
         return self._infra_image
 
-    def _exec_image(self, profile: ProjectProfile) -> ExecImage:
-        exec_image = images.exec_image(
-            profile.exec_image, self.config.profiles_dir, self.config.prefix
+    def _exec_image(self, profile: ProjectProfile, source: ExecImages | None = None) -> ExecImage:
+        """The profile's Exec image, built when it has a definition: from the service's
+        ``profiles_dir``, or for a candidate (``source``) from a private copy of its
+        definition that has the content recorded for it, so a definition changed after the
+        job was queued is never built (``DefinitionChanged``)."""
+        prefix = self.config.prefix
+        if source is None:
+            exec_image = images.exec_image(profile.exec_image, self.config.profiles_dir, prefix)
+            if exec_image.definition is not None:
+                images.ensure(self._docker, exec_image.definition)
+            return exec_image
+        exec_image = images.exec_image(profile.exec_image, source.profiles_dir, prefix)
+        if exec_image.definition is None and source.digest is None:
+            return exec_image
+        changed = images.DefinitionChanged(
+            f"the Exec image definition {profile.exec_image!r} under {source.profiles_dir} is"
+            " not the one recorded when the job was queued"
         )
-        if exec_image.definition is not None:
-            images.ensure(self._docker, exec_image.definition)
-        return exec_image
+        with tempfile.TemporaryDirectory(prefix=f"{prefix}-exec-") as scratch:
+            copy = Path(scratch) / "context"
+            if exec_image.definition is not None:
+                try:
+                    shutil.copytree(exec_image.definition.context, copy)
+                except OSError as exc:
+                    # Removed or made unreadable since it was looked up, or the copy's own
+                    # failure (a full scratch disk) while the definition is as recorded.
+                    if not _holds(exec_image.definition.context, source.digest):
+                        raise changed from exc
+                    raise
+            if not copy.is_dir() or images.content_digest(copy) != source.digest:
+                raise changed
+            definition = images.ImageDefinition(prefix, f"exec-{profile.exec_image}", copy)
+            tag = images.ensure(self._docker, definition)
+            egress = images.read_egress(copy / images.EGRESS_FILE)
+        return ExecImage(tag, egress, exec_image.definition)
 
     @staticmethod
     def _cache_name(profile: ProjectProfile) -> str:
@@ -942,7 +985,7 @@ class DockerBackend:
     def open(self, spec: RunSpec) -> RunEnvironment:
         harness = self.harness_image
         infra = self.infra_image
-        exec_image = self._exec_image(spec.profile)
+        exec_image = self._exec_image(spec.profile, spec.ctx.exec_images)
         self.pruner().maybe_prune(self.current_images())
         cache_name = self._cache_name(spec.profile)
         caches = self.caches()
@@ -977,7 +1020,7 @@ class DockerBackend:
         """A fresh Exec container around an existing worktree, with no Harness: for the
         Replay re-run of the commands a Reproduction claims."""
         infra = self.infra_image
-        exec_image = self._exec_image(spec.profile)
+        exec_image = self._exec_image(spec.profile, spec.exec_images)
         cache_dir = self.caches().acquire(self._cache_name(spec.profile))
         helper = self.helper
         pin_customization_dirs(spec.worktree)

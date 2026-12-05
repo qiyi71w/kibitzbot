@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from conftest import DESKTOP, SHADOW, TARGET, Env
+from conftest import DESKTOP, SHADOW, TARGET, Env, shadow_after_the_labels
 from kibitzbot.context import RunContext
 from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
@@ -43,10 +43,8 @@ NO_REPRO = classification_verdict(needs_reproduction=False)
 
 def pending_writes(body: str) -> dict[str, Any]:
     """The rendered comment and the list of operations a Draft post proposes."""
-    ops = re.findall(r"^\d+\. (.+?) \(stage", body, re.MULTILINE)
-    comment = re.search(
-        r"report \(stage [^\n]*:\n\n(`{3,})markdown\n(.*?)\n\1$", body, re.DOTALL | re.MULTILINE
-    )
+    ops = re.findall(r"^\d+\. ((?:Add|Remove|Comment|Close) .+?):?$", body, re.MULTILINE)
+    comment = re.search(r"report:\n\n(`{3,})markdown\n(.*?)\n\1$", body, re.DOTALL | re.MULTILINE)
     return {"ops": ops, "comment": comment.group(2) if comment else None}
 
 
@@ -454,9 +452,11 @@ def test_draft_opened_just_before_a_crash_is_the_one_later_runs_append_to(
 def test_draft_found_after_a_crash_is_the_runs_opening_post(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # At the labels stage the opening post lists the labels it executed; the resumed run
-    # skips them as done, so its own rendering differs from the Draft GitHub accepted.
-    env.set_profile(stage="labels")
+    # Lowered to Shadow mode after the labels, the opening post lists the writes executed
+    # before it; the resumed run skips them as done, so its own rendering differs from the
+    # Draft GitHub accepted.
+    env.set_profile(stage="publish")
+    shadow_after_the_labels(env)
     env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
     env.open_issue(1)
     with monkeypatch.context() as patch:
@@ -502,15 +502,15 @@ def test_draft_a_superseded_job_opened_gets_the_new_jobs_post_appended(
     duplicate = classification_verdict(
         primary=Primary.DUPLICATE, duplicate_of=12, needs_reproduction=False
     )
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(duplicate))])
     env.open_issue(1)
     env.step()
     assert env.drafts() == {}
-    # Reopened on GitHub, its webhook late. An operator rerun at the labels stage opens the
+    # Reopened on GitHub, its webhook late. An operator rerun in Shadow mode opens the
     # Draft issue; the process dies before the database records it.
     env.github.issues_of(TARGET)[1]["state"] = "open"
-    env.set_profile(stage="labels")
+    env.set_profile(stage="shadow")
     orchestrator = env.start([(Phase.CLASSIFICATION, succeeded(duplicate))])
     orchestrator.retry(TARGET, 1)
     with monkeypatch.context() as patch:

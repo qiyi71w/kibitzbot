@@ -89,7 +89,7 @@ runner = FakePhaseRunner(
 
 服务层（webhook、触发、队列、状态机、Draft）的测试从公开入口驱动：签名过的 webhook、`kibitz retry`、fake GitHub 和工作流 fake runner，断言 issue 状态、Draft 和发往 GitHub 的写请求。共用的搭建在 `tests/conftest.py`：`Env.start(script)` 在同一个 SQLite 文件上新建一套服务对象，再调用一次就相当于进程重启。
 
-- **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。它支持 bot 用到的写操作：建 issue、评论、加 reaction、加标签、关闭 issue（`PATCH`，带 `state_reason`）；和真实 GitHub 一样，加一个仓库里没有的标签会新建这个标签，所以测试能看出 bot 是否新建了标签。`labels_of`、`reactions_of`、`comments_of` 读出 issue 上的结果。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。`add_repo(..., installation_id=None)` 表示 App 没有安装；`public=True` 的仓库允许任何安装的 token 只读（GET 和 GraphQL），对应 `[github] public_read_installation`。`FakeRepo` 的 `files`、`languages`、`label_descriptions`、`fork_of` 供 `profile draft` 读取（默认分支的文件列表、blob、语言和标签说明）。
+- **fake GitHub**（`kibitzbot.testing.fake_github.FakeGitHub`）是内存里的 GitHub REST API：按 App 公钥校验 JWT，仓库请求必须带覆盖该仓库的安装 token，所有对仓库的写请求记在 `writes` 里。它支持 bot 用到的写操作：建 issue、评论、加 reaction、加标签、关闭和重新打开 issue（`PATCH`，关闭时带 `state_reason`，并把 `closed_by` 记为 App；测试模拟别人关闭时自己设置 `state` 和 `closed_by`）；和真实 GitHub 一样，加一个仓库里没有的标签会新建这个标签，所以测试能看出 bot 是否新建了标签。`labels_of`、`reactions_of`、`comments_of` 读出 issue 上的结果。`transport()` 交给 `GitHubApp(transport=...)`；`serve_http(fake)` 在本机随机端口上提供同一个 fake，给只接受 base URL 的场景（例如通过配置文件的 `api_url` 跑 CLI）。`generate_app_key()` 生成测试用的 App 密钥对。`add_repo(..., installation_id=None)` 表示 App 没有安装；`public=True` 的仓库允许任何安装的 token 只读（GET 和 GraphQL），对应 `[github] public_read_installation`。`FakeRepo` 的 `files`、`languages`、`label_descriptions`、`fork_of` 供 `profile draft` 读取（默认分支的文件列表、blob、语言和标签说明）。
 - **issue 索引的读取**：`FakeGitHub.put_item(repo, issue, timeline, thread)` 给一个 issue 或 pull request 设置 REST 返回的 JSON、timeline 和 GraphQL `issueOrPullRequest` 对象（`thread=None` 时 GraphQL 不给数据）；issues 列表和真实 GitHub 对没有 Pull requests 权限的 App 一样，只列 issue。GraphQL 的评论、timeline 和编辑历史按 `graphql_page_size`（默认 100）分页返回，调小它就能测多页的线程；`graphql_unavailable` 里列出的查询（按操作名：`Thread`、`ThreadComments`、`ThreadTimeline`、`ThreadEdits`、`CommentEdits`）只返回错误、不给数据。`rate_remaining` 让响应带上按 `core`、`graphql` 倒数的 `X-RateLimit-*` 头，重置时间是 `rate_clock`（默认当前时间）之后一分钟；把同一个假时钟交给 `GitHubApp(rate_clock=...)` 和 `IndexSync(sleep=...)`，额度下限的测试就不用真的等待。`revoked` 记录被撤销 token 的安装。截断边界的测试在 `tests/test_issue_index.py`：同一个截断之前的线程在截断之后发生各种变化，分别断言提示词候选和两个 MCP 工具都看不到。
 - **告警**：`kibitzbot.alerts.RecordingAlerter` 把告警记在 `alerts` 里，测试通过 `Env.alerter` 断言告警内容。
 - **写入阶段**：`Env.set_profile(stage=...)` 改写测试 profile 的写入阶段，下一次 `Env.start` 生效；运行时覆盖用 `kibitz project stage` 设置，`conftest.write_config` 生成 CLI 用的配置。
@@ -99,6 +99,7 @@ runner = FakePhaseRunner(
 - **Kuma 接收端**（`kibitzbot.testing.kuma.serve_kuma`）在本机随机端口上模拟 Kuma 的 push 监控，`pushes` 记录每次心跳的 `status` 和 `msg`。`Env.start(alerter=KumaAlerter(KumaPush(kuma.url)))` 让暂停立即推送 down，`Orchestrator.beat(push)` 推送一次心跳。
 - **CLI 读额度**：`[quota] agy_command` 可以指向 Harness fake（`python -m kibitzbot.testing.fake_agy --recording tests/fixtures/agy/usage-json`），`kibitz status` 就回放录制的 `agy usage --json`。
 - **Replay**：`tests/test_replay.py` 用本地 git 历史（修复分支经 merge 提交合入，之后还有新提交、标签和分支）和直接写入 `IndexStore` 的 issue、PR 记录驱动 `Orchestrator.queue_replay` 与队列。大多数用例用工作流 fake runner；检查运行记录的用例用真实的 `ContainerPhaseRunner` 加 fake 后端，断言每次运行（含第二步重跑）的 worktree 都来自该任务的受限 clone、只看得到截断提交及其祖先。
+- **端到端场景**（`kibitzbot.testing.scenario.Scenario`，用例在 `tests/test_scenarios.py`）：在一个目录里搭好 `serve` 需要的全部东西，按 `kibitz.toml` 用 `build_orchestrator` 在进程内建出服务：fake GitHub（目标仓库和 shadow 仓库，以及一个已关闭的早先 issue）、签名投递、工作流 fake runner 的脚本、Harness fake 回放的 `agy usage --json`（`set_quota` 决定读数）、本地 git 远端；第一次 `start` 时从 fake GitHub 对账建好 issue 索引。`serving` 改为在单独的进程里运行真正的 `kibitz serve`：它持有运行锁，经 HTTP 接收签名投递、经本地 HTTP 访问 fake GitHub，期间 CLI 命令（`kibitzbot.cli.main`）在同一份配置上运行；`prepare_onboarding` 加一个服务没有 profile 的仓库（一个由合并的 PR 修复的已关闭 issue 及对应的 git 历史）和它的候选 profile 目录；`hold` 让 fake GitHub 暂缓回答某个请求，用来在服务正忙着某个任务时做别的操作。不需要 Docker 和 agy 登录，进 CI。
 
 ## 真实 Harness 测试
 
@@ -191,8 +192,11 @@ Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：�
 
 ```bash
 kibitz replay run <owner/name> <number> [<number> ...]   # 选样本、入队、运行队列
+kibitz replay run <owner/name> <number> … --candidate <目录>  # 用目录里的候选 profile
 kibitz replay report [<owner/name>]                      # 指标与每次运行的明细
 ```
+
+`--candidate` 用一份还没部署的 profile 排任务，样本、任务和结果按候选的身份（profile 和镜像定义的内容摘要）与已部署 profile 的分开，下面“是否重跑”的规则在各自的身份内适用；目录要求和执行方式见[架构](architecture.md#候选-profile-的-replay-任务)。`replay report` 先列已部署 profile 的一节（标题带 `(deployed profile)`），再按候选各列一节，标题写明候选的 profile 摘要和镜像定义摘要（前 12 位），并注明 `not counted toward the stage gate`；候选的一节用它自己的快照计分，下面的指标和样本数都只算它自己的结果。仓库还没有已部署 profile 时只列候选的各节。
 
 `replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`）。是否重跑看每个版本在当前提交上的最新结果，也就是报告计分用的那一条：最新结果成功的版本不再重跑，加 `--again` 才会重跑；最新结果是失败（`failed: …`）的版本不加 `--again` 也会重新入队，不论它是从未成功过，还是成功之后用 `--again` 重跑时失败了（这时报告也按这次失败计，样本不算两版本都已评估）。所以恢复失败的批次时直接再执行一次 `replay run` 即可，加 `--again` 会把最新结果成功的版本也重跑一遍。重新选样时修复 PR 变了（比如 issue 被 reopen 后由另一个 PR 修复），两个版本的提交也随之改变：之前在旧提交上的结果不沿用、不计分，只在明细里列出；还在排队的旧任务被作废（`superseded: …`），两个版本按新的提交重新入队。作废的任务从未运行，不算结果：之后又选回原来的修复时，这两个版本照样重新入队，跑完之前不计入两版本都已评估的样本数。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
 

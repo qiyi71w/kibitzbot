@@ -19,7 +19,17 @@ New issue lifecycle::
 
 An issue kibitzbot must not close (marked never-close, or closed by kibitzbot before and so
 reopened since, see ``WritePublisher.refuses_close``) is never closed again: a duplicate
-Verdict on it ends ``reported`` and its close is refused.
+Verdict on it ends ``reported`` and its close is refused. The duplicate comment tells the
+Reporter that a reply reopens the issue only when the run closes it.
+
+Reopen (a job of kind ``reopen``, queued when the Reporter comments on an issue kibitzbot
+closed as a duplicate) runs no phase: it hands one ``reopen`` write to ``WritePublisher``,
+which in Shadow mode only drafts it, and the issue stays as it was. Once the issue is open
+again (the reopen was executed, or someone reopened the issue before the job ran) it is
+handled like a Maintainer's reopen of an issue kibitzbot closed: marked never-close, its
+conversation and unfinished triage jobs dropped, one triage from scratch queued. GitHub's
+``reopened`` webhook for kibitzbot's own reopen is ignored as a bot event, so the job does
+this itself.
 
 A job's first run (triage or Follow-up) fetches the default branch into the repository's
 clone in the clone pool and pins the job to the fetched commit. A job resumed after a
@@ -169,6 +179,7 @@ class TriageWorkflow:
         clock: Callable[[], datetime],
         explanation_limit: int,
         failure_watch: FailureWatch,
+        bot_login: str,
     ) -> None:
         self._store = store
         self._github = github
@@ -178,8 +189,11 @@ class TriageWorkflow:
         self._clock = clock
         self._explanation_limit = explanation_limit
         self._watch = failure_watch
+        self._bot_login = bot_login
 
     def run(self, job: Job, profile: ProjectProfile) -> JobOutcome:
+        if job.kind is JobKind.REOPEN:
+            return self._reopen(job, profile)
         if job.pinned_commit is None and self._store.completed_runs(job.id):
             # Begun by a release that did not pin commits: which commit its finished phases
             # saw is unknown, so the job starts over, its phases and conversation set aside
@@ -252,6 +266,8 @@ class TriageWorkflow:
             job.repo, job.number
         ):
             final = IssueState.REPORTED
+        # Whether the duplicate note promises a reopen on reply: only when the run closes it.
+        comment["closes"] = final is IssueState.CLOSED_DUPLICATE
         style = CommentStyle(
             language=reply_language(profile.reply_language, classification.reply_language),
             reporter=issue.author,
@@ -387,6 +403,41 @@ class TriageWorkflow:
             context=verdict.recorded_context,
             keep_state=prior,
         )
+
+    def _reopen(self, job: Job, profile: ProjectProfile) -> JobOutcome:
+        record = self._store.get_issue(job.repo, job.number)
+        if record is None or record.no_close:
+            return self._finish(job, "no reopen: the issue is marked never-close")
+        snapshot = self._github.issue(job.repo, job.number)
+        if not snapshot.open:
+            # kibitzbot may count a close as its own whose outcome it never learned; GitHub
+            # knows whether the close in effect is the App's or a person's.
+            closer = snapshot.closed_by or "unknown"
+            if closer.casefold() != self._bot_login.casefold():
+                return self._finish(job, f"no reopen: closed by {closer}")
+            result = self._writes.publish(
+                job,
+                profile,
+                snapshot.issue.title,
+                f"reopen (job {job.id})",
+                IssueState.QUEUED.value,
+                (),
+                [WriteOp(WriteKind.REOPEN, {})],
+            )
+            if result.blocked is not None:
+                return self._finish(job, f"failed: {result.blocked}")
+            if WriteKind.REOPEN.value not in self._store.executed_ops(job.repo, job.number, job.id):
+                return self._finish(job, "reopen drafted")
+        now = self._clock()
+        with self._store.transaction():
+            self._store.mark_reopened(job.repo, job.number, now)
+            self._store.set_closed(job.repo, job.number, None)
+            self._store.set_state(job.repo, job.number, IssueState.QUEUED, now)
+            self._store.enqueue(
+                Lane.LIVE, JobKind.TRIAGE, job.repo, job.number, f"reopen {job.id}", now
+            )
+            self._store.finish_job(job.id, "reopened: triage again", now)
+        return JobOutcome(False, "reopened: triage again")
 
     def _finish(self, job: Job, result: str) -> JobOutcome:
         self._store.finish_job(job.id, result, self._clock())

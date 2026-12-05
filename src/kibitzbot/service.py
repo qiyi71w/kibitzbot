@@ -20,6 +20,7 @@ import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,12 +40,13 @@ from kibitzbot.index.store import IndexStore
 from kibitzbot.index.sync import IndexSync
 from kibitzbot.phases import Phase
 from kibitzbot.profile import ProjectProfile
-from kibitzbot.profiles import load_profiles, missing_labels
+from kibitzbot.profiles import ProfileError, load_profiles, missing_labels
 from kibitzbot.quota import QuotaReader, RunType
 from kibitzbot.quota_guard import READ_INTERVAL, QuotaGuard
 from kibitzbot.quota_guard import decision as quota_decision
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
 from kibitzbot.replay import ReplaySetup
+from kibitzbot.replay import candidate as candidates
 from kibitzbot.replay.clone import clone_pool_sources
 from kibitzbot.replay.report import is_failure, latest_result
 from kibitzbot.replay.samples import select_sample
@@ -211,19 +213,29 @@ class ProjectRegistry:
             return None, "no profile"
         if key in self._checked:
             return profile, None
-        try:
-            labels = self._github.labels(profile.repo)
-        except NotInstalled as exc:
-            return None, f"project paused: {exc}"
-        missing = missing_labels(profile, labels)
-        if missing:
-            return None, "project paused: labels missing from repository: " + ", ".join(missing)
+        problem = label_problem(self._github, profile)
+        if problem is not None:
+            return None, f"project paused: {problem}"
         self._checked.add(key)
         return profile, None
 
     def repos(self) -> list[str]:
         """Repositories with a profile, paused or not."""
         return [profile.repo for profile in self._profiles.values()]
+
+
+def label_problem(github: GitHubApp, profile: ProjectProfile) -> str | None:
+    """Why ``profile`` cannot be used with its repository's labels (mapped labels missing,
+    or the App cannot read the repository at all); ``None`` when it can. Other failures to
+    read the labels raise."""
+    try:
+        labels = github.labels(profile.repo)
+    except NotInstalled as exc:
+        return str(exc)
+    missing = missing_labels(profile, labels)
+    if missing:
+        return "labels missing from repository: " + ", ".join(missing)
+    return None
 
 
 # Orchestrator -------------------------------------------------------------------------
@@ -264,7 +276,15 @@ class Orchestrator:
             store, github, DraftPublisher(github, shadow_repo), self.alerter, clock
         )
         self._workflow = TriageWorkflow(
-            store, github, runner, self._writes, clones, clock, explanation_limit, self.quota
+            store,
+            github,
+            runner,
+            self._writes,
+            clones,
+            clock,
+            explanation_limit,
+            self.quota,
+            self._bot_login,
         )
         self._retention = retention
         self._swept_at: datetime | None = None
@@ -330,8 +350,23 @@ class Orchestrator:
                 self.store.set_state(profile.repo, number, IssueState.QUEUED, now)
             return self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, profile.repo, number, "retry", now)
 
+    def load_candidate(self, directory: Path, repo: str) -> candidates.Candidate:
+        """``repo``'s candidate profile in ``directory`` (``kibitzbot.replay.candidate``),
+        checked as the service checks the profiles it loads, the repository's labels
+        included; ``CandidateError`` says why it cannot be queued."""
+        candidate = candidates.load_candidate(directory, repo)
+        problem = label_problem(self._github, candidate.profile)
+        if problem is not None:
+            raise candidates.CandidateError(f"{candidate.path}: {problem}")
+        return candidate
+
     def queue_replay(
-        self, repo: str, number: int, *, again: bool = False
+        self,
+        repo: str,
+        number: int,
+        *,
+        again: bool = False,
+        candidate: candidates.Candidate | None = None,
     ) -> tuple[ReplaySample, list[int]]:
         """Select the issue as a Replay sample and queue its pre-fix and post-fix jobs in
         the Replay lane. A version whose result on its commit (the latest job that ran
@@ -339,15 +374,27 @@ class Orchestrator:
         latest result failed is queued again. Results and queued jobs of an earlier
         selection on other commits (another fix) are not reused, nor are jobs superseded
         before they ran. An excluded sample is stored, so the report lists it, but not
-        queued."""
+        queued.
+
+        With ``candidate`` the jobs run with its snapshot instead of the service's profile
+        (which the repository need not have). Its sample, jobs and results are its own
+        (``CandidateSnapshot.key``): neither the deployed profile's nor another candidate's
+        are reused or replaced, and the rules above apply within each."""
         setup = self._replay_setup
         if setup is None:
             raise ValueError("Replay is not configured")
-        profile, problem = self._registry.active(repo)
-        if profile is None:
-            raise ValueError(f"{repo}: {problem}")
+        if candidate is None:
+            profile, problem = self._registry.active(repo)
+            if profile is None:
+                raise ValueError(f"{repo}: {problem}")
+        else:
+            profile = candidate.profile
+        snapshot = candidate.snapshot if candidate is not None else None
         now = self._clock()
-        sample = select_sample(setup.index, setup.sources, profile.repo, number, now)
+        sample = replace(
+            select_sample(setup.index, setup.sources, profile.repo, number, now),
+            candidate=snapshot.key if snapshot is not None else "",
+        )
         queued = []
         with self.store.transaction():
             self.store.save_replay_sample(sample)
@@ -359,7 +406,7 @@ class Orchestrator:
                 replayed = result is not None and not is_failure(result)
                 if commit is not None and (again or not replayed):
                     queued.append(
-                        self.store.enqueue_replay(kind, profile.repo, number, commit, now)
+                        self.store.enqueue_replay(kind, profile.repo, number, commit, now, snapshot)
                     )
         return sample, queued
 
@@ -521,24 +568,13 @@ class Orchestrator:
                     counters=counters,
                     profile=profile,
                     mention=self._mention,
-                    closed_by_bot=record is not None
-                    and not record.no_close
-                    and self.store.bot_closed(repo, number),
+                    closed_by_bot=record is not None and self.store.bot_closed(repo, number),
+                    no_close=record is not None and record.no_close,
                     now=now,
                 )
             )
             if decision.marks_no_close:
-                self.store.set_no_close(repo, number)
-                self.store.reset_session(repo, number)
-                # A queued triage of the issue may hold Verdicts and writes from before the
-                # reopen: it ends, and the triage queued below starts from scratch.
-                for job in self.store.unfinished_jobs(Lane.LIVE):
-                    if (
-                        job.kind is JobKind.TRIAGE
-                        and job.repo.casefold() == repo.casefold()
-                        and job.number == number
-                    ):
-                        self.store.finish_job(job.id, "superseded: issue reopened", now)
+                self.store.mark_reopened(repo, number, now)
             if decision.action is Action.SKIP:
                 self.store.set_state(repo, number, IssueState.SKIPPED, now)
             elif decision.action is Action.TRIAGE:
@@ -546,6 +582,11 @@ class Orchestrator:
                 job_id = self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, repo, number, delivery, now)
                 if decision.counts_toward_limit:
                     self.store.log_trigger(repo, event.actor, now, accepted=True)
+            elif decision.action is Action.REOPEN:
+                # Not gated by the Quota reserve: the reopen runs no phase and spends no quota.
+                self.store.enqueue(
+                    Lane.LIVE, JobKind.REOPEN, repo, number, delivery, now, run_type=RunType.TRIAGE
+                )
             elif decision.action is Action.FOLLOW_UP and decision.run_at is not None:
                 self._add_follow_up_event(
                     delivery, repo, number, event, comment_id, now, FollowUpStatus.PENDING
@@ -715,7 +756,7 @@ class Orchestrator:
                 return
             runs = self.store.run_count(job.id)
             try:
-                profile, problem = self._registry.active(job.repo)
+                profile, problem = self._job_profile(job)
                 if profile is None:
                     now = self._clock()
                     with self.store.transaction():
@@ -742,6 +783,17 @@ class Orchestrator:
     ) -> None:
         if self.store.run_count(job.id) > runs:
             self.quota.after_run(job, before, finished=finished)
+
+    def _job_profile(self, job: Job) -> tuple[ProjectProfile | None, str | None]:
+        """The profile the job runs with: a candidate Replay job's snapshot, else the
+        service's own profile when usable (else ``None`` and why not)."""
+        snapshot = self.store.replay_job(job.id).candidate if job.kind.is_replay else None
+        if snapshot is None:
+            return self._registry.active(job.repo)
+        try:
+            return candidates.snapshot_profile(snapshot), None
+        except ProfileError as exc:
+            return None, str(exc)
 
     def _run_job(self, job: Job, profile: ProjectProfile) -> JobOutcome:
         if not job.kind.is_replay:
@@ -834,10 +886,18 @@ def container_runner(config: Config) -> ContainerPhaseRunner:
 
     The issue index in the config's database supplies each run's ``search_issues`` and
     ``fetch_issue_thread`` tools (cut off at the run's ``as_of``) and the duplicate
-    candidates of the Classification prompt; an empty index gives no candidates.
+    candidates of the Classification prompt; an empty index gives no candidates. Image
+    pruning keeps the candidate Exec images that unfinished Replay jobs in the database
+    still need.
     """
     index = IssueIndex(IndexStore(config.database))
-    backend = DockerBackend(runtime_config(config), run_tools=index.tools_for)
+    store = Store(config.database)
+    runtime = runtime_config(config)
+    backend = DockerBackend(
+        runtime,
+        run_tools=index.tools_for,
+        retained_images=lambda: candidates.retained_images(store, runtime.prefix),
+    )
     return ContainerPhaseRunner(
         backend=backend,
         runs_dir=backend.layout.runs,

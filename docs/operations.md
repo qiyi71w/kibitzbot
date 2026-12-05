@@ -96,7 +96,7 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | 命令 | 作用 |
 |---|---|
 | `kibitz serve` | 启动 webhook 服务（`127.0.0.1:<port>`，入口 `POST /webhook/github`）和运行队列 |
-| `kibitz status` | 已加载和被拒绝的 profile 及各项目的实际写入阶段、运行中和排队的任务、各 issue 的状态和失败原因；当场读一次额度，显示两个额度池、队列是否暂停、各类运行的预留线和能否开跑，以及心跳现在会报 up 还是 down |
+| `kibitz status` | 已加载和被拒绝的 profile 及各项目的实际写入阶段、运行中和排队的任务、已收到还没路由的投递数（`deliveries not yet routed`）、各 issue 的状态和失败原因；当场读一次额度，显示两个额度池、队列是否暂停、各类运行的预留线和能否开跑，以及心跳现在会报 up 还是 down |
 | `kibitz drafts` | 每个 Draft 对应的原 issue、shadow 仓库里的编号、帖子数和最近一次评审结论 |
 | `kibitz retry <owner/name>#<n>` | 为一个 issue 排一次分诊，不经过触发策略 |
 | `kibitz project stage <owner/name> <stage>` | 设置项目写入阶段的运行时覆盖（急停开关），见[写入阶段](#写入阶段) |
@@ -105,8 +105,8 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | `kibitz index sync <owner/name> [--full]` | 立即对账一个仓库的 issue 索引（第一次是回填），见 [issue 索引](#issue-索引) |
 | `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
 | `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
-| `kibitz replay run <owner/name> <number> [<number> ...] [--again]` | 对已关闭、有修复 PR 的 issue 选样本，排入修复前、修复后两个 Replay 任务并运行队列，见[开发与测试](development.md#replay) |
-| `kibitz replay report [<owner/name>]` | 各项目的 Replay 指标和每次运行的明细，用于[升档门槛](#升档门槛) |
+| `kibitz replay run <owner/name> <number> [<number> ...] [--again] [--candidate <目录>]` | 对已关闭、有修复 PR 的 issue 选样本，排入修复前、修复后两个 Replay 任务并运行队列，见[开发与测试](development.md#replay)；服务持有运行锁时只排队，由服务执行。`--candidate` 改用目录里还没部署的候选 profile，见[架构](architecture.md#候选-profile-的-replay-任务) |
+| `kibitz replay report [<owner/name>]` | 各项目的 Replay 指标和每次运行的明细：已部署 profile 的一节用于[升档门槛](#升档门槛)；候选 profile 的结果按快照各列一节，不计入门槛 |
 | `kibitz credentials install (--from-volume <卷> \| --files <token> <scope>)` | 把 agy 登录复制进凭据存储，见 [agy 凭据](#agy-凭据) |
 | `kibitz credentials status` | 凭据存储里有没有登录及其指纹 |
 | `kibitz webhook set-url <https URL>` | 把 App 的 webhook 指向这个地址，secret 取自 `[github] webhook_secret_file`（不显示），格式为 JSON，校验 TLS |
@@ -141,38 +141,36 @@ profile 的 Exec 镜像在第一次需要时由服务构建，标签带定义内
 
 ## 写入阶段
 
-bot 对目标仓库的写操作分四级开放，从低到高：
+bot 对目标仓库的写操作分两级开放：
 
 | 阶段 | 直接执行的写操作 |
 |---|---|
 | `shadow` | 无，全部转成 Draft |
-| `labels` | 👀、标签 |
-| `comments` | 👀、标签、评论 |
-| `close-duplicates` | 👀、标签、评论、以 duplicate 关闭 |
+| `publish` | 全部：👀、标签、移除标签、评论、以 duplicate 关闭、重新打开 |
 
-- 每个项目在 profile 的 `write_stage` 里声明阶段。**实际阶段**是 profile 的阶段和运行时覆盖中较低的那个，永远不会高于 profile。`kibitz status` 对每个项目显示实际阶段、profile 阶段和覆盖。
-- 高于实际阶段的写操作不执行，转成 Draft，发到 shadow 仓库（见 [Shadow mode](#shadow-mode)）。同一次运行里已经执行的写操作也列在 Draft 里，方便对照。
-- 👀 在收到触发分诊的事件时就加上，不等运行结束；实际阶段低于 `labels` 时它出现在这次运行的 Draft 里。
+- 每个项目在 profile 的 `write_stage` 里声明阶段，只能是 `shadow` 或 `publish`。写了其他值（包括旧版本的 `labels`、`comments`、`close-duplicates`）的 profile 不会加载，`kibitz profile validate` 报告拒绝，并列出合法取值。**实际阶段**是 profile 的阶段和运行时覆盖中较低的那个，永远不会高于 profile。`kibitz status` 对每个项目显示实际阶段、profile 阶段和覆盖。
+- 实际阶段是 `shadow` 时，写操作不执行，转成 Draft，发到 shadow 仓库（见 [Shadow mode](#shadow-mode)）。一次运行发布到一半被降到 `shadow` 时，这次发布在降档前已经执行的写操作也列在 Draft 里，方便对照；收到事件时就加上的 👀 不在其中。
+- 👀 在收到触发分诊的事件时就加上，不等运行结束；实际阶段是 `shadow` 时它出现在这次运行的 Draft 里。
 - 标签只用 profile 映射过、仓库里也确实存在的标签；`needs-info` 状态按 profile 中 `needs-info` 的映射打标签。没有映射的不打；映射了但写入时仓库里已经没有的标签也不打，bot 从不新建标签。
 - 以 duplicate 关闭时 `state_reason` 为 `duplicate`。bot 关闭过的 issue 被 reopen 后，bot 从头重新分诊（新的会话），并永久标记“不再关闭”：之后对它的任何关闭都被拒绝并记录下来；这次运行有 Draft 时，Draft 把它列为被拒绝的写操作。reopen 送到时如果这个 issue 还有排队中的分诊任务（例如退回队列的重跑），这个任务作废，它已完成的阶段不再复用。bot 关闭过、现在又是打开状态的 issue，即使 reopen 事件还没送到或还没处理，关闭同样被拒绝；队列每取一个任务之前都先处理已收到的事件。
 - 发出关闭请求之前先在 SQLite 记下这次关闭。GitHub 明确拒绝（4xx）时清掉记录；响应丢失、结果不明时，这个 issue 按“bot 关闭过”处理，不会再关一次，之后的 reopen 同样设下“不再关闭”标记并从头重新分诊。
-- 把项目调到 `shadow` 以上之前，要先满足[升档门槛](#升档门槛)。私有的测试沙盒仓库可以在受控测试时临时调高，测完恢复成 `shadow`；生产项目不为测试上调。
+- 把项目调到 `publish` 之前，要先满足[升档门槛](#升档门槛)。私有的测试沙盒仓库可以在受控测试时临时调高，测完恢复成 `shadow`；生产项目不为测试上调。
 
 ### 升档门槛
 
-升档看 bot 整体的判断质量，不按项目分别计算：单个项目的样本往往太少，算出的比率波动大。把所有项目的 Replay 结果合在一起（看不带参数的 `kibitz replay report`，它列出每个项目），满足下面四项后，运营者可以把任何已接入项目的 profile `write_stage` 调到 `shadow` 以上：
+升档看 bot 整体的判断质量，不按项目分别计算：单个项目的样本往往太少，算出的比率波动大。把所有项目的 Replay 结果合在一起（看不带参数的 `kibitz replay report`，它列出每个项目；每个项目只看标题带 `(deployed profile)` 的一节），满足下面四项后，运营者可以把任何已接入项目的 profile `write_stage` 调到 `publish`：
 
 - 各项目 `<n> evaluated on both versions` 之和至少 40。`<n>` 在报告第二行 `samples: <a> selected, <b> runnable, <c> excluded; <n> evaluated on both versions`，是修复前、修复后两个版本都已跑完且都没有失败的样本数；
 - 各项目 Classification 一致率（`Classification agreement (pre-fix only)`）的分子之和除以分母之和 ≥ 80%（报告的比率写成 `命中/分母 (百分比)`）；
 - 各项目修复后“已修复”识别率（`post-fix "fixed" recognition`）的分子之和除以分母之和 ≥ 70%；
 - 各项目修复前的重复误判（`pre-fix duplicate misjudgments`）都是 0。
 
-门槛只算当前部署的版本跑出的结果：改了阶段提示词、Harness 设置或 agy 版本之后，用 `replay run … --again` 重跑再计算。参与计算的项目可以是只做 Replay、不启用 live 分诊的仓库（App 没有安装在上面，Replay 只读取公开内容）。
+门槛只算当前部署的版本跑出的结果：改了阶段提示词、Harness 设置或 agy 版本之后，用 `replay run … --again` 重跑再计算。参与计算的项目可以是只做 Replay、不启用 live 分诊的仓库（App 没有安装在上面，Replay 只读取公开内容）。候选 profile（`replay run --candidate`）跑出的结果不计入：报告把它们按快照单独列出，标题带 `not counted toward the stage gate`；同一 issue、同一提交上较新的候选结果也不会顶替已部署 profile 的结果。
 
 - 各项的计分口径见[开发与测试](development.md#运行与报告)：一致率不计没有可映射标签的 issue，阶段失败的运行不打分，比率后面的分母就是实际计入的运行数。`reproduction confirmed` 只作参考，不是门槛。
 - Replay 的运行不开放 `search_web`，live 运行开放，所以 Replay 的分数衡量的是不带搜索的配置；带搜索的 live 配置可以参考 Shadow mode 下 Draft 的评审结果，评审不是门槛。
 - Draft 的评审记在运营者回复时最新的那份 Draft 帖子上（帖子和回复都按 GitHub 上的创建时间比较，同一秒内按评论编号先后；回复的 webhook 晚到、帖子在本地登记得晚也一样），`kibitz drafts` 显示的是每个 Draft 最近一份帖子上最后作出的结论；之后的运行追加新帖子时，这份 Draft 回到未评审，要重新评审。
-- 达到门槛后，调到哪个阶段由运营者决定，可以不经过中间阶段：改 profile 的 `write_stage`，部署后重启 `kibitz serve`（profile 在服务启动时加载），`kibitz status` 核对实际阶段。任何时候都可以用下面的急停开关退回 `shadow`。
+- 达到门槛后，是否调到 `publish` 由运营者决定：把 profile 的 `write_stage` 改成 `publish`，部署后重启 `kibitz serve`（profile 在服务启动时加载），`kibitz status` 核对实际阶段。任何时候都可以用下面的急停开关退回 `shadow`。
 
 ### 急停开关
 
@@ -180,17 +178,28 @@ bot 对目标仓库的写操作分四级开放，从低到高：
 kibitz project stage <owner/name> shadow
 ```
 
-运行时覆盖存在 SQLite 里，从下一次写入起生效，不需要重启 `serve`：每条写操作执行前都重新读取实际阶段，所以一次运行发布到一半时降档，已经发出的写入保留，其后超出新阶段的写入转进 Draft。覆盖可以设成任何阶段，但实际阶段不会高于 profile：例如 profile 是 `labels`、覆盖设成 `close-duplicates`，实际阶段仍是 `labels`。急停之后要恢复，就把覆盖设回 profile 的阶段：
+运行时覆盖存在 SQLite 里，从下一次写入起生效，不需要重启 `serve`：每条写操作执行前都重新读取实际阶段，所以一次运行发布到一半时降档，已经发出的写入保留，其后的写入转进 Draft。覆盖只能设成 `shadow` 或 `publish`，其他值命令直接报错；实际阶段不会高于 profile：profile 是 `shadow`、覆盖设成 `publish`，实际阶段仍是 `shadow`。急停之后要恢复，就把覆盖设回 profile 的阶段：
 
 ```bash
-kibitz project stage <owner/name> close-duplicates   # 与 profile 的 write_stage 相同
+kibitz project stage <owner/name> publish   # 与 profile 的 write_stage 相同
 ```
 
-命令输出设置后的实际阶段，例如 `<owner/name>: write stage shadow (profile close-duplicates, override shadow)`。
+命令输出设置后的实际阶段，例如 `<owner/name>: write stage shadow (profile publish, override shadow)`。
+
+从四级写入阶段的旧版本升级时，状态库打开时删除设成 `labels`、`comments` 或 `close-duplicates` 的覆盖，之后这些项目按 profile 的阶段运行；`shadow` 覆盖保留。
 
 ## 评论内容
 
-bot 在 issue 下只发一条评论。评论的骨架由模板生成：Classification（bug 附优先级）、复现结论与可以重跑的命令和关键输出、当前平台无法复现时所需的平台和静态检查内容、需要补充的信息、重复或已修复的指向。Classification 为 `duplicate` 时，指向下面附一句固定提示：不是重复的话请回复说明区别，维护者会复核。复现核查没通过时，评论只说明执行记录未能证实复现，不列命令，也不带 agent 写的复现摘要和复现说明；这些内容和核查结论仍留在 Draft 的 Verdict 里供运营者查看。骨架标题有中文和英文两套，其他语言用英文标题；语言取 profile 的 `reply_language`，没有时取 Verdict 的 `reply_language`。
+bot 每次分诊在 issue 下只发一条评论（之后的 Follow-up 回复、重新分诊各自再发）。评论的骨架由模板生成：Classification（bug 附优先级）、复现结论与可以重跑的命令和关键输出、当前平台无法复现时所需的平台和静态检查内容、需要补充的信息、重复或已修复的指向。复现核查没通过时，评论只说明执行记录未能证实复现，不列命令，也不带 agent 写的复现摘要和复现说明；这些内容和核查结论仍留在 Draft 的 Verdict 里供运营者查看。骨架标题有中文和英文两套，其他语言用英文标题；语言取 profile 的 `reply_language`，没有时取 Verdict 的 `reply_language`。
+
+Classification 为 `duplicate` 时，指向下面附一句固定提示。提示按这次运行的写操作计划里是否有一个不会被拒绝的关闭来选，与写入阶段无关（`shadow` 下关闭只进 Draft，提示照样按计划选）：
+
+| 情况 | 英文 | 中文 |
+|---|---|---|
+| 计划关闭：指明了原 issue，关闭也不会被拒绝 | If this is not a duplicate, reply with what differs and the issue will be reopened for another look. | 如果这不是重复问题，请回复说明区别，issue 会重新打开并重新分诊。 |
+| 不关闭：没有指明原 issue，或者关闭会被拒绝（issue 有“不再关闭”标记，或者 bot 关闭过、它已被重新打开） | If this is not a duplicate, reply with what differs. | 如果这不是重复问题，请回复说明区别。 |
+
+其他语言用英文提示。
 
 agent 撰写的文字（说明段、复现摘要、静态检查内容等）放进评论前会清洗。其中的代码原样保留：不跨行的行内代码和围栏代码块（包括写在引用块、列表里的）不清洗，GitHub 照样把它显示为代码，`Foo<B>`、`![x](…)`、`@user` 这类内容在代码里不会成为标签、图片、链接或提及；代码两边的反引号数量可能和原文不同。发出前 bot 按 GitHub 的解析方式检查两件事：每段原文里 GitHub 读出的代码正好是 bot 保留的这些代码，内容和顺序都一致（例如 bot 对围栏代码块在哪里结束的判断和 GitHub 不同，或者原文里有缩进 4 格的代码块，就不一致）；整条评论里，代码没有改变它前后文字的显示（例如文字里的链接、标签或别处定义的引用把代码的反引号读了进去，或者代码在表格里被 `|` 拆开）。任何一项不满足，各段文字就整段清洗：原文里用反引号或 `~` 写的代码当作普通文字，不再显示为代码；缩进 4 格的代码块仍显示为代码，内容和普通文字一样清洗过。修复位置、需要补充的信息这些单行显示的字段，先把换行和连续空白合并成一个空格，再按同样的方式处理，其中只有行内代码；所需平台本来就显示在代码格式里，整段清洗。代码以外的文字（整段清洗时是全部文字）按以下规则清洗：
 
@@ -208,6 +217,20 @@ agent 撰写的文字（说明段、复现摘要、静态检查内容等）放�
 最后 bot 按 GitHub 的解析方式检查整条评论：不显示图片，链接只指向目标仓库（或评论里的脚注）。不满足时各段整段清洗；仍不满足时，各段去掉所有 `[`、`]`、`(`、`)`、`<`、`>`、`!`、`@`、`&` 和全部裸网址后再发出。这项检查不读原始 HTML，原始 HTML 由上面去掉标签的规则处理。
 
 相关代码（`code_refs`）只显示路径加行号或符号（如 `src/paths.py:12`、`src/registry.py:lookup`），后面的其他内容一律不显示，写在代码格式里；代码格式里的换行和连续空白合并成一个空格。
+
+### Reporter 回复后重新打开
+
+bot 以 duplicate 关闭 issue 之后，Reporter 在这个 issue 下发新评论，bot 就把 issue 重新打开。三个条件全部满足才算：
+
+- 事件是新评论，作者是 issue 的作者；编辑评论、其他人的评论、bot 自己的评论都不算；
+- issue 当前关闭，而且是 bot 实际执行的关闭；关闭只出现在 Draft 里、之后由人手动关闭的，以及维护者关闭的，都不算。执行前 bot 再向 GitHub 核对一次关闭者：bot 的关闭请求结果不明、其实没有生效，之后由人关闭的 issue，同样不重新打开；
+- issue 没有“不再关闭”标记。
+
+已关闭 issue 上的其他事件仍然忽略。重新打开不调用 agent、不占额度，不受 Quota reserve 约束；队列整体暂停（登录失效、额度耗尽）时照样等待恢复。
+
+实际阶段为 `publish` 时直接重新打开，之后的处理和维护者重新打开 bot 关闭的 issue 相同（见[写入阶段](#写入阶段)）：永久标记“不再关闭”，从头重新分诊一次。重新打开本身不发评论；重新分诊照常发结论评论，再次判为 duplicate 时不关闭，状态记为 `reported`，提示用不关闭的那种。因为有了“不再关闭”标记，同一个 issue 最多重新打开一次。
+
+实际阶段为 `shadow` 时（例如关闭之后用急停开关降到了 `shadow`），重新打开只出现在 Draft 里，issue 保持关闭。Draft 的评审只记录结论，回复 `可以` 也不会执行；运营者认可时自己在 GitHub 上重新打开 issue，按维护者重新打开处理。
 
 ## 写入前的秘密扫描
 
@@ -283,10 +306,10 @@ Kuma push 地址是秘密：只放在 `kuma_push_url_file` 指向的文件里（
 
 ## Shadow mode
 
-Shadow mode 是写入阶段为 `shadow` 的项目所处的模式：bot 照常处理事件，但不往目标仓库写任何东西，每次运行计划的写操作（👀、标签、评论、以 duplicate 关闭）都转成 Draft，发到配置的 shadow 仓库。实际阶段高于 `shadow` 时，只有超出阶段的那部分写操作转成 Draft。
+Shadow mode 是实际写入阶段为 `shadow` 的项目所处的模式：bot 照常处理事件，但不往目标仓库写任何东西，每次运行计划的写操作（👀、标签、评论、以 duplicate 关闭）都转成 Draft，发到配置的 shadow 仓库。与之相对的是 `publish` 阶段的 Publish mode，写操作全部直接执行。
 
 - 每个 issue 对应 shadow 仓库里的一个 Draft issue，标题形如 `Draft: <owner/name> issue <n>`。第一次运行的内容是 Draft issue 的正文，之后的运行在下面追加评论。新建 Draft issue 之前先在 SQLite 里记下这次尝试；如果 GitHub 已经建好、本地还没来得及记录时进程退出（或响应丢失），恢复后按标题在 shadow 仓库里找到它，把它记为这次运行的首帖，不再追加评论，也不会再建第二个。
-- Draft 包括：原 issue 的引用、实际写入阶段、待执行的写操作（以及每项写操作需要的写入阶段；评论是渲染好的全文）、已执行和被拒绝的写操作、各阶段的 Verdict 和核查结论。
+- Draft 包括：原 issue 的引用、待执行的写操作（评论是渲染好的全文）、已执行和被拒绝的写操作、各阶段的 Verdict 和核查结论。
 - 原 issue 的引用写在代码格式里，原 issue 标题、渲染好的评论和 Verdict 放在代码块里，GitHub 不会因此生成链接、@ 提及或交叉引用，原 issue 的时间线上不会出现任何痕迹。
 - 失败的运行不产生 Draft。
 - **评审**：运营者在 Draft issue 下回复一条只有 `可以`（通过）或 `撤回`（撤回）的评论，结论记在当时最新的那份 Draft 帖子上，`kibitz drafts` 显示最近的结论。其他账号的评论、其他内容的评论都被忽略。shadow 仓库的事件只用来收评审，不会触发分诊。

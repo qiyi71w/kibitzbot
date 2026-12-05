@@ -52,7 +52,7 @@ NEEDS_REPRO = classification_verdict()
 def triaged(
     env: Env,
     *numbers: int,
-    stage: str = "comments",
+    stage: str = "publish",
     classification: object = NO_REPRO,
     script: list | None = None,
 ) -> None:
@@ -470,7 +470,7 @@ def test_change_between_classifications_mapped_to_one_label_writes_no_label(
     env: Env,
 ) -> None:
     (env.profiles / "widgets.yaml").write_text(
-        profile_yaml(TARGET, stage="comments").replace("proposal: null", "proposal: enhancement")
+        profile_yaml(TARGET, stage="publish").replace("proposal: null", "proposal: enhancement")
     )
     env.start(
         [
@@ -530,7 +530,7 @@ def test_a_label_kibitzbot_only_drafted_is_never_removed(env: Env) -> None:
     env.github.issues_of(TARGET)[1]["labels"].append({"name": "bug"})  # set by a Maintainer
     comment(env, REPORTER, "It is more of a feature request.")
     change = ClassificationChange(Primary.ENHANCEMENT, Priority.NONE, 0, "")
-    env.set_profile(stage="labels")
+    env.set_profile(stage="publish")
     env.start([(Phase.FOLLOW_UP, succeeded(follow_up_verdict(classification_change=change)))])
     release(env)
 
@@ -539,7 +539,7 @@ def test_a_label_kibitzbot_only_drafted_is_never_removed(env: Env) -> None:
 
 
 def test_change_keeps_the_label_a_maintainer_added_before_kibitzbot_did(env: Env) -> None:
-    env.set_profile(stage="comments")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
     env.open_issue(1)
     env.github.issues_of(TARGET)[1]["labels"].append({"name": "bug"})  # before the triage
@@ -558,7 +558,7 @@ def test_change_keeps_the_label_a_maintainer_added_before_kibitzbot_did(env: Env
 def test_label_add_whose_response_was_lost_keeps_its_owner(
     env: Env, maintainer_first: bool
 ) -> None:
-    env.set_profile(stage="comments")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
     env.open_issue(1)
     if maintainer_first:
@@ -581,7 +581,7 @@ def test_label_add_whose_response_was_lost_keeps_its_owner(
 def test_label_a_maintainer_adds_after_github_refused_kibitzbots_add_stays_theirs(
     env: Env, status: int, kept: list[str]
 ) -> None:
-    env.set_profile(stage="comments")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
     env.open_issue(1)
     fail_once(env, "POST", f"/repos/{TARGET}/issues/1/labels", status=status)
@@ -661,7 +661,7 @@ def test_reply_language_follows_the_latest_human_comment_unless_forced(
 ) -> None:
     triaged(env)
     if forced:
-        env.set_profile(stage="comments", extra=f"reply_language: {forced}\n")
+        env.set_profile(stage="publish", extra=f"reply_language: {forced}\n")
     for body in bodies:
         comment(env, REPORTER, body)
     env.github.add_comment(TARGET, 1, author="kibitzbot[bot]", body="Bot text in English.")
@@ -726,7 +726,7 @@ def _record(root: Path, run_id: str, age: timedelta, env: Env) -> Path:
 
 def test_retention_removes_expired_sessions_and_agy_logs_only(env: Env, tmp_path: Path) -> None:
     root = tmp_path / "runtime"
-    env.set_profile(stage="comments")
+    env.set_profile(stage="publish")
     env.start(
         [(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 4,
         retention=RetentionSweeper(root / "sessions", root / "records"),

@@ -78,6 +78,14 @@ def build_parser() -> argparse.ArgumentParser:
     replay_run.add_argument(
         "--again", action="store_true", help="replay versions that already have a result"
     )
+    replay_run.add_argument(
+        "--candidate",
+        type=Path,
+        metavar="<directory>",
+        help="run with the repository's profile in this directory (laid out like "
+        "profiles_dir, all of it owned by root and not group or other writable) instead of "
+        "the service's: a candidate profile, whose results are kept apart",
+    )
     replay_run.set_defaults(handler=_replay_run)
     replay_report = replay_commands.add_parser(
         "report", help="Replay metrics per project and the detail of every run"
@@ -479,9 +487,25 @@ def _replay_run(args: argparse.Namespace) -> int:
     config = _config(args)
     try:
         orchestrator = build_orchestrator(config)
+        candidate = None
+        if args.candidate is not None:
+            candidate = orchestrator.load_candidate(args.candidate, args.repo)
+            snapshot = candidate.snapshot
+            image = (
+                f"Exec image definition {candidate.profile.exec_image}"
+                f" (sha256 {snapshot.image_digest[:12]})"
+                if snapshot.image_digest is not None
+                else f"Exec image {candidate.profile.exec_image} used as is"
+            )
+            print(
+                f"candidate profile {candidate.path} (sha256 {snapshot.profile_digest[:12]});"
+                f" {image}"
+            )
         queued: list[int] = []
         for number in args.numbers:
-            sample, jobs = orchestrator.queue_replay(args.repo, number, again=args.again)
+            sample, jobs = orchestrator.queue_replay(
+                args.repo, number, again=args.again, candidate=candidate
+            )
             queued += jobs
             if sample.excluded is not None:
                 print(f"#{number}: excluded - {sample.excluded}")
@@ -527,21 +551,29 @@ def _replay_run(args: argparse.Namespace) -> int:
 
 
 def _replay_report(args: argparse.Namespace) -> int:
-    from kibitzbot.replay.report import render, score_project
+    from kibitzbot.replay.report import render, score_candidate, score_project
 
     config = _config(args)
     store = Store(config.database)
     profiles = load_profiles(config.profiles_dir).profiles
-    repos = sorted({s.repo for s in store.replay_samples(args.repo)}, key=str.casefold)
+    # Samples keep their profile's spelling of the repository, so a candidate's may differ
+    # from the deployed profile's; both belong under the one repository.
+    deployed = {s.repo.casefold(): s.repo for s in store.replay_samples(args.repo)}
+    candidates = store.replay_candidates(args.repo)
+    repos = sorted(deployed.keys() | {repo.casefold() for repo, _ in candidates})
     if not repos:
         print("no Replay samples" + (f" for {args.repo}" if args.repo else ""))
         return 0
-    for repo in repos:
-        profile = profiles.get(repo.casefold())
-        if profile is None:
-            print(f"{repo}: no profile, cannot score")
-            continue
-        print("\n".join(render(score_project(store, repo, profile), profile, store)))
+    for key in repos:
+        if key in deployed:
+            profile = profiles.get(key)
+            if profile is None:
+                print(f"{deployed[key]}: no profile, cannot score the deployed profile's samples")
+            else:
+                print("\n".join(render(score_project(store, deployed[key], profile), store)))
+        for repo, candidate in candidates:
+            if repo.casefold() == key:
+                print("\n".join(render(score_candidate(store, repo, candidate), store)))
     return 0
 
 
@@ -560,6 +592,7 @@ def _status(args: argparse.Namespace) -> int:
         for job in jobs:
             note = f" - {job.result}" if job.result else ""
             print(f"  job {job.id} {job.lane.value} {job.kind.value} {job.repo}#{job.number}{note}")
+    print(f"deliveries not yet routed: {store.pending_event_count()}")
     issues = store.issues()
     print(f"issues: {len(issues)}")
     for issue in issues:

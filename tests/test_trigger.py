@@ -170,6 +170,69 @@ def test_follow_up_event_sets_the_window_end() -> None:
     assert decision.run_at == NOW + MERGE_WINDOW
 
 
+REPLY = comment(issue_open=False, body="Not a duplicate: mine fails on load.")
+"""The Reporter's new comment on the closed issue."""
+
+
+def reopen_rule(
+    event: TriggerEvent, *, closed_by_bot: bool = True, no_close: bool = False
+) -> Action:
+    inp = TriggerInput(
+        event,
+        IssueState.CLOSED_DUPLICATE,
+        RateCounters(9, 9),
+        PROFILE,
+        "@kibitzbot",
+        closed_by_bot=closed_by_bot,
+        no_close=no_close,
+        now=NOW,
+    )
+    return decide(inp).action
+
+
+def test_reporter_reply_reopens_an_issue_kibitzbot_closed() -> None:
+    # Not rate limited: the counters above are past both limits.
+    assert reopen_rule(REPLY) is Action.REOPEN
+    assert reopen_rule(comment(issue_open=False, actor="REPORTER")) is Action.REOPEN
+
+
+@pytest.mark.parametrize(
+    ("event", "closed_by_bot", "no_close"),
+    [
+        (comment(issue_open=False, actor="bystander"), True, False),
+        (comment(issue_open=False, actor="maint", actor_association="OWNER"), True, False),
+        (comment(issue_open=False, kind=EventKind.COMMENT_EDITED), True, False),
+        (comment(issue_open=False, kind=EventKind.ISSUE_EDITED), True, False),
+        (comment(issue_open=False, actor_is_bot=True), True, False),
+        # Closed by a person: a Maintainer, or after kibitzbot only drafted the close.
+        (REPLY, False, False),
+        # Reopened once already: never-close.
+        (REPLY, True, True),
+    ],
+    ids=[
+        "third-party",
+        "maintainer",
+        "reporter-edit",
+        "reporter-body-edit",
+        "bot",
+        "closed-by-a-person",
+        "never-close",
+    ],
+)
+def test_other_events_on_a_closed_issue_are_ignored(
+    event: TriggerEvent, closed_by_bot: bool, no_close: bool
+) -> None:
+    assert reopen_rule(event, closed_by_bot=closed_by_bot, no_close=no_close) is Action.IGNORE
+
+
+def test_reopen_by_a_maintainer_triages_only_an_issue_kibitzbot_closed_once() -> None:
+    reopened = comment(kind=EventKind.ISSUE_REOPENED, actor="maint", actor_association="OWNER")
+
+    assert reopen_rule(reopened) is Action.TRIAGE
+    assert reopen_rule(reopened, closed_by_bot=False) is Action.IGNORE
+    assert reopen_rule(reopened, no_close=True) is Action.IGNORE
+
+
 def batch(
     *events: tuple[str, str],
     counts: dict[str, int] | None = None,

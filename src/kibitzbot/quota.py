@@ -48,7 +48,8 @@ class RunType(StrEnum):
     """What a run is, for the Quota reserve gate and for measuring ``c``."""
 
     TRIAGE = "triage"
-    """New issue, reopen or operator ``retry``: not gated."""
+    """New issue, reopen or operator ``retry``: not gated. Also the run type of the job that
+    reopens an issue for its Reporter, which runs no phase."""
     FOLLOW_UP = "follow_up"
     """Follow-up triggered by the Reporter or a Maintainer: not gated."""
     THIRD_PARTY_FOLLOW_UP = "third_party_follow_up"

@@ -86,11 +86,16 @@ class ClonePool:
 
     @staticmethod
     def _create(dest: Path, url: str, env: dict[str, str]) -> None:
-        """A new bare clone, moved into place only once it is complete."""
+        """A new bare clone, moved into place only once it is complete. Another process
+        (the service or a CLI command) may install the same clone first; that one is used."""
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f".{dest.name}-", dir=dest.parent) as tmp:
             staged = Path(tmp) / "clone"
             run_git(
                 None, ("clone", "--bare", "--quiet", "--no-tags", "--", url, str(staged)), env=env
             )
-            staged.rename(dest)
+            try:
+                staged.rename(dest)
+            except OSError:
+                if not (dest / "HEAD").exists():
+                    raise

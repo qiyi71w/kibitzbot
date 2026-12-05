@@ -25,19 +25,10 @@ EXECUTABLE_PLATFORMS = frozenset({Platform.LINUX})
 
 
 class WriteStage(StrEnum):
-    """GitHub write stages, lowest first. Compare with ``rank``, not string order."""
+    """GitHub write stages: ``shadow`` drafts every write, ``publish`` executes them all."""
 
     SHADOW = "shadow"
-    LABELS = "labels"
-    COMMENTS = "comments"
-    CLOSE_DUPLICATES = "close-duplicates"
-
-    @property
-    def rank(self) -> int:
-        return _STAGE_ORDER.index(self)
-
-
-_STAGE_ORDER = tuple(WriteStage)
+    PUBLISH = "publish"
 
 
 def effective_stage(profile_stage: WriteStage, override: WriteStage | None) -> WriteStage:
@@ -46,9 +37,7 @@ def effective_stage(profile_stage: WriteStage, override: WriteStage | None) -> W
     The override (``kibitz project stage``) can only lower the stage; an override above
     the profile's stage leaves the profile's stage in effect.
     """
-    if override is None:
-        return profile_stage
-    return min(profile_stage, override, key=lambda stage: stage.rank)
+    return WriteStage.SHADOW if override is WriteStage.SHADOW else profile_stage
 
 
 NEEDS_INFO = "needs-info"

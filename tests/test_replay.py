@@ -1,4 +1,5 @@
-"""Replay: sample selection, restricted clones, Replay jobs in the queue, scoring and report.
+"""Replay: sample selection, restricted clones, Replay jobs in the queue, scoring, report and
+candidate profiles.
 
 The target repository is a local git history with a fix merged through a pull request and
 later commits after it; the issue index holds the issue and its fix pull request. Replay
@@ -8,12 +9,17 @@ jobs run through the Orchestrator queue with the workflow fake runner, or with t
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
+import shlex
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,10 +27,11 @@ from typing import Any
 
 import pytest
 
-from conftest import APP_ID, DESKTOP, OPERATOR, SHADOW, TARGET, Env, write_config
+from conftest import APP_ID, DESKTOP, OPERATOR, SHADOW, TARGET, Env, profile_yaml, write_config
 from kibitzbot.cli import main
 from kibitzbot.clone_pool import ClonePool
-from kibitzbot.context import RunContext, RunMode
+from kibitzbot.config import load_config
+from kibitzbot.context import ExecImages, RunContext, RunMode
 from kibitzbot.github import GitHubApp
 from kibitzbot.harness.agy import DEFAULT_PRINT_TIMEOUTS
 from kibitzbot.index.query import IssueIndex
@@ -34,6 +41,7 @@ from kibitzbot.issue import Issue
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
 from kibitzbot.replay import ReplaySetup
+from kibitzbot.replay import candidate as candidates
 from kibitzbot.replay.clone import (
     ReplayCloneError,
     SourceClones,
@@ -44,12 +52,14 @@ from kibitzbot.replay.clone import (
 from kibitzbot.replay.report import agrees, names_fix, render, score_project
 from kibitzbot.replay.samples import select_sample
 from kibitzbot.runner import PhaseOutcome, PhaseRunner, SessionRef
-from kibitzbot.runtime.docker import Docker
+from kibitzbot.runtime import images
+from kibitzbot.runtime.cleanup import ImagePruner
+from kibitzbot.runtime.docker import Docker, DockerError
 from kibitzbot.runtime.environment import DockerBackend, RuntimeConfig
 from kibitzbot.runtime.execution import Captured, ExecRecord
 from kibitzbot.runtime.phase_runner import ContainerPhaseRunner, RerunSpec, RunSpec
-from kibitzbot.service import Orchestrator, ProjectRegistry
-from kibitzbot.store import JobKind, JobStatus
+from kibitzbot.service import Orchestrator, ProjectRegistry, run_lock
+from kibitzbot.store import JobKind, JobStatus, ReplaySample, Store
 from kibitzbot.testing.fake_agy import fake_agy_command
 from kibitzbot.testing.fake_github import serve_http
 from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
@@ -70,6 +80,7 @@ from kibitzbot.verdict import (
     Verdict,
 )
 from test_cli import SCRIPT
+from test_runtime_cleanup import FakeImages
 
 FILED = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 FIXED = FILED + timedelta(days=2)
@@ -935,7 +946,7 @@ def test_reselecting_back_to_the_first_fix_replays_the_jobs_that_never_ran(
     # The superseded jobs never ran: nothing is scored or evaluated, they are only listed.
     project = score_project(env.store, TARGET, _profile())
     assert project.jobs == []
-    lines = render(project, _profile(), env.store)
+    lines = render(project, env.store)
     assert lines[1].endswith("; 0 evaluated on both versions")
     for job in first + second:
         assert any(f"job {job}: done - superseded" in line for line in lines)
@@ -1035,7 +1046,7 @@ def test_report_counts_the_samples_evaluated_on_both_versions(env: Env, history:
     env.step()
     service.queue_replay(TARGET, ENHANCEMENT)  # queued, not run yet
 
-    lines = render(score_project(env.store, TARGET, _profile()), _profile(), env.store)
+    lines = render(score_project(env.store, TARGET, _profile()), env.store)
 
     # Only #5 has a result on both versions; #8 failed one, #9 has run neither.
     assert lines[1] == (
@@ -1335,3 +1346,804 @@ def test_replay_run_cli_reports_the_gate_that_holds_its_jobs(
     assert "held by the Quota reserve (R 0.60; reading " in out
     assert "    gemini-weekly: unknown left, needs " in out
     assert env.github.writes == []
+
+
+# Candidate profiles ----------------------------------------------------------------------
+
+
+CANDIDATE_HINTS = "Run the candidate's tests with python3."
+
+
+@pytest.fixture
+def trusted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The candidate files a test creates count as root's."""
+    monkeypatch.setattr(candidates, "TRUSTED_OWNER", os.getuid())
+
+
+def _candidate_dir(
+    env: Env,
+    *,
+    hints: str = CANDIDATE_HINTS,
+    dockerfile: str = "FROM python:3.12-slim\n",
+    repo: str = TARGET,
+) -> Path:
+    """A candidate directory for ``TARGET`` (spelled ``repo``), laid out like
+    ``profiles_dir`` and nothing in it group or other writable. Unlike the deployed profile,
+    it labels ``proposal`` as ``enhancement`` and builds its Exec image from
+    ``images/widgets/``."""
+    root = env.tmp / "candidate"
+    (root / "example").mkdir(parents=True, exist_ok=True)
+    (root / "images" / "widgets").mkdir(parents=True, exist_ok=True)
+    (root / "images" / "widgets" / "Dockerfile").write_text(dockerfile)
+    (root / "example" / "widgets.yaml").write_text(
+        profile_yaml(repo, extra=f"build_hints: {hints!r}\n")
+        .replace("proposal: null", "proposal: enhancement")
+        .replace("exec_image: python:3.12-slim", "exec_image: widgets")
+    )
+    for path in [root, *root.rglob("*")]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    return root.resolve()
+
+
+def _writable(path: Path, bits: int) -> str:
+    path.chmod(stat.S_IMODE(path.stat().st_mode) | bits)
+    return f"{path}: must be owned by root and not writable by group or others"
+
+
+def _not_roots(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(candidates, "TRUSTED_OWNER", os.getuid() + 1)
+    return f"{root}: must be owned by root and not writable by group or others"
+
+
+def _linked(root: Path) -> str:
+    dockerfile = root / "images" / "widgets" / "Dockerfile"
+    elsewhere = root.parent / "elsewhere"
+    elsewhere.write_text("FROM python:3.12-slim\n")
+    dockerfile.unlink()
+    dockerfile.symlink_to(elsewhere)
+    return f"{dockerfile}: a symbolic link"
+
+
+def _unknown_label(root: Path) -> str:
+    profile = root / "example" / "widgets.yaml"
+    profile.write_text(profile.read_text().replace("bug: bug", "bug: kind/bug"))
+    return f"{profile}: labels missing from repository: kind/bug"
+
+
+def _symlinked(root: Path) -> str:
+    real = root.parent / "candidate-real"
+    root.rename(real)
+    root.symlink_to(real)
+    return f"{root}: a symbolic link"
+
+
+def _undecodable_allowlist(root: Path) -> str:
+    allowlist = root / "images" / "widgets" / images.EGRESS_FILE
+    allowlist.write_bytes(b"\xff\n")
+    return f"{allowlist}: cannot read"
+
+
+def _unreadable_image_file(root: Path) -> str:
+    dockerfile = root / "images" / "widgets" / "Dockerfile"
+    dockerfile.chmod(0o000)
+    return f"{dockerfile}: Permission denied"
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda root, _: _not_roots(root, _), id="not-owned-by-root"),
+        pytest.param(
+            lambda root, _: _writable(root / "example" / "widgets.yaml", 0o020),
+            id="group-writable-profile",
+        ),
+        pytest.param(lambda root, _: _writable(root / "example", 0o002), id="other-writable-dir"),
+        pytest.param(
+            lambda root, _: _writable(root / "images" / "widgets" / "Dockerfile", 0o002),
+            id="other-writable-image-file",
+        ),
+        pytest.param(lambda root, _: _linked(root), id="symlink-in-image"),
+        pytest.param(lambda root, _: _symlinked(root), id="candidate-dir-is-a-symlink"),
+        pytest.param(lambda root, _: _undecodable_allowlist(root), id="undecodable-allowlist"),
+        pytest.param(
+            lambda root, _: _unreadable_image_file(root),
+            id="unreadable-image-file",
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root reads a file whatever its mode"
+            ),
+        ),
+        pytest.param(lambda root, _: _unknown_label(root), id="label-not-in-repository"),
+    ],
+)
+def test_replay_run_refuses_a_candidate_it_cannot_use_and_names_the_path(
+    env: Env, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, spoil: Any
+) -> None:
+    root = _candidate_dir(env)
+    expected = spoil(root, monkeypatch)
+    with serve_http(env.github) as url:
+        config = write_config(env, url, script=SCRIPT)
+        code = main(
+            ["--config", str(config), "replay", "run", TARGET, str(ISSUE), "--candidate", str(root)]
+        )
+
+    assert code == 1
+    assert expected in capsys.readouterr().err
+    assert Store(env.db).jobs(JobStatus.QUEUED) == []
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize("loaded", [True, False], ids=["loaded-repository", "unloaded-repository"])
+def test_candidate_jobs_run_with_the_snapshot_taken_when_they_were_queued(
+    env: Env, history: History, loaded: bool
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    if not loaded:
+        (env.profiles / "widgets.yaml").unlink()
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 2)
+    service = _start(env, runner)
+    root = _candidate_dir(env)
+    queued_bytes = (root / "example" / "widgets.yaml").read_bytes()
+    candidate = service.load_candidate(root, TARGET)
+    _, jobs = service.queue_replay(TARGET, ISSUE, candidate=candidate)
+    _candidate_dir(env, hints="Edited after the jobs were queued.")
+
+    env.step()
+
+    assert [env.store.job(j).result for j in jobs] == ["classified: bug"] * 2
+    used = [call.profile for call in runner.calls]
+    assert [p.build_hints for p in used] == [CANDIDATE_HINTS] * 2
+    assert [p.label_for("proposal") for p in used] == ["enhancement"] * 2
+    digest = images.content_digest(root / "images" / "widgets")
+    assert [call.ctx.exec_images for call in runner.calls] == [ExecImages(root, digest)] * 2
+    for job in jobs:
+        snapshot = env.store.replay_job(job).candidate
+        assert snapshot is not None
+        assert snapshot.profile == queued_bytes.decode()
+        assert snapshot.profile_digest == hashlib.sha256(queued_bytes).hexdigest()
+        assert (snapshot.directory, snapshot.image_digest) == (str(root), digest)
+    # The deployed profile has neither a sample nor a result of the issue.
+    assert env.store.replay_samples(TARGET) == []
+    assert score_project(env.store, TARGET, _profile()).jobs == []
+    if not loaded:
+        with pytest.raises(ValueError, match="no profile"):
+            service.queue_replay(TARGET, ISSUE)
+    _assert_no_github_write_or_draft(env)
+
+
+@pytest.mark.usefixtures("trusted")
+def test_replay_run_leaves_a_candidate_to_the_running_service(
+    env: Env, history: History, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    (env.profiles / "widgets.yaml").unlink()  # a repository the service has no profile for
+    root = _candidate_dir(env)
+    profile = root / "example" / "widgets.yaml"
+    digest = hashlib.sha256(profile.read_bytes()).hexdigest()
+    with serve_http(env.github) as url:
+        config = write_config(env, url, script=SCRIPT)
+        with run_lock(load_config(config).lock_file, wait=False):
+            code = main(
+                [
+                    *("--config", str(config), "replay", "run", TARGET, str(ISSUE)),
+                    *("--candidate", str(root)),
+                ]
+            )
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert (
+        f"candidate profile {profile} (sha256 {digest[:12]}); Exec image definition widgets" in out
+    )
+    assert "queued; the running serve will execute the jobs" in out
+
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 2)
+    _start(env, runner)
+    jobs = env.store.jobs(JobStatus.QUEUED)
+    assert [env.store.replay_job(j.id).candidate_key[:64] for j in jobs] == [digest] * 2
+    env.step()
+
+    assert [env.store.job(j.id).result for j in jobs] == ["classified: bug"] * 2
+    assert [call.profile.build_hints for call in runner.calls] == [CANDIDATE_HINTS] * 2
+
+
+@pytest.mark.usefixtures("trusted")
+def test_candidate_and_deployed_results_never_stand_in_for_each_other(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 6)
+    service = _start(env, runner)
+    candidate = service.load_candidate(_candidate_dir(env), TARGET)
+    _, tried = service.queue_replay(TARGET, ISSUE, candidate=candidate)
+    env.step()
+
+    # Same issue, same commits: the candidate's successes do not count for the deployed
+    # profile, nor the deployed profile's for the candidate.
+    _, deployed = service.queue_replay(TARGET, ISSUE)
+    assert len(deployed) == 2
+    assert set(deployed).isdisjoint(tried)
+    env.step()
+    # Within each, a success is skipped unless --again.
+    assert service.queue_replay(TARGET, ISSUE, candidate=candidate)[1] == []
+    assert service.queue_replay(TARGET, ISSUE)[1] == []
+    _, again = service.queue_replay(TARGET, ISSUE, candidate=candidate, again=True)
+    assert len(again) == 2
+    env.step()
+
+    assert len(runner.calls) == 6
+    scored = [score.job.id for _, score in score_project(env.store, TARGET, _profile()).jobs]
+    assert scored == deployed
+
+
+@pytest.mark.usefixtures("trusted")
+def test_a_candidate_selecting_another_fix_leaves_the_deployed_sample_jobs_and_score_alone(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 4)
+    service = _start(env, runner)
+    _, deployed = service.queue_replay(TARGET, ISSUE)
+    _refixed(env, history)
+
+    candidate = service.load_candidate(_candidate_dir(env), TARGET)
+    sample, tried = service.queue_replay(TARGET, ISSUE, candidate=candidate)
+
+    assert sample.fix_pr == OTHER_FIX
+    assert [env.store.replay_job(j).commit for j in tried] == [history.merge, history.later]
+    kept = env.store.replay_sample(TARGET, ISSUE)
+    assert kept is not None
+    assert kept.fix_pr == FIX_PR
+    assert [env.store.job(j).status for j in deployed] == [JobStatus.QUEUED] * 2
+
+    env.step()
+
+    assert [env.store.job(j).result for j in deployed + tried] == ["classified: bug"] * 4
+    project = score_project(env.store, TARGET, _profile())
+    assert [score.job.id for _, score in project.jobs] == deployed
+    assert [s.number for s in project.evaluated()] == [ISSUE]
+
+
+@pytest.mark.usefixtures("trusted")
+def test_changing_the_candidate_profile_or_image_definition_queues_it_again_without_again(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 4)
+    service = _start(env, runner)
+    service.queue_replay(
+        TARGET, ISSUE, candidate=service.load_candidate(_candidate_dir(env), TARGET)
+    )
+    env.step()
+    unchanged = service.load_candidate(_candidate_dir(env), TARGET)
+    assert service.queue_replay(TARGET, ISSUE, candidate=unchanged)[1] == []
+
+    edited = service.load_candidate(_candidate_dir(env, hints="Edited."), TARGET)
+    assert len(service.queue_replay(TARGET, ISSUE, candidate=edited)[1]) == 2
+    env.step()
+    rebuilt = service.load_candidate(
+        _candidate_dir(env, hints="Edited.", dockerfile="FROM python:3.13-slim\n"), TARGET
+    )
+
+    assert rebuilt.snapshot.profile_digest == edited.snapshot.profile_digest
+    assert len(service.queue_replay(TARGET, ISSUE, candidate=rebuilt)[1]) == 2
+
+
+def _report(env: Env, capsys: pytest.CaptureFixture[str]) -> dict[str, list[str]]:
+    """``kibitz replay report`` for ``TARGET``: each section's lines by its title, with any
+    lines before the first title under ``""``."""
+    with serve_http(env.github) as url:
+        config = write_config(env, url)
+        assert main(["--config", str(config), "replay", "report", TARGET]) == 0
+    lines: list[str] = []
+    sections = {"": lines}
+    for line in capsys.readouterr().out.splitlines():
+        if line.startswith("Replay report: "):
+            sections[line] = lines = []
+        else:
+            lines.append(line)
+    if not sections[""]:
+        del sections[""]
+    return sections
+
+
+def _candidate_title(root: Path, repo: str = TARGET) -> str:
+    profile = hashlib.sha256((root / "example" / "widgets.yaml").read_bytes()).hexdigest()
+    image = images.content_digest(root / "images" / "widgets")
+    return (
+        f"Replay report: {repo} (candidate profile sha256 {profile[:12]},"
+        f" Exec image definition sha256 {image[:12]}; not counted toward the stage gate)"
+    )
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize(
+    "spelling", [TARGET, TARGET.upper()], ids=["same-spelling", "candidate-spells-it-otherwise"]
+)
+def test_report_scores_the_deployed_profile_without_the_newer_candidate_results(
+    env: Env, history: History, capsys: pytest.CaptureFixture[str], spelling: str
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    question = classification_verdict(primary=Primary.QUESTION, needs_reproduction=False)
+    runner = FakePhaseRunner(
+        [
+            # Deployed profile: bug agrees with the issue's label; post-fix names the fix.
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+            (Phase.CLASSIFICATION, succeeded(replace(NO_REPRO, fixed_in=f"#{FIX_PR}"))),
+            # Candidate, later, on the same issue and commits: question disagrees, and the
+            # post-fix run names no fix.
+            (Phase.CLASSIFICATION, succeeded(question)),
+            (Phase.CLASSIFICATION, succeeded(question)),
+        ]
+    )
+    service = _start(env, runner)
+    _, deployed = service.queue_replay(TARGET, ISSUE)
+    env.step()
+    root = _candidate_dir(env, repo=spelling)
+    if spelling != TARGET:  # GitHub answers to either spelling; the local remote needs both
+        alias = env.remotes / spelling
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.symlink_to(history.origin)
+    _, tried = service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
+    env.step()
+    assert [env.store.replay_job(j).commit for j in tried] == [
+        env.store.replay_job(j).commit for j in deployed
+    ]
+
+    sections = _report(env, capsys)
+
+    assert list(sections) == [
+        f"Replay report: {TARGET} (deployed profile)",
+        _candidate_title(root, spelling),
+    ]
+    gate, candidate = sections.values()
+    assert "  samples: 1 selected, 1 runnable, 0 excluded; 1 evaluated on both versions" in gate
+    assert "  Classification agreement (pre-fix only): 1/1 (100.0%)" in gate
+    assert '  post-fix "fixed" recognition: 1/1 (100.0%)' in gate
+    assert not any(f"job {job}:" in line for line in gate for job in tried)
+    assert (
+        "  samples: 1 selected, 1 runnable, 0 excluded; 1 evaluated on both versions" in candidate
+    )
+    assert "  Classification agreement (pre-fix only): 0/1 (0.0%)" in candidate
+    assert '  post-fix "fixed" recognition: 0/1 (0.0%)' in candidate
+    assert [line for line in candidate if " job " in line] == [
+        f"    pre-fix  job {tried[0]}: classified: question",
+        f"    post-fix job {tried[1]}: classified: question",
+    ]
+
+
+@pytest.mark.usefixtures("trusted")
+def test_report_lists_a_candidate_for_a_repository_with_no_deployed_profile(
+    env: Env, history: History, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    (env.profiles / "widgets.yaml").unlink()
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 2)
+    service = _start(env, runner)
+    root = _candidate_dir(env)
+    service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
+    env.step()
+
+    sections = _report(env, capsys)
+
+    assert list(sections) == [_candidate_title(root)]
+    [candidate] = sections.values()
+    assert (
+        "  samples: 1 selected, 1 runnable, 0 excluded; 1 evaluated on both versions" in candidate
+    )
+    assert "  Classification agreement (pre-fix only): 1/1 (100.0%)" in candidate
+
+
+def _change_definition(root: Path) -> str:
+    (root / "images" / "widgets" / "Dockerfile").write_text("FROM python:3.13-slim\n")
+    return f"{root}/images/widgets changed after the job was queued (sha256 "
+
+
+def _remove_definition(root: Path) -> str:
+    shutil.rmtree(root / "images" / "widgets")
+    return f"{root}/images/widgets was removed after the job was queued"
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(_change_definition, id="changed"),
+        pytest.param(_remove_definition, id="removed"),
+        pytest.param(
+            lambda root: _writable(root / "images" / "widgets" / "Dockerfile", 0o020),
+            id="no-longer-trusted",
+        ),
+    ],
+)
+def test_a_candidate_job_fails_with_the_reason_when_its_image_definition_is_not_as_queued(
+    env: Env, history: History, spoil: Any
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = FakePhaseRunner([])
+    service = _start(env, runner)
+    root = _candidate_dir(env)
+    _, jobs = service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
+    reason = spoil(root)
+
+    env.step()
+
+    assert runner.calls == []
+    for job in jobs:
+        result = env.store.job(job).result or ""
+        assert result.startswith("failed: classification: candidate Exec image definition")
+        assert reason in result
+
+
+@pytest.mark.usefixtures("trusted")
+def test_live_jobs_run_before_queued_candidate_jobs(env: Env, history: History) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = _Recorder(env, [(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 3)
+    service = _start(env, runner)
+    service.queue_replay(
+        TARGET, ISSUE, candidate=service.load_candidate(_candidate_dir(env), TARGET)
+    )
+    env.github.add_issue(TARGET, 1, title="t", body="b", author="someone")
+    env.deliver("issues", issue_opened(TARGET, 1, "someone"))
+
+    env.step()
+
+    assert runner.calls == [
+        (1, "live", Phase.CLASSIFICATION),
+        (ISSUE, "replay", Phase.CLASSIFICATION),
+        (ISSUE, "replay", Phase.CLASSIFICATION),
+    ]
+
+
+class _ExecImagesBackend(_Backend):
+    """``_Backend`` noting the Exec image definitions each environment is asked for."""
+
+    def __init__(self, recordings: Sequence[Path]) -> None:
+        super().__init__(recordings)
+        self.exec_images: list[ExecImages | None] = []
+
+    def open(self, spec: RunSpec) -> _Environment:
+        self.exec_images.append(spec.ctx.exec_images)
+        return super().open(spec)
+
+    def open_exec(self, spec: RerunSpec) -> _Sandbox:
+        self.exec_images.append(spec.exec_images)
+        return super().open_exec(spec)
+
+
+@pytest.mark.usefixtures("trusted")
+def test_a_candidate_reproduction_and_its_rerun_use_the_candidate_image_definition(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    recordings = env.tmp / "recordings"
+    backend = _ExecImagesBackend(
+        [
+            _recording(recordings / "pre-c", classification_verdict()),
+            _recording(
+                recordings / "pre-r",
+                reproduction_verdict(
+                    commands=(ReproductionCommand(REPRO_COMMAND, 1, "AssertionError: 6.0"),),
+                ),
+            ),
+            _recording(recordings / "post-c", NO_REPRO),
+        ]
+    )
+    runner = ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=env.tmp / "runs",
+        records_dir=env.tmp / "records",
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+    )
+    service = _start(env, runner)
+    root = _candidate_dir(env)
+    candidate = service.load_candidate(root, TARGET)
+    _, (pre, _) = service.queue_replay(TARGET, ISSUE, candidate=candidate)
+
+    env.step()
+
+    assert env.store.job(pre).result == "reproduction: reproduced (audit passed)"
+    assert len(backend.sandboxes) == 1
+    # Classification, Reproduction, its re-run, then the post-fix Classification.
+    assert backend.exec_images == [ExecImages(root, candidate.snapshot.image_digest)] * 4
+
+
+class _DefinitionEditedBackend(_ExecImagesBackend):
+    """The operator edits the candidate's image definition while the Reproduction runs; the
+    re-run's Exec container then finds it changed, as ``DockerBackend`` does."""
+
+    def __init__(self, recordings: Sequence[Path], definition: Path) -> None:
+        super().__init__(recordings)
+        self._definition = definition
+
+    def open(self, spec: RunSpec) -> _Environment:
+        environment = super().open(spec)
+        if len(self.opened) == 2:  # the Reproduction
+            (self._definition / "Dockerfile").write_text("FROM python:3.13-slim\n")
+        return environment
+
+    def open_exec(self, spec: RerunSpec) -> _Sandbox:
+        assert spec.exec_images is not None
+        if images.content_digest(self._definition) != spec.exec_images.digest:
+            raise images.DefinitionChanged("the definition is not the recorded one")
+        return super().open_exec(spec)
+
+
+@pytest.mark.usefixtures("trusted")
+def test_a_candidate_definition_changed_before_the_rerun_fails_the_job_instead_of_the_audit(
+    env: Env, history: History
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    root = _candidate_dir(env)
+    recordings = env.tmp / "recordings"
+    backend = _DefinitionEditedBackend(
+        [
+            _recording(recordings / "pre-c", classification_verdict()),
+            _recording(
+                recordings / "pre-r",
+                reproduction_verdict(
+                    commands=(ReproductionCommand(REPRO_COMMAND, 1, "AssertionError: 6.0"),),
+                ),
+            ),
+        ],
+        root / "images" / "widgets",
+    )
+    runner = ContainerPhaseRunner(
+        backend=backend,
+        runs_dir=env.tmp / "runs",
+        records_dir=env.tmp / "records",
+        print_timeouts=DEFAULT_PRINT_TIMEOUTS,
+    )
+    service = _start(env, runner)
+    candidate = service.load_candidate(root, TARGET)
+    _, (pre, _) = service.queue_replay(TARGET, ISSUE, candidate=candidate)
+
+    env.step()
+
+    assert backend.sandboxes == []
+    assert (env.store.job(pre).result or "").startswith(
+        f"failed: reproduction: candidate Exec image definition {root}/images/widgets changed"
+    )
+    # With the definition restored, the failed versions are queued again without --again.
+    _candidate_dir(env)
+    assert len(service.queue_replay(TARGET, ISSUE, candidate=candidate)[1]) == 2
+
+
+def _unreadable(definition: Path) -> str:
+    definition.chmod(0o000)
+    return "Permission denied"
+
+
+def _undecodable(definition: Path) -> str:
+    (definition / images.EGRESS_FILE).write_bytes(b"\xff\n")
+    return "can't decode"
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(
+            _unreadable,
+            id="unreadable",
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root reads a file whatever its mode"
+            ),
+        ),
+        pytest.param(_undecodable, id="undecodable-allowlist"),
+    ],
+)
+def test_a_candidate_job_whose_definition_became_unreadable_fails_and_the_queue_goes_on(
+    env: Env, history: History, spoil: Callable[[Path], str]
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    runner = _Recorder(env, [(Phase.CLASSIFICATION, succeeded(NO_REPRO))])
+    service = _start(env, runner)
+    root = _candidate_dir(env)
+    _, jobs = service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
+    env.github.add_issue(TARGET, 1, title="t", body="b", author="someone")
+    definition = root / "images" / "widgets"
+    reason = spoil(definition)
+    try:
+        env.step()
+        # Live work arriving after the failed candidate jobs still runs.
+        env.deliver("issues", issue_opened(TARGET, 1, "someone"))
+        env.step()
+    finally:
+        definition.chmod(0o755)
+
+    for job in jobs:
+        result = env.store.job(job).result or ""
+        assert result.startswith("failed: classification: candidate Exec image definition")
+        assert reason in result
+    assert runner.calls == [(1, "live", Phase.CLASSIFICATION)]
+
+
+def _fake_docker(directory: Path) -> tuple[Docker, Path]:
+    """A docker client that builds anything and fails every other command. It logs each
+    call's arguments, and for a build the Dockerfile of the context it was given, as one
+    JSON line."""
+    log = directory / "docker.log"
+    program = directory / "docker.py"
+    program.write_text(
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "entry = {'args': args}\n"
+        "if args[0] == 'build':\n"
+        "    entry['dockerfile'] = (pathlib.Path(args[-1]) / 'Dockerfile').read_text()\n"
+        f"with open({str(log)!r}, 'a') as out:\n"
+        "    out.write(json.dumps(entry) + '\\n')\n"
+        "sys.exit(0 if args[0] == 'build' else 1)\n"
+    )
+    script = directory / "docker"
+    script.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(program))} "$@"\n'
+    )
+    script.chmod(0o755)
+    return Docker(binary=str(script)), log
+
+
+def _exec_builds(log: Path) -> list[tuple[str, str]]:
+    """Tag and Dockerfile of every Exec image build the fake docker saw."""
+    builds = []
+    for line in log.read_text().splitlines() if log.exists() else []:
+        entry = json.loads(line)
+        args = entry["args"]
+        tag = args[args.index("--tag") + 1] if args[0] == "build" else ""
+        if "-exec-" in tag:
+            builds.append((tag, entry["dockerfile"]))
+    return builds
+
+
+@pytest.mark.usefixtures("trusted")
+def test_the_backend_builds_a_candidate_exec_image_only_from_its_definition_as_recorded(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _candidate_dir(env)
+    deployed = env.profiles / "images" / "widgets"
+    deployed.mkdir(parents=True)
+    (deployed / "Dockerfile").write_text("FROM busybox\n")
+    docker, log = _fake_docker(env.tmp)
+    backend = DockerBackend(
+        RuntimeConfig(state_dir=env.tmp / "runtime", profiles_dir=env.profiles, docker=docker)
+    )
+    candidate = candidates.load_candidate(root, TARGET)
+    source = ExecImages(root, candidate.snapshot.image_digest)
+    run_dir = env.tmp / "run"
+    (run_dir / "work").mkdir(parents=True)
+    ctx = RunContext.replay(TARGET, "c0ffee", FILED, run_dir, source)
+    run = RunSpec("r1", run_dir, env.tmp / "record", ctx, ISSUE, candidate.profile, False)
+    rerun = RerunSpec("r1-rerun", run_dir / "work", candidate.profile, source)
+
+    for start in (lambda: backend.open(run), lambda: backend.open_exec(rerun)):
+        log.unlink(missing_ok=True)
+        with pytest.raises(DockerError):  # the fake daemon starts nothing after building
+            start()
+        # Built from the candidate's definition as recorded, not the deployed one.
+        assert _exec_builds(log) == [
+            (
+                images.exec_tag("kibitz", "widgets", candidate.snapshot.image_digest),
+                "FROM python:3.12-slim\n",
+            )
+        ]
+
+    (root / "images" / "widgets" / "Dockerfile").write_text("FROM python:3.13-slim\n")
+    log.unlink()
+    with pytest.raises(images.DefinitionChanged):
+        backend.open_exec(rerun)
+    assert _exec_builds(log) == []
+
+    # Restored, then removed after it was looked up, while it is being copied.
+    _candidate_dir(env)
+    copytree = shutil.copytree
+
+    def removed_meanwhile(source: Path, target: Path) -> None:
+        shutil.rmtree(source)
+        copytree(source, target)
+
+    monkeypatch.setattr(shutil, "copytree", removed_meanwhile)
+    with pytest.raises(images.DefinitionChanged):
+        backend.open_exec(rerun)
+    assert _exec_builds(log) == []
+
+    # A copy failing on the scratch side, with the definition as recorded, is no change to
+    # it: the storage error itself comes out (and the re-run counts as a failed audit).
+    _candidate_dir(env)
+
+    def scratch_full(source: Path, target: Path) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device", str(target))
+
+    monkeypatch.setattr(shutil, "copytree", scratch_full)
+    with pytest.raises(OSError, match="No space left on device"):
+        backend.open_exec(rerun)
+    assert _exec_builds(log) == []
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize("named", [False, True], ids=["built-from-definition", "named-as-is"])
+def test_image_pruning_keeps_a_candidate_image_until_its_jobs_are_done(
+    env: Env, history: History, named: bool
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    service = _start(env, FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 2))
+    root = _candidate_dir(env)
+    if named:
+        # An image the bot built earlier, named by its tag: used as is, no definition.
+        profile = root / "example" / "widgets.yaml"
+        profile.write_text(
+            profile.read_text().replace(
+                "exec_image: widgets", "exec_image: kibitz-exec-widgets:111111111111"
+            )
+        )
+    candidate = service.load_candidate(root, TARGET)
+    service.queue_replay(TARGET, ISSUE, candidate=candidate)
+    digest = candidate.snapshot.image_digest
+    assert (digest is None) == named
+    tag = (
+        "kibitz-exec-widgets:111111111111"
+        if digest is None
+        else images.exec_tag("kibitz", "widgets", digest)
+    )
+    old = "kibitz-exec-widgets:000000000000"
+    stored = FakeImages([tag, old])
+    backend = DockerBackend(
+        RuntimeConfig(state_dir=env.tmp / "runtime", profiles_dir=env.profiles),
+        retained_images=lambda: candidates.retained_images(env.store, "kibitz"),
+    )
+    pruner = ImagePruner(stored, "label", env.tmp / "stamp.json", timedelta(days=1), env.clock)
+
+    assert pruner.maybe_prune(backend.current_images()) == [old]
+
+    env.step()  # the candidate's jobs finish
+    env.clock.advance(timedelta(days=1))
+
+    assert pruner.maybe_prune(backend.current_images()) == [tag]
+
+
+def test_samples_stored_before_candidate_profiles_stay_the_deployed_profiles(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "kibitz.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE replay_samples (
+                repo TEXT NOT NULL COLLATE NOCASE, number INTEGER NOT NULL,
+                title TEXT NOT NULL, body TEXT, author TEXT NOT NULL,
+                created_at TEXT NOT NULL, labels TEXT NOT NULL, filed_labels TEXT NOT NULL,
+                fix_pr INTEGER, merge_commit TEXT, pre_fix_commit TEXT, excluded TEXT,
+                selected_at TEXT NOT NULL, PRIMARY KEY (repo, number)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO replay_samples VALUES (?, ?, 't', 'b', 'reporter', ?, '[]', '[]',"
+            " ?, 'merge', 'pre', NULL, ?)",
+            (TARGET, ISSUE, FILED.isoformat(), FIX_PR, FIXED.isoformat()),
+        )
+    conn.close()
+
+    store = Store(db)
+    sample = store.replay_sample(TARGET, ISSUE)
+    assert sample is not None
+    assert (sample.candidate, sample.fix_pr, sample.merge_commit) == ("", FIX_PR, "merge")
+    store.save_replay_sample(replace(sample, candidate="candidate:-", fix_pr=OTHER_FIX))
+
+    reopened = Store(db)
+    assert [s.fix_pr for s in reopened.replay_samples(TARGET)] == [FIX_PR]
+    candidate_sample = reopened.replay_sample(TARGET, ISSUE, "candidate:-")
+    assert isinstance(candidate_sample, ReplaySample)
+    assert candidate_sample.fix_pr == OTHER_FIX

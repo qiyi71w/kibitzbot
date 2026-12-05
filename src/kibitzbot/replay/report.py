@@ -20,18 +20,32 @@ with another fix, or superseded before it ran, is listed, not scored:
 
 A phase that failed produces no score; the job and its error are listed. A sample is
 evaluated on both versions once both of those jobs exist and neither failed.
+
+``score_project`` scores the samples and jobs of the service's deployed profile: the stage
+gate counts these only. ``score_candidate`` scores a candidate profile's
+(``ReplaySample.candidate``) on their own, with the profile snapshot its jobs ran with;
+they never stand in for the deployed profile's, whatever their issue and commit.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from kibitzbot.phases import AuditStatus, Phase
 from kibitzbot.profile import ProjectProfile
-from kibitzbot.store import Job, JobKind, JobStatus, ReplaySample, RunRow, Store
+from kibitzbot.replay.candidate import snapshot_profile
+from kibitzbot.store import (
+    Job,
+    JobKind,
+    JobStatus,
+    ReplaySample,
+    RunRow,
+    Store,
+    candidate_digests,
+)
 from kibitzbot.verdict import Primary, ReproductionOutcome
 
 VARIANT = {JobKind.REPLAY_PRE_FIX: "pre-fix", JobKind.REPLAY_POST_FIX: "post-fix"}
@@ -138,6 +152,8 @@ class JobScore:
 @dataclass
 class ProjectScore:
     repo: str
+    candidate: str = ""
+    """Empty for the deployed profile, else the candidate's ``CandidateSnapshot.key``."""
     samples: list[ReplaySample] = field(default_factory=list)
     jobs: list[tuple[ReplaySample, JobScore]] = field(default_factory=list)
 
@@ -205,7 +221,7 @@ def latest_result(store: Store, sample: ReplaySample, kind: JobKind) -> Job | No
     commit = sample.commit_for(kind)
     jobs = [
         j
-        for j in store.replay_jobs(sample.repo, sample.number)
+        for j in store.replay_jobs(sample.repo, sample.number, sample.candidate)
         if j.kind is kind
         and j.status is JobStatus.DONE
         and not (j.result or "").startswith("superseded")
@@ -219,15 +235,38 @@ def is_failure(job: Job) -> bool:
 
 
 def score_project(store: Store, repo: str, profile: ProjectProfile) -> ProjectScore:
-    project = ProjectScore(repo)
-    for sample in store.replay_samples(repo):
+    """The deployed profile's samples and results, scored with ``profile``."""
+    return _score(store, ProjectScore(repo), lambda job: profile)
+
+
+def score_candidate(store: Store, repo: str, candidate: str) -> ProjectScore:
+    """The samples and results of the candidate profile ``candidate`` (a
+    ``CandidateSnapshot.key``), scored with the profile snapshot its jobs ran with, which
+    is the same for every job of the candidate."""
+    parsed: list[ProjectProfile] = []
+
+    def profile_of(job: Job) -> ProjectProfile:
+        if not parsed:
+            snapshot = store.replay_job(job.id).candidate
+            if snapshot is None:
+                raise ValueError(f"Replay job {job.id} has no candidate profile snapshot")
+            parsed.append(snapshot_profile(snapshot))
+        return parsed[0]
+
+    return _score(store, ProjectScore(repo, candidate), profile_of)
+
+
+def _score(
+    store: Store, project: ProjectScore, profile_of: Callable[[Job], ProjectProfile]
+) -> ProjectScore:
+    for sample in store.replay_samples(project.repo, project.candidate):
         project.samples.append(sample)
         if sample.excluded is not None:
             continue
         for kind in VARIANT:
             job = latest_result(store, sample, kind)
             if job is not None:
-                project.jobs.append((sample, score_job(store, sample, job, profile)))
+                project.jobs.append((sample, score_job(store, sample, job, profile_of(job))))
     return project
 
 
@@ -252,11 +291,22 @@ def _count(scores: Iterable[JobScore], attribute: str) -> tuple[int, int]:
     return sum(1 for v in values if v), len(values)
 
 
-def render(project: ProjectScore, profile: ProjectProfile, store: Store) -> list[str]:
+def _title(project: ProjectScore) -> str:
+    if not project.candidate:
+        return f"Replay report: {project.repo} (deployed profile)"
+    profile, image = candidate_digests(project.candidate)
+    definition = f"Exec image definition sha256 {image[:12]}" if image else "Exec image used as is"
+    return (
+        f"Replay report: {project.repo} (candidate profile sha256 {profile[:12]}, {definition};"
+        " not counted toward the stage gate)"
+    )
+
+
+def render(project: ProjectScore, store: Store) -> list[str]:
     owner = project.repo.split("/")[0].casefold()
     runnable = [s for s in project.samples if s.excluded is None]
     lines = [
-        f"Replay report: {project.repo}",
+        _title(project),
         f"  samples: {len(project.samples)} selected, {len(runnable)} runnable,"
         f" {len(project.samples) - len(runnable)} excluded;"
         f" {len(project.evaluated())} evaluated on both versions",
@@ -308,7 +358,7 @@ def render(project: ProjectScore, profile: ProjectProfile, store: Store) -> list
             f"  #{sample.number} {sample.title!r} by {author}; fix PR #{sample.fix_pr}"
             f" (merge {sample.merge_commit}, pre-fix {sample.pre_fix_commit}); labels: {labels}"
         )
-        jobs = store.replay_jobs(sample.repo, sample.number)
+        jobs = store.replay_jobs(sample.repo, sample.number, sample.candidate)
         scored = {score.job.id: score for s, score in project.jobs if s.number == sample.number}
         for job in jobs:
             score = scored.get(job.id)

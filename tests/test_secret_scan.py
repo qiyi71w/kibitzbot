@@ -57,7 +57,7 @@ def assert_blocked(env: Env, secret: str, found: str) -> None:
 
 
 @pytest.mark.parametrize("case", list(SECRETS))
-@pytest.mark.parametrize("stage", ["shadow", "labels", "comments"])
+@pytest.mark.parametrize("stage", ["shadow", "publish"])
 def test_secret_in_the_comment_blocks_every_write(env: Env, case: str, stage: str) -> None:
     secret = SECRETS[case]
     run_with_explanation(env, f"Your log contains {secret} near the end.", stage)
@@ -75,7 +75,7 @@ def test_secret_in_the_draft_only_blocks_the_draft(env: Env) -> None:
 
 
 def test_secret_free_run_is_not_blocked(env: Env) -> None:
-    run_with_explanation(env, "The token in your log was rotated; please retry.", "comments")
+    run_with_explanation(env, "The token in your log was rotated; please retry.", "publish")
 
     assert env.state(TARGET, 1) == "reported"
     assert env.alerter.alerts == []
@@ -89,7 +89,7 @@ def test_secret_free_run_is_not_blocked(env: Env) -> None:
         "refresh_token=1//" + FAKE,
     ],
 )
-@pytest.mark.parametrize("stage", ["shadow", "comments"])
+@pytest.mark.parametrize("stage", ["shadow", "publish"])
 def test_refresh_token_right_after_its_key_blocks_every_write(
     env: Env, text: str, stage: str
 ) -> None:

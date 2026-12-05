@@ -17,7 +17,7 @@ label_map:
   invalid: invalid
   duplicate: duplicate
   needs-info: needs-info
-write_stage: comments
+write_stage: publish
 reply_language: null
 triage_maintainer_issues: false
 phase_models: {classification: gemini-4-hydrogen-high}
