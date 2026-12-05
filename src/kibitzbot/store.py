@@ -272,6 +272,9 @@ class WriteDisposition(StrEnum):
 class JobKind(StrEnum):
     TRIAGE = "triage"
     FOLLOW_UP = "follow_up"
+    REOPEN = "reopen"
+    """Reopen an issue kibitzbot closed as a duplicate, for its Reporter's reply: one write,
+    no phase."""
     REPLAY_PRE_FIX = "replay_pre_fix"
     """Replay at the first parent of the fix's merge commit: Classification, then
     Reproduction when needed."""
@@ -657,6 +660,22 @@ class Store:
     def set_no_close(self, repo: str, number: int) -> None:
         """Mark the issue never-close, permanently: no close of it is executed again."""
         self._exec("UPDATE issues SET no_close = 1 WHERE repo = ? AND number = ?", (repo, number))
+
+    def mark_reopened(self, repo: str, number: int, now: datetime) -> None:
+        """An issue kibitzbot closed is open again: mark it never-close, forget its
+        conversation, and end its unfinished triage jobs, which may hold Verdicts and
+        writes from before the reopen. The triage the caller queues next starts from
+        scratch in a new session."""
+        with self.transaction():
+            self.set_no_close(repo, number)
+            self.reset_session(repo, number)
+            for job in self.unfinished_jobs(Lane.LIVE):
+                if (
+                    job.kind is JobKind.TRIAGE
+                    and job.repo.casefold() == repo.casefold()
+                    and job.number == number
+                ):
+                    self.finish_job(job.id, "superseded: issue reopened", now)
 
     def set_classification(self, repo: str, number: int, primary: str) -> None:
         self._exec(

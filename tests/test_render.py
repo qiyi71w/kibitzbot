@@ -1,6 +1,6 @@
 """Issue comments as posted: template fields, heading languages, sanitizing, length limit.
 
-Each test runs an issue at the ``comments`` stage from a signed webhook with scripted
+Each test runs an issue at the ``publish`` stage from a signed webhook with scripted
 Verdicts and inspects the comment fake GitHub received.
 """
 
@@ -27,13 +27,21 @@ from kibitzbot.testing.fake_runner import (
     succeeded,
 )
 from kibitzbot.verdict import Primary, Priority, ReproductionCommand, ReproductionOutcome
+from kibitzbot.workflow_state import IssueState
 
 NO_REPRO = classification_verdict(needs_reproduction=False)
 SHOT = "https://github.com/example/widgets/raw/main/docs/shot.png"
 GUIDE = "https://github.com/example/widgets/blob/main/docs/guide.md"
-DUPLICATE_NOTE = (
-    "If this is not a duplicate, reply with what differs and a maintainer will review it."
-)
+DUPLICATE_NOTES = {
+    ("en", True): (
+        "If this is not a duplicate, reply with what differs and the issue will be reopened"
+        " for another look."
+    ),
+    ("en", False): "If this is not a duplicate, reply with what differs.",
+    ("zh", True): "如果这不是重复问题，请回复说明区别，issue 会重新打开并重新分诊。",
+    ("zh", False): "如果这不是重复问题，请回复说明区别。",
+}
+"""The note under a duplicate by language and whether the run closes the issue."""
 
 
 def posted_comment(
@@ -194,29 +202,45 @@ def test_duplicate_points_at_the_original_and_the_fix(env: Env) -> None:
     )
     body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
 
-    assert "**Duplicate of:** #12\n\n" in body
-    assert DUPLICATE_NOTE in body
-    assert "**Fixed in:** #40\n" in body
+    assert f"**Duplicate of:** #12\n\n**Fixed in:** #40\n\n{DUPLICATE_NOTES['en', True]}\n" in body
 
 
-def test_duplicate_note_follows_the_comment_language(env: Env) -> None:
+def duplicate_comment(env: Env, duplicate_of: int, *, language: str, no_close: bool) -> str:
+    """The comment of a Publish mode triage that finds issue 1 a duplicate of
+    ``duplicate_of`` (``0``: none named); ``no_close`` marks the issue never-close first."""
     verdict = classification_verdict(
-        primary=Primary.DUPLICATE, duplicate_of=12, needs_reproduction=False
+        primary=Primary.DUPLICATE, duplicate_of=duplicate_of, needs_reproduction=False
     )
-    body = posted_comment(
-        env, [(Phase.CLASSIFICATION, succeeded(verdict))], profile_extra="reply_language: zh\n"
-    )
+    env.set_profile(stage="publish", extra=f"reply_language: {language}\n")
+    env.start([(Phase.CLASSIFICATION, succeeded(verdict))])
+    if no_close:
+        # An issue reopened after kibitzbot closed it, triaged again.
+        env.github.add_issue(TARGET, 1, title="Parser crash", body="Steps.", author=REPORTER)
+        env.store.set_state(TARGET, 1, IssueState.QUEUED, env.clock())
+        env.store.set_no_close(TARGET, 1)
+        assert env.orchestrator is not None
+        env.orchestrator.retry(TARGET, 1)
+    else:
+        env.open_issue(1)
+    env.step()
+    [comment] = env.github.comments_of(TARGET, 1)
+    return comment["body"]
 
-    assert "**重复于:** #12\n\n如果这不是重复问题，请回复说明区别，维护者会复核。\n" in body
 
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize(
+    ("duplicate_of", "no_close", "closes"),
+    [(12, False, True), (12, True, False), (0, False, False)],
+    ids=["closed", "never-close", "no-issue-number"],
+)
+def test_duplicate_note_says_a_reply_reopens_only_an_issue_the_run_closes(
+    env: Env, language: str, duplicate_of: int, no_close: bool, closes: bool
+) -> None:
+    body = duplicate_comment(env, duplicate_of, language=language, no_close=no_close)
 
-def test_a_duplicate_without_an_issue_number_gets_the_note(env: Env) -> None:
-    verdict = classification_verdict(
-        primary=Primary.DUPLICATE, duplicate_of=0, fixed_in="abc1234", needs_reproduction=False
-    )
-    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
-
-    assert f"**Fixed in:** abc1234\n\n{DUPLICATE_NOTE}\n" in body
+    notes = [line for line in body.splitlines() if line in DUPLICATE_NOTES.values()]
+    assert notes == [DUPLICATE_NOTES[language, closes]]
+    assert (env.github.issues_of(TARGET)[1]["state"] == "closed") is closes
 
 
 def test_already_fixed_points_at_the_fix(env: Env) -> None:
@@ -225,7 +249,7 @@ def test_already_fixed_points_at_the_fix(env: Env) -> None:
 
     assert "**Fixed in:** abc1234\n" in body
     assert "Duplicate of" not in body
-    assert DUPLICATE_NOTE not in body
+    assert "If this is not a duplicate" not in body
 
 
 # Languages ------------------------------------------------------------------------------

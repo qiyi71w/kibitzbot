@@ -5,9 +5,13 @@ actors' author associations, the rate counters and the profile. It performs no I
 caller gathers the inputs, applies the ``Decision`` and records rate-limited triggers.
 
 Rules: new issues, the Maintainer @-mention on a skipped issue, the reopen of an issue
-kibitzbot closed, and the Follow-up events: a comment or comment edit by anyone but the
-bot, or a body edit by the Reporter, on a triaged issue (or one whose triage is under way).
-Such an event starts the issue's merge window or resets it to ``MERGE_WINDOW``
+kibitzbot closed, the Reporter's new comment on an issue kibitzbot closed (which reopens
+it), and the Follow-up events: a comment or comment edit by anyone but the bot, or a body
+edit by the Reporter, on a triaged issue (or one whose triage is under way). Every other
+event on a closed issue is ignored. An issue marked never-close is neither closed nor
+reopened by kibitzbot again.
+
+A Follow-up event starts the issue's merge window or resets it to ``MERGE_WINDOW``
 (``Decision.run_at``); an author over the hourly limit, or a non-Maintainer on an issue
 that used up its daily Follow-ups, is only counted and leaves the window alone.
 
@@ -99,9 +103,11 @@ class TriggerInput:
     mention: str
     """How the bot is @-mentioned, e.g. ``@kibitzbot``."""
     closed_by_bot: bool = False
-    """The issue's latest close was kibitzbot's: it executed a close, or sent one whose
-    outcome is unknown (``Store.bot_closed``), and the issue is not yet marked never-close
-    (after the mark, kibitzbot never closes it again)."""
+    """kibitzbot closed the issue: it executed a close, or sent one whose outcome is unknown
+    (``Store.bot_closed``). It only ever closes duplicates."""
+    no_close: bool = False
+    """The issue is marked never-close: it was reopened after kibitzbot closed it, and
+    kibitzbot neither closes nor reopens it again."""
     now: datetime | None = None
     """When the event is handled; the comment and edit rules need it for ``run_at``."""
 
@@ -111,6 +117,9 @@ class Action(StrEnum):
     SKIP = "skip"
     """Ignore, but record the issue as ``skipped`` so a later Maintainer mention can start it."""
     TRIAGE = "triage"
+    REOPEN = "reopen"
+    """Reopen the issue kibitzbot closed as a duplicate: its Reporter replied. The reopen
+    runs no phase; once it is executed the issue is handled like a reopen by a Maintainer."""
     FOLLOW_UP = "follow_up"
     """Add the event to the issue's merge window, which then ends at ``run_at``."""
     THROTTLED = "throttled"
@@ -137,6 +146,14 @@ def decide(inp: TriggerInput) -> Decision:
     if event.actor_is_bot:
         return Decision(Action.IGNORE, "bot event")
     if not event.issue_open:
+        if (
+            event.kind is EventKind.COMMENT_CREATED
+            and event.actor.casefold() == event.issue_author.casefold()
+            and inp.closed_by_bot
+            and not inp.no_close
+        ):
+            # Not rate limited: executing the reopen marks the issue never-close.
+            return Decision(Action.REOPEN, "Reporter replied after kibitzbot closed it")
         return Decision(Action.IGNORE, "issue is closed")
 
     if event.kind is EventKind.ISSUE_OPENED:
@@ -147,7 +164,7 @@ def decide(inp: TriggerInput) -> Decision:
         return _rate_limited(inp, Decision(Action.TRIAGE, "new issue"))
 
     if event.kind is EventKind.ISSUE_REOPENED:
-        if not inp.closed_by_bot:
+        if not inp.closed_by_bot or inp.no_close:
             return Decision(Action.IGNORE, "reopened; kibitzbot did not close it")
         # Not rate limited: the never-close mark it sets means this happens once per issue.
         return Decision(Action.TRIAGE, "reopened after kibitzbot closed it", marks_no_close=True)

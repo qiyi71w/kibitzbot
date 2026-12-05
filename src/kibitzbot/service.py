@@ -264,7 +264,15 @@ class Orchestrator:
             store, github, DraftPublisher(github, shadow_repo), self.alerter, clock
         )
         self._workflow = TriageWorkflow(
-            store, github, runner, self._writes, clones, clock, explanation_limit, self.quota
+            store,
+            github,
+            runner,
+            self._writes,
+            clones,
+            clock,
+            explanation_limit,
+            self.quota,
+            self._bot_login,
         )
         self._retention = retention
         self._swept_at: datetime | None = None
@@ -521,24 +529,13 @@ class Orchestrator:
                     counters=counters,
                     profile=profile,
                     mention=self._mention,
-                    closed_by_bot=record is not None
-                    and not record.no_close
-                    and self.store.bot_closed(repo, number),
+                    closed_by_bot=record is not None and self.store.bot_closed(repo, number),
+                    no_close=record is not None and record.no_close,
                     now=now,
                 )
             )
             if decision.marks_no_close:
-                self.store.set_no_close(repo, number)
-                self.store.reset_session(repo, number)
-                # A queued triage of the issue may hold Verdicts and writes from before the
-                # reopen: it ends, and the triage queued below starts from scratch.
-                for job in self.store.unfinished_jobs(Lane.LIVE):
-                    if (
-                        job.kind is JobKind.TRIAGE
-                        and job.repo.casefold() == repo.casefold()
-                        and job.number == number
-                    ):
-                        self.store.finish_job(job.id, "superseded: issue reopened", now)
+                self.store.mark_reopened(repo, number, now)
             if decision.action is Action.SKIP:
                 self.store.set_state(repo, number, IssueState.SKIPPED, now)
             elif decision.action is Action.TRIAGE:
@@ -546,6 +543,11 @@ class Orchestrator:
                 job_id = self.store.enqueue(Lane.LIVE, JobKind.TRIAGE, repo, number, delivery, now)
                 if decision.counts_toward_limit:
                     self.store.log_trigger(repo, event.actor, now, accepted=True)
+            elif decision.action is Action.REOPEN:
+                # Not gated by the Quota reserve: the reopen runs no phase and spends no quota.
+                self.store.enqueue(
+                    Lane.LIVE, JobKind.REOPEN, repo, number, delivery, now, run_type=RunType.TRIAGE
+                )
             elif decision.action is Action.FOLLOW_UP and decision.run_at is not None:
                 self._add_follow_up_event(
                     delivery, repo, number, event, comment_id, now, FollowUpStatus.PENDING

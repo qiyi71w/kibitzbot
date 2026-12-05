@@ -477,6 +477,9 @@ class FakeGitHub:
                 return httpx.Response(200, json=issue)
             if method == "PATCH" and body is not None:
                 issue.update({k: body[k] for k in ("state", "state_reason") if k in body})
+                if body.get("state") == "closed":
+                    # Only the App writes through the API here.
+                    issue["closed_by"] = {"login": "kibitzbot[bot]", "type": "Bot"}
                 return httpx.Response(200, json=issue)
             return _status(404)
         if m := re.fullmatch(r"/issues/(\d+)/reactions", rest):

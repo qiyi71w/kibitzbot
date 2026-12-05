@@ -331,5 +331,7 @@ class WritePublisher:
                 self._github.remove_label(repo, number, label)
         elif op.kind is WriteKind.COMMENT:
             self._github.create_comment(repo, number, op.payload["body"])
-        else:
+        elif op.kind is WriteKind.CLOSE:
             self._github.close_issue(repo, number, op.payload["state_reason"])
+        else:
+            self._github.reopen_issue(repo, number)

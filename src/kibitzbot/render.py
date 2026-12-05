@@ -14,6 +14,8 @@ Report keys (all optional except where a kind needs them):
 - ``primary``, ``priority``: the Classification; the priority is shown for bugs.
 - ``duplicate_of`` (issue number, ``0`` = none), ``fixed_in``: what the issue duplicates
   or what already fixed it.
+- ``closes``: the run closes the issue (a duplicate). The note under a duplicate then says
+  a reply reopens the issue; without it the note only asks what differs.
 - ``reproduction``: ``outcome``, ``audit``, ``summary``, ``commands``
   (``command``/``exit_code``/``output_excerpt``). With ``audit`` ``failed`` the comment
   says the run was not confirmed and shows none of the summary, commands or
@@ -92,6 +94,7 @@ class _Headings:
     priority: str
     duplicate_of: str
     duplicate_note: str
+    duplicate_note_closed: str
     fixed_in: str
     reproduction: str
     reproduced: str
@@ -115,8 +118,10 @@ _ENGLISH = _Headings(
     classification="Classification",
     priority="Priority",
     duplicate_of="Duplicate of",
-    duplicate_note=(
-        "If this is not a duplicate, reply with what differs and a maintainer will review it."
+    duplicate_note="If this is not a duplicate, reply with what differs.",
+    duplicate_note_closed=(
+        "If this is not a duplicate, reply with what differs and the issue will be reopened"
+        " for another look."
     ),
     fixed_in="Fixed in",
     reproduction="Reproduction",
@@ -145,7 +150,8 @@ _CHINESE = _Headings(
     classification="分类",
     priority="优先级",
     duplicate_of="重复于",
-    duplicate_note="如果这不是重复问题，请回复说明区别，维护者会复核。",
+    duplicate_note="如果这不是重复问题，请回复说明区别。",
+    duplicate_note_closed="如果这不是重复问题，请回复说明区别，issue 会重新打开并重新分诊。",
     fixed_in="已修复于",
     reproduction="复现",
     reproduced="已复现",
@@ -1142,7 +1148,7 @@ def _comment(
     if report.get("fixed_in"):
         lines += [f"**{h.fixed_in}:** {line(report['fixed_in'])}", ""]
     if primary == "duplicate":
-        lines += [h.duplicate_note, ""]
+        lines += [h.duplicate_note_closed if report.get("closes") else h.duplicate_note, ""]
     sections: Mapping[str, Callable[[], list[str]]] = {
         "reproduction": lambda: _reproduction(report, h, clean, style.explanation_limit),
         "platform_unavailable": lambda: _platform_unavailable(report, h, clean, plain),

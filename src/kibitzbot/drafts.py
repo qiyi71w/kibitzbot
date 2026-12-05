@@ -36,6 +36,8 @@ class WriteKind(StrEnum):
     """Remove labels kibitzbot added earlier (a changed Classification)."""
     COMMENT = "comment"
     CLOSE = "close"
+    REOPEN = "reopen"
+    """Reopen an issue kibitzbot closed (its Reporter replied)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +46,7 @@ class WriteOp:
     payload: dict[str, Any]
     """``reaction``: ``content``; ``labels`` and ``unlabel``: ``labels``; ``close``:
     ``state_reason``; ``comment``: ``kind`` (the report kind) and ``body`` (the rendered
-    comment)."""
+    comment); ``reopen``: nothing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,8 @@ def _describe(op: WriteOp) -> str:
         return "Remove labels " + ", ".join(code_span(label) for label in op.payload["labels"])
     if op.kind is WriteKind.CLOSE:
         return f"Close the issue as {code_span(op.payload['state_reason'])}"
+    if op.kind is WriteKind.REOPEN:
+        return "Reopen the issue"
     return f"Comment with the {code_span(op.payload['kind'])} report"
 
 

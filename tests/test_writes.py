@@ -1,4 +1,5 @@
-"""GitHub writes: the write-stage gate, the runtime override, 👀 on receipt, labels, reopen.
+"""GitHub writes: the write-stage gate, the runtime override, 👀 on receipt, labels, reopen
+(by a Maintainer, and by kibitzbot for the Reporter).
 
 Each test drives the service from signed webhooks (and the ``kibitz`` CLI for the override)
 with scripted phase outcomes, then asserts the requests fake GitHub received, the Drafts
@@ -10,22 +11,35 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import closing
+from datetime import timedelta
 
 import httpx
 import pytest
 
-from conftest import TARGET, Env, shadow_after_the_labels, write_config
+from conftest import (
+    OPERATOR,
+    REPORTER,
+    SHADOW,
+    TARGET,
+    Env,
+    shadow_after_the_labels,
+    write_config,
+)
 from kibitzbot.cli import main
+from kibitzbot.harness.agy import QuotaReading
 from kibitzbot.phases import Phase
 from kibitzbot.profile import WriteStage
-from kibitzbot.store import JobStatus, Store
+from kibitzbot.quota import RunType
+from kibitzbot.quota_guard import decision as quota_decision
+from kibitzbot.store import Job, JobKind, JobStatus, ReviewDecision, Store
 from kibitzbot.testing.fake_github import RecordedWrite
+from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
 from kibitzbot.testing.fake_runner import (
     classification_verdict,
     reproduction_verdict,
     succeeded,
 )
-from kibitzbot.testing.webhooks import issue_reopened
+from kibitzbot.testing.webhooks import issue_closed, issue_comment, issue_reopened
 from kibitzbot.verdict import Primary, ReproductionOutcome
 
 DUPLICATE = classification_verdict(
@@ -36,7 +50,8 @@ ALL_OPS = ["reaction", "labels", "comment", "close"]
 
 def op_of(write: RecordedWrite) -> str:
     if write.method == "PATCH":
-        return "close"
+        assert write.body is not None
+        return "close" if write.body["state"] == "closed" else "reopen"
     endpoint = write.path.rsplit("/", 1)[-1]
     return {"reactions": "reaction", "labels": "labels", "comments": "comment"}[endpoint]
 
@@ -57,8 +72,10 @@ def drafted(env: Env, number: int = 1) -> list[str]:
         c["body"] for c in env.github.comments_of("example/kibitzbot-shadow", shadow_number)
     ]
     words = {"Add reaction": "reaction", "Add labels": "labels", "Comment": "comment"}
-    words["Close"] = "close"
-    ops = re.findall(r"^\d+\. ((?:Add|Remove|Comment|Close) .+?):?$", posts[-1], re.MULTILINE)
+    words |= {"Close": "close", "Reopen": "reopen"}
+    ops = re.findall(
+        r"^\d+\. ((?:Add|Remove|Comment|Close|Reopen) .+?):?$", posts[-1], re.MULTILINE
+    )
     return [next(kind for word, kind in words.items() if op.startswith(word)) for op in ops]
 
 
@@ -492,3 +509,202 @@ def test_close_github_refused_leaves_later_closes_possible(env: Env) -> None:
     env.step()  # the queued job resumes and closes the issue
     assert executed(env).count("close") == 1
     assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+
+
+# Reopen for the Reporter ---------------------------------------------------------------
+
+
+def reply(env: Env, *, comment_id: int = 70) -> None:
+    """The Reporter comments on issue 1; the webhook carries the issue's state on GitHub."""
+    state = env.github.issues_of(TARGET)[1]["state"]
+    body = "It is not a duplicate: mine fails on load, not on save."
+    env.deliver(
+        "issue_comment",
+        issue_comment(TARGET, 1, REPORTER, body, issue_state=state, comment_id=comment_id),
+    )
+
+
+def jobs_of(env: Env, kind: JobKind) -> list[Job]:
+    return [job for status in JobStatus for job in env.store.jobs(status) if job.kind is kind]
+
+
+def closed_by_kibitzbot(env: Env, runs: int = 1) -> None:
+    """Issue 1 triaged as a duplicate in Publish mode and closed; ``runs`` Classifications
+    are scripted in all."""
+    env.set_profile(stage="publish")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * runs)
+    env.open_issue(1)
+    env.step()
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+
+
+def no_close(env: Env) -> bool:
+    record = env.store.get_issue(TARGET, 1)
+    assert record is not None
+    return record.no_close
+
+
+def quota_at(env: Env, remaining: float, *, five_hour: float | None = None) -> QuotaReading:
+    now = env.clock.now
+    return quota_reading(
+        remaining,
+        remaining if five_hour is None else five_hour,
+        weekly_reset=now + timedelta(days=7),
+        five_hour_reset=now + timedelta(hours=5),
+    )
+
+
+def test_reporter_reply_reopens_the_issue_and_triages_it_again_once(env: Env) -> None:
+    closed_by_kibitzbot(env, runs=3)
+
+    reply(env)
+    env.step()
+
+    # The reopen job queued the triage itself: GitHub's webhook for the reopen never came.
+    assert executed(env) == [*ALL_OPS, "reopen", "labels", "comment"]
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
+    assert env.runner.calls[1].session_ref.conversation_id is None
+    assert [job.result for job in jobs_of(env, JobKind.REOPEN)] == ["reopened: triage again"]
+    assert len(jobs_of(env, JobKind.TRIAGE)) == 2
+    assert no_close(env)
+    assert env.state(TARGET, 1) == "reported"
+
+    # That webhook, arriving late, is a bot event and starts nothing.
+    env.deliver("issues", issue_reopened(TARGET, 1, "kibitzbot[bot]"))
+    env.step()
+    assert len(env.runner.calls) == 2
+
+    # The issue is never closed again.
+    assert env.orchestrator is not None
+    env.orchestrator.retry(TARGET, 1)
+    env.step()
+    assert executed(env).count("close") == 1
+    assert executed(env).count("reopen") == 1
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+
+
+def test_reopen_in_shadow_mode_is_only_drafted_and_approving_it_executes_nothing(
+    env: Env,
+) -> None:
+    closed_by_kibitzbot(env)
+    env.store.set_stage_override(TARGET, WriteStage.SHADOW, env.clock())
+
+    reply(env)
+    env.step()
+
+    assert drafted(env) == ["reopen"]
+    assert executed(env) == ALL_OPS
+    assert [job.result for job in jobs_of(env, JobKind.REOPEN)] == ["reopen drafted"]
+    assert env.state(TARGET, 1) == "closed-duplicate"
+
+    [draft] = env.drafts().values()
+    approval = issue_comment(
+        SHADOW, draft["number"], OPERATOR, "可以", association="OWNER", comment_id=80
+    )
+    env.deliver("issue_comment", approval)
+    env.step()
+
+    assert env.store.drafts()[0].review is ReviewDecision.APPROVE
+    assert executed(env) == ALL_OPS
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+    assert not no_close(env)
+    assert len(env.runner.calls) == 1
+
+
+def test_reporter_reply_after_a_human_carried_out_a_drafted_close_is_ignored(env: Env) -> None:
+    run(env, DUPLICATE)  # Shadow mode: the close is only drafted
+    env.github.issues_of(TARGET)[1]["state"] = "closed"
+    env.deliver("issues", issue_closed(TARGET, 1, "maint"))
+
+    reply(env)
+    env.step()
+
+    assert jobs_of(env, JobKind.REOPEN) == []
+    assert "reopen" not in drafted(env)
+    assert env.target_writes() == []
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+
+
+def test_issue_reopened_before_the_reopen_job_runs_is_triaged_again_once(env: Env) -> None:
+    closed_by_kibitzbot(env, runs=2)
+
+    # A Maintainer reopens the issue after the Reporter's reply; that webhook comes late.
+    reply(env)
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.step()
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert executed(env).count("reopen") == 0
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
+    assert env.runner.calls[1].session_ref.conversation_id is None
+    assert no_close(env)
+    assert env.state(TARGET, 1) == "reported"
+
+
+def test_reopen_runs_below_the_quota_reserve(env: Env) -> None:
+    reader = FakeQuotaReader(quota_at(env, 0.95))
+    env.quota = reader
+    closed_by_kibitzbot(env, runs=2)
+
+    reader.reading = quota_at(env, 0.10)
+    env.clock.advance(timedelta(minutes=1))
+    reply(env)
+    env.step()
+
+    # A gated run would be held now; the queue itself is not paused.
+    assert env.store.pause() is None
+    latest = env.store.latest_quota_reading()
+    gate = quota_decision(env.store, RunType.THIRD_PARTY_FOLLOW_UP, latest, env.clock())
+    assert not gate.allowed
+    assert executed(env).count("reopen") == 1
+    assert env.state(TARGET, 1) == "reported"
+
+
+def test_reopen_waits_while_the_queue_is_paused(env: Env) -> None:
+    reader = FakeQuotaReader(quota_at(env, 0.95))
+    env.quota = reader
+    closed_by_kibitzbot(env, runs=2)
+
+    # The 5-hour pool runs out: the queue pauses until its reset.
+    reader.reading = quota_at(env, 0.95, five_hour=0.0)
+    env.clock.advance(timedelta(minutes=1))
+    reply(env)
+    env.step()
+
+    assert env.store.pause() is not None
+    assert executed(env).count("reopen") == 0
+    assert [job.status for job in jobs_of(env, JobKind.REOPEN)] == [JobStatus.QUEUED]
+
+    env.clock.advance(timedelta(hours=5))
+    reader.reading = quota_at(env, 0.95)
+    env.step()
+
+    assert env.store.pause() is None
+    assert executed(env).count("reopen") == 1
+    assert env.state(TARGET, 1) == "reported"
+
+
+def test_reporter_reply_does_not_reopen_an_issue_a_person_closed(env: Env) -> None:
+    # GitHub fails kibitzbot's close without applying it. The outcome stays unknown to
+    # kibitzbot, which counts the issue as closed by it and so never closes it again.
+    env.set_profile(stage="publish")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))])
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1")
+    env.open_issue(1)
+    env.step()
+    env.step()
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+
+    # A Maintainer closes it; then the Reporter replies.
+    issue = env.github.issues_of(TARGET)[1]
+    issue.update(state="closed", closed_by={"login": "maint", "type": "User"})
+    env.deliver("issues", issue_closed(TARGET, 1, "maint"))
+    reply(env)
+    env.step()
+
+    assert executed(env).count("reopen") == 0
+    assert "reopen" not in drafted(env)
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+    assert not no_close(env)
