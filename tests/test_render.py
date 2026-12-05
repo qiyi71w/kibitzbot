@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-import time
+import signal
 from html import unescape
 from urllib.parse import unquote, urlsplit
 
@@ -915,12 +915,21 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
 )
 def test_sanitizing_hostile_input_stays_fast(text: str) -> None:
     """Worst cases of the review, and more of the same kind: the time sanitizing takes
-    must not grow with the square of the input (each one took seconds to minutes)."""
-    started = time.monotonic()
-    for limit in (2000, 200_000):
-        out = sanitize(text, reporter="alice", repo="example/widgets", limit=limit)
-        assert len(out) <= limit
-    assert time.monotonic() - started < 5
+    must not grow with the square of the input (each one took seconds to minutes). A
+    timer fails a slow case after 5 s instead of waiting for it to finish."""
+
+    def too_slow(signum: int, frame: object) -> None:
+        pytest.fail("sanitizing took longer than 5 s")
+
+    previous = signal.signal(signal.SIGALRM, too_slow)
+    signal.setitimer(signal.ITIMER_REAL, 5)
+    try:
+        for limit in (2000, 200_000):
+            out = sanitize(text, reporter="alice", repo="example/widgets", limit=limit)
+            assert len(out) <= limit
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def test_markup_that_does_not_settle_loses_every_markup_character(
