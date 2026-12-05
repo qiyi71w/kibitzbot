@@ -311,9 +311,11 @@ sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml \
 ```sh
 sudo -u kibitz sh -c 'cd <单独的检出> && uv sync --locked && \
   DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock DOCKER_CONFIG=/var/lib/kibitz/docker \
-  KIBITZ_DOCKER=1 KIBITZ_DOCKER_RUNTIME=runsc \
+  KIBITZ_DOCKER=1 KIBITZ_DOCKER_RUNTIME=runsc KIBITZ_DOCKER_GIT_IMAGE=<带 git 的 Exec 镜像标签> \
   .venv/bin/pytest -q tests/test_runtime_docker.py -k shared-group --basetemp=/srv/kibitz-run/state/test/t'
 ```
+
+`KIBITZ_DOCKER_GIT_IMAGE` 指定一个 daemon 上已有、带 bash、coreutils 和 git 的镜像（例如上面隔离检查已经构建的项目 Exec 镜像，标签用 `docker images` 查），用来检查 Exec container 里的 git 能读 checkout 的历史；不设时这一项跳过。
 
 ## 10. 告警
 

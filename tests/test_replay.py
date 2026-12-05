@@ -420,8 +420,20 @@ def _merge_bringing_nothing(h: History) -> str:
                 _issue(ISSUE, events=[_closed_by_pr(11)]),
                 _pull_request(11, _merge_bringing_nothing(h)),
             ],
-            "the fix was already in the default branch before the pull request merged",
+            "its merge commit has the same content as its first parent",
             id="fix-already-in-the-default-branch",
+        ),
+        pytest.param(
+            lambda h: [
+                _issue(
+                    ISSUE,
+                    body=Text("edited later", FILED + timedelta(days=1), revisions=None),
+                    events=[_closed_by_pr(11)],
+                ),
+                _pull_request(11, _merge_bringing_nothing(h)),
+            ],
+            "the issue text as filed cannot be rebuilt",
+            id="text-withheld-and-fix-already-in-the-default-branch",
         ),
     ],
 )
