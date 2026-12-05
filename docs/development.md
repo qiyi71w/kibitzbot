@@ -51,7 +51,7 @@ uv run pytest
 
 ### 容器运行环境
 
-`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），工作区定制目录在两个容器里都是删不掉、改不了名、写不进的空挂载点（checkout 里这些路径是符号链接、文件或带内容的目录时也一样），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。还检查容器里读额度（凭据存储为空时 agy 提示登录）和 `credentials install --from-volume` 的复制。不调用模型，只需要基础镜像 `python:3.12-slim`。运行环境相关的用例各跑两种布局：服务自己的 Docker，以及服务和 rootless daemon 分属两个用户、运行区经组共享（`shared_group`）；后者只在 rootless daemon 上跑，rootful Docker 上跳过，部署时的跑法见[安装](install.md#9-隔离检查)。
+`KIBITZ_DOCKER=1 uv run pytest tests/test_runtime_docker.py` 在本机 Docker 上跑一遍完整的运行环境：两个 internal 网络、出网代理、MCP 中继、Exec container，Harness 换成测试镜像里的 fake agy（`tests/fixtures/docker/fake-harness/`）。它检查 MCP 握手和执行记录、凭据写回存储、会话文件跨运行续接、Replay 的 Reproduction 在新 worktree 和新 Exec container 里重跑声称的命令（agent 以容器用户写下的文件进入补丁），工作区定制目录在两个容器里都是删不掉、改不了名、写不进的空挂载点（checkout 里这些路径是符号链接、文件或带内容的目录时也一样），以及运行结束后不留下容器、网络和运行目录。另有一个用例走服务的完整路径：按配置（`[runner] kind = "container"`）选出真实 Phase runner，`kibitz retry` 把合成 issue 排进队列并由队列执行，clone 池从本地 bare repo fetch，两个阶段都在容器里跑完，Draft 发到 fake GitHub。还检查容器里读额度（凭据存储为空时 agy 提示登录）和 `credentials install --from-volume` 的复制。不调用模型，只需要基础镜像 `python:3.12-slim`。运行环境相关的用例各跑两种布局：服务自己的 Docker，以及服务和 rootless daemon 分属两个用户、运行区经组共享（`shared_group`）；后者只在 rootless daemon 上跑，rootful Docker 上跳过，部署时的跑法见[安装](install.md#9-隔离检查)。基础镜像里没有 git，检查 Exec container 里 git 能读 checkout 历史的用例要用环境变量 `KIBITZ_DOCKER_GIT_IMAGE` 指定一个 daemon 上已有、带 git 的镜像，不设时跳过。
 
 ## 两种 fake
 
@@ -184,7 +184,7 @@ Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：�
 ### 准备
 
 1. 同步 issue 索引：`kibitz index sync <owner/name>`。目标 issue 的标题和正文按它创建时的样子从索引重建；正文在之后被编辑过、又没有编辑历史可还原时，这个样本不运行，在报告里列为排除。
-2. 源 clone 来自 clone 池：`replay run` 选样本时和每个 Replay 任务开始时，都先像 live 运行一样把仓库的默认分支 fetch 进 `clone_pool` 下的裸 clone（不存在就新建，remote 由 `clone_remote` 决定）。修复 PR 的合并提交不在默认分支的历史里时，样本被排除并在报告里列出。
+2. 源 clone 来自 clone 池：`replay run` 选样本时和每个 Replay 任务开始时，都先像 live 运行一样把仓库的默认分支 fetch 进 `clone_pool` 下的裸 clone（不存在就新建，remote 由 `clone_remote` 决定）。修复 PR 的合并提交不在默认分支的历史里时，样本被排除并在报告里列出。合并提交和它的第一父内容完全相同时也排除：修复前、修复后两个版本没有差别，测不出 bot 能否认出修复。常见原因是修复先经别的 PR（例如集成 PR）进了默认分支。
 3. `[quota]` 要配置好：Replay 受 Quota reserve 约束（R = 0.60），读不到额度时 Replay 任务不会开跑。
 
 ### 运行与报告

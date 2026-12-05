@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import socket
 import tempfile
 from collections.abc import Iterator
@@ -296,13 +295,16 @@ def test_git_reads_the_checkout_history_in_the_exec_container(
     tmp_path: Path, backend: FakeHarnessBackend, source: tuple[Path, str]
 ) -> None:
     """Commands run as the container user; in the shared-group layout the checkout belongs
-    to another user. git must still read its history (triage evidence)."""
+    to another user. git must still read its history (triage evidence).
+
+    The base image has no git and the suite builds nothing from the network, so the Exec
+    image comes from ``KIBITZ_DOCKER_GIT_IMAGE``: an image already on the daemon with bash,
+    coreutils and git (a deployment's project Exec image)."""
+    image = os.environ.get("KIBITZ_DOCKER_GIT_IMAGE")
+    if not image:
+        pytest.skip("set KIBITZ_DOCKER_GIT_IMAGE to an image with git")
     repo, commit = source
-    shutil.copytree(
-        Path(__file__).parents[1] / "profiles" / "images" / "readboard",
-        tmp_path / "images" / "readboard",
-    )
-    profile = dataclasses.replace(PROFILE, exec_image="readboard")
+    profile = dataclasses.replace(PROFILE, exec_image=image)
     (tmp_path / "token").write_bytes(b"synthetic-credential\n")
     (tmp_path / "scope").write_bytes(b"synthetic-scope\n")
     backend.credentials.install(tmp_path / "token", tmp_path / "scope")
