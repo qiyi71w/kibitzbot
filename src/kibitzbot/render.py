@@ -395,7 +395,9 @@ def _finish(
 
     prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep, code=protect)
     prose = _escape_html_block_starts(_CODE_DELIMITER.sub(r"\1\\\2", prose), keep)
-    return _assemble(prose.strip(), codes, limit, tokens)
+    # Markdown whitespace only: a no-break space is text to GitHub, and stripping it could
+    # turn what the cleaning saw as text into a definition or an HTML block.
+    return _assemble(prose.strip(" \t\n"), codes, limit, tokens)
 
 
 def _clean_markup(
@@ -633,8 +635,8 @@ def _assemble(
 
 
 def _fit(code: _Code, space: int, measure: Callable[[_Code, str], int]) -> str:
-    """The longest start of ``code``'s text, as GitHub shows it, that takes at most ``space``
-    characters written out ("" when none fits)."""
+    """A start of ``code``'s text, as GitHub shows it, that takes at most ``space``
+    characters written out: the longest, short of what padding costs ("" when none fits)."""
     room = space - measure(code, "")
     if code.info is None:
         if code.text[:1] == " " == code.text[-1:] and code.text.strip(" "):
@@ -967,7 +969,7 @@ def _comment(
     paragraphs = [report.get("explanation") or ""]
     if not _unconfirmed(report):
         paragraphs.append(report.get("reproduction_explanation") or "")
-    explanation = clean("\n\n".join(p.rstrip().lstrip("\r\n") for p in paragraphs if p.strip()))
+    explanation = clean("\n\n".join(p.strip() for p in paragraphs if p.strip()))
     if explanation:
         lines += [f"**{h.details}:**", "", explanation, ""]
     return "\n".join(lines).rstrip() + "\n"

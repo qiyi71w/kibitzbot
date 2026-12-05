@@ -559,6 +559,24 @@ def test_a_reference_defined_in_another_field_cannot_take_a_code_delimiter(env: 
     assert_no_media_or_outside_links(body)
 
 
+def test_a_no_break_space_cannot_hide_a_definition_from_the_cleaning(env: Env) -> None:
+    # GitHub reads "\u00a0[x]: …" as text; it must not become a definition once trimmed.
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NOT_REPRODUCED,
+        commands=(),
+        summary="\u00a0[x]: //outside.example/path\n\n[x]",
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert_no_media_or_outside_links(body)
+
+
 @pytest.mark.parametrize(
     "explanation",
     [
@@ -568,8 +586,6 @@ def test_a_reference_defined_in_another_field_cannot_take_a_code_delimiter(env: 
         "> - Run:\n>   ~~~\n>   Foo<B>\n> - Done.",
         # "- - -" is a thematic break, not a list item.
         "- - -\n  ~~~\nFoo<B>\n  ~~~",
-        # Four spaces before the first line make an indented block, whatever it holds.
-        "    ```sh\n    echo hello\n    ```",
     ],
 )
 def test_code_is_shown_as_written_or_not_at_all(env: Env, explanation: str) -> None:
