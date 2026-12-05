@@ -498,6 +498,13 @@ class Store:
             for name, kind in added.items():
                 if name not in columns:
                     self._conn().execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        # Overrides at a write stage that no longer exists (``labels``, ``comments``,
+        # ``close-duplicates``) go: with two stages only ``shadow`` lowers anything, and
+        # no override leaves the profile's stage in effect.
+        self._conn().execute(
+            "DELETE FROM stage_overrides WHERE stage NOT IN (?, ?)",
+            tuple(stage.value for stage in WriteStage),
+        )
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)

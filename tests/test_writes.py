@@ -8,15 +8,17 @@ and the issue state.
 from __future__ import annotations
 
 import re
+import sqlite3
+from contextlib import closing
 
 import httpx
 import pytest
 
-from conftest import TARGET, Env, write_config
+from conftest import TARGET, Env, shadow_after_the_labels, write_config
 from kibitzbot.cli import main
 from kibitzbot.phases import Phase
 from kibitzbot.profile import WriteStage
-from kibitzbot.store import JobStatus
+from kibitzbot.store import JobStatus, Store
 from kibitzbot.testing.fake_github import RecordedWrite
 from kibitzbot.testing.fake_runner import (
     classification_verdict,
@@ -56,7 +58,7 @@ def drafted(env: Env, number: int = 1) -> list[str]:
     ]
     words = {"Add reaction": "reaction", "Add labels": "labels", "Comment": "comment"}
     words["Close"] = "close"
-    ops = re.findall(r"^\d+\. (.+?) \(stage", posts[-1], re.MULTILINE)
+    ops = re.findall(r"^\d+\. ((?:Add|Remove|Comment|Close) .+?):?$", posts[-1], re.MULTILINE)
     return [next(kind for word, kind in words.items() if op.startswith(word)) for op in ops]
 
 
@@ -74,16 +76,8 @@ def stage_cli(env: Env, stage: str, capsys: pytest.CaptureFixture[str]) -> str:
     return capsys.readouterr().out.strip()
 
 
-@pytest.mark.parametrize(
-    ("stage", "done"),
-    [
-        ("shadow", []),
-        ("labels", ["reaction", "labels"]),
-        ("comments", ["reaction", "labels", "comment"]),
-        ("close-duplicates", ALL_OPS),
-    ],
-)
-def test_each_write_runs_only_at_its_stage_and_is_drafted_below_it(
+@pytest.mark.parametrize(("stage", "done"), [("shadow", []), ("publish", ALL_OPS)])
+def test_every_write_runs_in_publish_and_is_drafted_in_shadow(
     env: Env, stage: str, done: list[str]
 ) -> None:
     run(env, DUPLICATE, stage=stage)
@@ -102,7 +96,7 @@ def test_each_write_runs_only_at_its_stage_and_is_drafted_below_it(
 
 
 def test_eyes_is_added_when_the_event_arrives(env: Env) -> None:
-    env.set_profile(stage="labels")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))])
     env.open_issue(1)
     assert env.orchestrator is not None
@@ -112,10 +106,10 @@ def test_eyes_is_added_when_the_event_arrives(env: Env) -> None:
     assert env.github.reactions_of(TARGET, 1) == ["eyes"]
 
     env.step()
-    assert executed(env) == ["reaction", "labels"]  # the run does not add it again
+    assert executed(env) == ALL_OPS  # the run does not add it again
 
 
-def test_eyes_below_the_labels_stage_waits_in_the_draft(env: Env) -> None:
+def test_eyes_in_shadow_mode_waits_in_the_draft(env: Env) -> None:
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))])
     env.open_issue(1)
     assert env.orchestrator is not None
@@ -129,14 +123,14 @@ def test_eyes_below_the_labels_stage_waits_in_the_draft(env: Env) -> None:
 def test_lowered_override_applies_from_the_next_write_without_restart(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 3)
     env.open_issue(1)
     env.step()
     assert executed(env, 1) == ALL_OPS
 
     line = stage_cli(env, "shadow", capsys)
-    assert line == f"{TARGET}: write stage shadow (profile close-duplicates, override shadow)"
+    assert line == f"{TARGET}: write stage shadow (profile publish, override shadow)"
 
     # Same service objects: no restart between the override and the next run.
     env.open_issue(2)
@@ -145,11 +139,8 @@ def test_lowered_override_applies_from_the_next_write_without_restart(
     assert drafted(env, 2) == ALL_OPS
 
     # Recovery is setting the override back to the profile's stage.
-    line = stage_cli(env, "close-duplicates", capsys)
-    assert line == (
-        f"{TARGET}: write stage close-duplicates (profile close-duplicates,"
-        " override close-duplicates)"
-    )
+    line = stage_cli(env, "publish", capsys)
+    assert line == f"{TARGET}: write stage publish (profile publish, override publish)"
     env.open_issue(3)
     env.step()
     assert executed(env, 3) == ALL_OPS
@@ -158,17 +149,17 @@ def test_lowered_override_applies_from_the_next_write_without_restart(
 def test_override_above_the_profile_stage_keeps_the_profile_stage(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    env.set_profile(stage="labels")
-    line = stage_cli(env, "close-duplicates", capsys)
-    assert line == f"{TARGET}: write stage labels (profile labels, override close-duplicates)"
+    env.set_profile(stage="shadow")
+    line = stage_cli(env, "publish", capsys)
+    assert line == f"{TARGET}: write stage shadow (profile shadow, override publish)"
 
     run(env, DUPLICATE)
-    assert executed(env) == ["reaction", "labels"]
-    assert drafted(env) == ["comment", "close"]
+    assert executed(env) == []
+    assert drafted(env) == ALL_OPS
 
     config = write_config(env, "http://127.0.0.1:9")
     assert main(["--config", str(config), "status"]) == 0
-    assert f"  {TARGET}: write stage labels" in capsys.readouterr().out
+    assert f"  {TARGET}: write stage shadow" in capsys.readouterr().out
 
 
 def test_override_refuses_a_repository_without_profile(
@@ -179,20 +170,76 @@ def test_override_refuses_a_repository_without_profile(
     assert "no usable profile" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("stage", ["labels", "comments", "close-duplicates"])
+def test_override_refuses_a_removed_stage(
+    env: Env, capsys: pytest.CaptureFixture[str], stage: str
+) -> None:
+    env.set_profile(stage="publish")
+    config = write_config(env, "http://127.0.0.1:9")
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--config", str(config), "project", "stage", TARGET, stage])
+
+    assert excinfo.value.code == 2
+    # Python versions differ in whether argparse quotes the choices.
+    assert re.search(r"choose from '?shadow'?, '?publish'?\)", capsys.readouterr().err)
+    assert main(["--config", str(config), "status"]) == 0
+    assert f"{TARGET}: write stage publish (profile publish, override none)" in (
+        capsys.readouterr().out
+    )
+
+
+def test_overrides_at_removed_stages_are_dropped_when_the_database_opens(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Store(env.db).close()
+    old = {
+        "example/kept": "shadow",
+        "example/labels": "labels",
+        "example/comments": "comments",
+        "example/closes": "close-duplicates",
+    }
+    with closing(sqlite3.connect(env.db)) as conn:
+        conn.executemany(
+            "INSERT INTO stage_overrides VALUES (?, ?, '2026-12-01T12:00:00+00:00')", old.items()
+        )
+        conn.commit()
+
+    for _ in range(2):  # every open upgrades; a second one finds nothing left to drop
+        store = Store(env.db)
+        assert {repo: store.stage_override(repo) for repo in old} == {
+            "example/kept": WriteStage.SHADOW,
+            "example/labels": None,
+            "example/comments": None,
+            "example/closes": None,
+        }
+        store.close()
+
+    # An override saved afterwards survives the next open, and ``status`` reads it back.
+    env.set_profile(stage="publish")
+    config = write_config(env, "http://127.0.0.1:9")
+    assert main(["--config", str(config), "project", "stage", TARGET, "publish"]) == 0
+    capsys.readouterr()
+    assert Store(env.db).stage_override(TARGET) is WriteStage.PUBLISH
+    assert main(["--config", str(config), "status"]) == 0
+    assert f"{TARGET}: write stage publish (profile publish, override publish)" in (
+        capsys.readouterr().out
+    )
+
+
 def test_unmapped_classification_writes_no_label(env: Env) -> None:
     # The test profile maps ``proposal`` to no label.
     run(
         env,
         classification_verdict(primary=Primary.PROPOSAL, needs_reproduction=False),
-        stage="labels",
+        stage="publish",
     )
 
-    assert executed(env) == ["reaction"]
+    assert executed(env) == ["reaction", "comment"]
     assert env.github.labels_of(TARGET, 1) == []
 
 
 def test_needs_info_uses_its_mapped_label(env: Env) -> None:
-    env.set_profile(stage="labels")
+    env.set_profile(stage="publish")
     needs_info = reproduction_verdict(outcome=ReproductionOutcome.NEEDS_INFO, missing_info=("OS",))
     env.start(
         [
@@ -208,7 +255,7 @@ def test_needs_info_uses_its_mapped_label(env: Env) -> None:
 
 
 def test_label_deleted_after_the_profile_check_is_not_recreated(env: Env) -> None:
-    env.set_profile(stage="labels")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(classification_verdict(needs_reproduction=False)))])
     env.open_issue(1)
     assert env.orchestrator is not None
@@ -217,12 +264,12 @@ def test_label_deleted_after_the_profile_check_is_not_recreated(env: Env) -> Non
 
     env.step()
 
-    assert executed(env) == ["reaction"]
+    assert executed(env) == ["reaction", "comment"]
     assert "bug" not in env.github.repos[TARGET].labels
 
 
 def test_reopened_issue_is_triaged_again_and_never_closed_again(env: Env) -> None:
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 3)
     env.open_issue(1)
     env.step()
@@ -262,37 +309,22 @@ def test_reopen_of_an_issue_kibitzbot_did_not_close_is_ignored(env: Env) -> None
     assert not record.no_close
 
 
-def lower_stage_after_the_labels(env: Env, stage: str) -> None:
-    """Set the runtime override to ``stage`` once the labels reach the target issue: the
-    operator's ``kibitz project stage`` between two writes of one publish."""
-    handle = env.github.handle
-
-    def handle_then_lower(request: httpx.Request) -> httpx.Response:
-        response = handle(request)
-        if request.method == "POST" and request.url.path.endswith("/labels"):
-            env.store.set_stage_override(TARGET, WriteStage(stage), env.clock())
-        return response
-
-    env.github.handle = handle_then_lower  # type: ignore[method-assign]
-
-
 def test_stage_lowered_during_a_publish_drafts_the_remaining_writes(env: Env) -> None:
-    env.set_profile(stage="close-duplicates")
-    lower_stage_after_the_labels(env, "labels")
+    env.set_profile(stage="publish")
+    shadow_after_the_labels(env)
     run(env, DUPLICATE)
 
     assert executed(env) == ["reaction", "labels"]
     assert drafted(env) == ["comment", "close"]
     assert env.github.issues_of(TARGET)[1]["state"] == "open"
     [draft] = env.drafts().values()
-    assert "Effective write stage: `labels`" in draft["body"]
     assert "### Executed writes" in draft["body"]
 
 
 def test_stage_lowered_while_the_issue_labels_are_read_drafts_the_label_write(
     env: Env,
 ) -> None:
-    env.set_profile(stage="labels")
+    env.set_profile(stage="publish")
     handle = env.github.handle
 
     def lower_while_reading_labels(request: httpx.Request) -> httpx.Response:
@@ -309,8 +341,8 @@ def test_stage_lowered_while_the_issue_labels_are_read_drafts_the_label_write(
 
 def test_text_a_lowered_stage_would_draft_is_scanned_before_any_write(env: Env) -> None:
     secret = "ghs_" + "FAKE" * 9
-    env.set_profile(stage="close-duplicates")
-    lower_stage_after_the_labels(env, "shadow")
+    env.set_profile(stage="publish")
+    shadow_after_the_labels(env)
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))])
     env.open_issue(1, title=f"Crash with token {secret}")
     env.step()
@@ -324,7 +356,7 @@ def test_text_a_lowered_stage_would_draft_is_scanned_before_any_write(env: Env) 
 
 
 def test_reopen_not_yet_routed_stops_a_queued_rerun_from_closing_again(env: Env) -> None:
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
     env.open_issue(1)
     env.step()
@@ -349,7 +381,7 @@ def test_reopen_not_yet_routed_stops_a_queued_rerun_from_closing_again(env: Env)
 
 
 def test_issue_reopened_before_its_webhook_arrives_is_not_closed_again(env: Env) -> None:
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 3)
     env.open_issue(1)
     env.step()
@@ -393,7 +425,7 @@ def fail_once(
 
 
 def test_reopen_routed_after_a_rerun_classified_triages_from_scratch(env: Env) -> None:
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 3)
     env.open_issue(1)
     env.step()
@@ -425,7 +457,7 @@ def test_reopen_routed_after_a_rerun_classified_triages_from_scratch(env: Env) -
 
 
 def test_close_whose_response_was_lost_is_not_repeated_after_a_reopen(env: Env) -> None:
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
     fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", lose_response=True)
     env.open_issue(1)
@@ -450,7 +482,7 @@ def test_close_whose_response_was_lost_is_not_repeated_after_a_reopen(env: Env) 
 
 def test_close_github_refused_leaves_later_closes_possible(env: Env) -> None:
     # A 4xx answer means GitHub did not close the issue: the next run may close it.
-    env.set_profile(stage="close-duplicates")
+    env.set_profile(stage="publish")
     env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
     fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", status=403)
     env.open_issue(1)

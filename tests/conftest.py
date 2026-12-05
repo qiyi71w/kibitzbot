@@ -12,12 +12,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from kibitzbot.alerts import Alerter, RecordingAlerter
 from kibitzbot.clone_pool import ClonePool
 from kibitzbot.github import GitHubApp
 from kibitzbot.phases import Phase
+from kibitzbot.profile import WriteStage
 from kibitzbot.quota import QuotaReader
 from kibitzbot.quota_guard import READ_INTERVAL
 from kibitzbot.render import DEFAULT_EXPLANATION_LIMIT
@@ -106,6 +108,20 @@ script = "script.yaml"
 """
     )
     return config
+
+
+def shadow_after_the_labels(env: Env) -> None:
+    """Set the runtime override to ``shadow`` once the labels reach the target issue: the
+    operator's ``kibitz project stage`` between two writes of one publish."""
+    handle = env.github.handle
+
+    def handle_then_lower(request: httpx.Request) -> httpx.Response:
+        response = handle(request)
+        if request.method == "POST" and request.url.path.endswith("/labels"):
+            env.store.set_stage_override(TARGET, WriteStage.SHADOW, env.clock())
+        return response
+
+    env.github.handle = handle_then_lower  # type: ignore[method-assign]
 
 
 @pytest.fixture(scope="session")

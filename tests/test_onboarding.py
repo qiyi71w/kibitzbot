@@ -179,6 +179,9 @@ def test_validate_rejects_missing_fields_unknown_labels_and_pr_review(
         (env.profiles / "no-stage.yaml").write_text(
             profile_yaml("example/no-stage").replace("write_stage: shadow\n", "")
         )
+        (env.profiles / "old-stage.yaml").write_text(
+            profile_yaml("example/old-stage", stage="comments")
+        )
         (env.profiles / "pr.yaml").write_text(profile_yaml("example/pr", extra="pr_review: true\n"))
         assert main(["--config", config, "profile", "validate"]) == 1
         rejected = capsys.readouterr().out
@@ -191,6 +194,7 @@ def test_validate_rejects_missing_fields_unknown_labels_and_pr_review(
     assert "Exec image python:3.12-slim used as is" in ok
     assert f"rejected: {DESKTOP}: labels missing from repository: kind/bug" in rejected
     assert "no-stage.yaml: missing field 'write_stage'" in rejected
+    assert "old-stage.yaml: write_stage: 'comments' is not one of shadow, publish" in rejected
     assert "pr.yaml: pr_review must be false in v1" in rejected
     assert f"ok: {TARGET}" in rejected
     assert env.github.writes == []

@@ -121,13 +121,13 @@ def test_schema_bounds_the_length_of_strings_that_reach_a_comment(
     assert validation_errors(schema_for(phase), data)
 
 
-def test_profile_models_and_stages() -> None:
+def test_profile_models() -> None:
     profile = ProjectProfile(
         repo="o/r",
         exec_image="images/r/Dockerfile",
         reproduction_platforms=(Platform.WINDOWS,),
         label_map={},
-        write_stage=WriteStage.LABELS,
+        write_stage=WriteStage.PUBLISH,
         phase_models={Phase.REPRODUCTION: "custom-model"},
     )
 
@@ -135,4 +135,3 @@ def test_profile_models_and_stages() -> None:
     assert profile.model_for(Phase.REPRODUCTION) == "custom-model"
     assert profile.model_for(Phase.FOLLOW_UP) is None
     assert not profile.has_executable_platform
-    assert WriteStage.CLOSE_DUPLICATES.rank > WriteStage.COMMENTS.rank

@@ -10,8 +10,8 @@
    a lost answer still knows them; one already there, e.g. set by a Maintainer first,
    stays theirs;
 2. sorts each operation: already executed for this run (skipped), refused (closing an
-   issue kibitzbot must not close, see ``refuses_close``), executed (needs a stage at or
-   below the project's effective write stage) or drafted (needs a higher stage);
+   issue kibitzbot must not close, see ``refuses_close``), executed (the project's
+   effective write stage is ``publish``) or drafted (it is ``shadow``);
 3. renders the Draft for drafted operations and scans every outgoing text for secrets:
    comments, the Draft, and the run's Verdicts (the Draft contains them; without a Draft
    they are scanned on their own, so the result does not depend on the stage). When some
@@ -27,7 +27,7 @@
 The effective stage is ``min(profile stage, runtime override)`` read from the store right
 before each write request (after any read the write needs, such as the issue's labels), so
 a changed override applies from the next write without a restart: writes already executed
-stay, and each later one above the lowered stage joins the Draft.
+stay, and once the stage is lowered to ``shadow`` each later one joins the Draft.
 
 The Draft issue is opened at most once per target issue. Before opening it the store notes
 the attempt and its job; if that note is still there on a later publish (the process died,
@@ -38,7 +38,7 @@ run's opening post: it is recorded and nothing more is posted. One opened by ano
 is appended to it.
 
 ``acknowledge`` adds the 👀 reaction when an event starts a run, through the same stage
-gate. Below the ``labels`` stage it does nothing and the run's Draft shows the reaction.
+gate. In Shadow mode it does nothing and the run's Draft shows the reaction.
 """
 
 from __future__ import annotations
@@ -101,8 +101,7 @@ class WritePublisher:
 
         Best effort: when GitHub fails the run's own writes add the reaction instead.
         """
-        stage = self.stage_for(profile)
-        if WriteKind.REACTION.required_stage.rank > stage.rank:
+        if self.stage_for(profile) is WriteStage.SHADOW:
             return
         if WriteKind.REACTION.value in self._store.executed_ops(profile.repo, number, job_id):
             return
@@ -134,11 +133,11 @@ class WritePublisher:
         stage = self.stage_for(profile)
         refuse_close = self.refuses_close(job.repo, job.number)
         done = self._store.executed_ops(job.repo, job.number, job.id)
-        # (position in ``writes``, op): drafted and executed ops keep the planned order.
-        execute: list[tuple[int, WriteOp]] = []
-        drafted: list[tuple[int, WriteOp]] = []
+        # Each list keeps the planned order.
+        execute: list[WriteOp] = []
+        drafted: list[WriteOp] = []
         refused: list[tuple[WriteOp, str]] = []
-        for position, op in enumerate(writes):
+        for op in writes:
             if op.kind is WriteKind.LABELS:
                 op = self._existing_labels(profile.repo, op)
                 if not op.payload["labels"]:
@@ -151,14 +150,12 @@ class WritePublisher:
                 continue
             if op.kind is WriteKind.CLOSE and refuse_close:
                 refused.append((op, NO_CLOSE_REASON))
-            elif op.kind.required_stage.rank <= stage.rank:
-                execute.append((position, op))
+            elif stage is WriteStage.PUBLISH:
+                execute.append(op)
             else:
-                drafted.append((position, op))
+                drafted.append(op)
 
-        def render(
-            pending: list[tuple[int, WriteOp]], at: WriteStage, carried_out: list[WriteOp]
-        ) -> str:
+        def render(pending: list[WriteOp], carried_out: list[WriteOp]) -> str:
             return render_draft(
                 job.repo,
                 job.number,
@@ -166,8 +163,7 @@ class WritePublisher:
                 run_label,
                 outcome,
                 records,
-                [op for _, op in sorted(pending, key=lambda item: item[0])],
-                stage=at,
+                pending,
                 executed=carried_out,
                 refused=refused,
             )
@@ -175,10 +171,8 @@ class WritePublisher:
         def as_text(draft: str) -> tuple[str, str]:
             return ("Draft", f"{draft_title(job.repo, job.number)}\n{draft}")
 
-        draft = render(drafted, stage, [op for _, op in execute]) if drafted else None
-        texts = [
-            ("comment", op.payload["body"]) for _, op in execute if op.kind is WriteKind.COMMENT
-        ]
+        draft = render(drafted, []) if drafted else None
+        texts = [("comment", op.payload["body"]) for op in execute if op.kind is WriteKind.COMMENT]
         if draft is not None:
             texts.append(as_text(draft))
         else:
@@ -191,9 +185,9 @@ class WritePublisher:
             ]
         findings = scan_texts(texts)
         if not findings and execute:
-            # A stage lowered during the publish moves later writes into a Draft: every
-            # text that Draft could hold is in this one, scanned before any write.
-            findings = scan_texts([as_text(render(execute + drafted, WriteStage.SHADOW, []))])
+            # A stage lowered to ``shadow`` during the publish moves later writes into a
+            # Draft: every text that Draft could hold is in this one, scanned before any write.
+            findings = scan_texts([as_text(render(execute, []))])
         if findings:
             reason = f"secret scan blocked every write: {describe(findings)}"
             self._alerter.alert(
@@ -202,13 +196,11 @@ class WritePublisher:
             return PublishResult(blocked=reason)
 
         executed: list[WriteOp] = []
-        for position, op in execute:
+        for op in execute:
             # What the write record keeps as done: an addition only the labels it adds.
             done = self._labels_to_add(job, op) if op.kind is WriteKind.LABELS else op
-            current = self.stage_for(profile)
-            if op.kind.required_stage.rank > current.rank:
-                stage = current if current.rank < stage.rank else stage
-                drafted.append((position, op))
+            if self.stage_for(profile) is WriteStage.SHADOW:
+                drafted.append(op)
                 continue
             noted: list[str] = []
             if op.kind is WriteKind.LABELS:
@@ -239,8 +231,8 @@ class WritePublisher:
                     self._store.settle_close(job.repo, job.number)
             executed.append(op)
         if len(executed) < len(execute):
-            draft = render(drafted, stage, executed)
-        shown = [(op.kind.value, op.payload, WriteDisposition.DRAFTED) for _, op in drafted]
+            draft = render(drafted, executed)
+        shown = [(op.kind.value, op.payload, WriteDisposition.DRAFTED) for op in drafted]
         shown += [(op.kind.value, op.payload, WriteDisposition.REFUSED) for op, _ in refused]
         if draft is not None:
             post = self._post_draft(job, draft)
@@ -325,9 +317,7 @@ class WritePublisher:
                 if disposition == WriteDisposition.EXECUTED.value:
                     executed -= labels
                 drafted -= labels
-        allowed = executed
-        if WriteKind.UNLABEL.required_stage.rank > stage.rank:
-            allowed = executed | drafted
+        allowed = executed | drafted if stage is WriteStage.SHADOW else executed
         kept = [label for label in op.payload["labels"] if label.casefold() in allowed]
         return WriteOp(WriteKind.UNLABEL, {"labels": kept})
 

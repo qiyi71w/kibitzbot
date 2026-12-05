@@ -69,6 +69,18 @@ def test_missing_required_field_is_rejected() -> None:
         parse_profile(data)
 
 
+@pytest.mark.parametrize("stage", ["labels", "comments", "close-duplicates"])
+def test_profile_at_a_removed_write_stage_is_not_loaded(tmp_path: Path, stage: str) -> None:
+    (tmp_path / "old.yaml").write_text(profile_yaml("example/old", stage=stage))
+
+    loaded = load_profiles(tmp_path)
+
+    assert dict(loaded.profiles) == {}
+    assert [error.problems for error in loaded.errors] == [
+        [f"write_stage: {stage!r} is not one of shadow, publish"]
+    ]
+
+
 def test_broken_and_duplicate_profiles_are_not_loaded(tmp_path: Path) -> None:
     (tmp_path / "a.yaml").write_text(profile_yaml("example/one"))
     (tmp_path / "b.yaml").write_text(profile_yaml("example/one"))

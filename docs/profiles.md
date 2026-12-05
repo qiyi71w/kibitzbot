@@ -45,7 +45,7 @@ pr_review: false
 | `exec_image` | 是 | Exec 镜像。是 `images/` 下某个目录的名字时，从该目录构建；否则当作镜像引用直接使用（例如 `python:3.12-slim`），不开放任何出网 |
 | `reproduction_platforms` | 是 | 复现 issue 需要的平台，取 `linux`、`windows`、`macos`，至少一个。v1 只能在 `linux` 上执行命令；其他平台只用来在评论里说明需要什么平台 |
 | `label_map` | 是 | 8 个 Classification（`bug`、`documentation`、`enhancement`、`proposal`、`question`、`wontfix`、`invalid`、`duplicate`）和 `needs-info` 状态，每个键都要写：映射到仓库里已有的一个标签，或者写 `null` 表示不打标签 |
-| `write_stage` | 是 | 写入阶段：`shadow`、`labels`、`comments`、`close-duplicates`，见[运维](operations.md#写入阶段) |
+| `write_stage` | 是 | 写入阶段：`shadow` 或 `publish`，见[运维](operations.md#写入阶段) |
 | `reply_language` | 否 | 评论语言，例如 `zh`。默认 `null`：跟随 Verdict 判断的 issue 语言 |
 | `triage_maintainer_issues` | 否 | 是否分诊 Maintainer（作者关系为 OWNER、MEMBER、COLLABORATOR）开的 issue。默认 `false`，这类 issue 只在 Maintainer @kibitzbot 时分诊 |
 | `phase_models` | 否 | 按阶段覆盖模型，键为 `classification`、`reproduction`、`follow_up`。默认 `{}`：Classification 用 `gemini-4-hydrogen-medium`，其他阶段用账号的默认模型 |
@@ -155,7 +155,7 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 | `reproduction_platforms` | 问运营者 | 项目的 issue 通常需要在哪些平台上复现。事实报告里 CI runner 的操作系统可以参考，但 CI 跑在哪里不等于 issue 出现在哪里 |
 | Exec 镜像 | agent 补全，运营者审核出网 | 按构建清单和 CI 的 `setup-*` 步骤把工具链加进骨架；构建要下载依赖时写 `egress.txt`。`egress.txt` 决定沙箱能访问哪些主机，属于运营方的信任边界，新增主机要经运营者同意。项目没有可执行平台时，保留静态分析镜像即可 |
 | `build_hints` | agent | 从 CI 的 `run` 命令、仓库的 `AGENTS.md` 或 `CONTRIBUTING` 里摘出构建、测试、快速验证的命令，以及运行条件（例如需要显示器、需要关闭格式检查）。只写 Exec container 里能用的命令；镜像里没有的工具链要写明 |
-| `write_stage` | 保持 `shadow` | 接入时一律从 `shadow` 开始。之后开放到哪个阶段由运营者决定 |
+| `write_stage` | 保持 `shadow` | 接入时一律从 `shadow` 开始。之后是否调到 `publish` 由运营者决定 |
 | `triage_maintainer_issues` | 问运营者 | 默认 `false` |
 | `reply_language` | 问运营者 | 默认跟随 issue 的语言 |
 | `phase_models` | 问运营者 | 默认不覆盖 |
@@ -242,12 +242,12 @@ $K replay report <owner/name>
    事实报告（`.facts.md`）不用装。冒烟期间服务一直停着的话，停服务前已经收下、还没路由的这个仓库的投递，在这次启动时按已启用的 profile 处理一次，不需要 `retry`。冒烟没完成时启动过服务、或者启用之前服务已经处理过的这个仓库的投递，都记为 `ignored: no profile`，重投也不会再处理（同一个投递只处理一次）；这些 issue 里需要分诊的，用 `kibitz retry <owner/name>#<n>` 排一次。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
 
-此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。提高写入阶段之前要先达到[升档门槛](operations.md#升档门槛)，是否以及何时提高由运营者决定。
+此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。调到 `publish` 之前要先达到[升档门槛](operations.md#升档门槛)，是否以及何时调整由运营者决定。
 
 ## 已接入的仓库
 
 | 仓库 | 复现平台 | Exec 镜像 | 写入阶段 | 说明 |
 |---|---|---|---|---|
 | `qiyi71w/kibitzbot-sandbox` | linux | `python:3.12-slim` | shadow | 受控冒烟用的私有测试仓库 |
-| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | comments | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告。Classification 用 `gemini-4-hydrogen-high` |
+| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | publish | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告。Classification 用 `gemini-4-hydrogen-high` |
 | `wimi321/lizzieyzy-next` | windows | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay。复现平台写成 windows，Replay 因此只跑 Classification，不跑复现。Classification 用 `gemini-4-hydrogen-high` |

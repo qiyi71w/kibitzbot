@@ -44,7 +44,7 @@ def posted_comment(
     profile_extra: str = "",
     explanation_limit: int | None = None,
 ) -> str:
-    env.set_profile(stage="comments", extra=profile_extra, repo=repo)
+    env.set_profile(stage="publish", extra=profile_extra, repo=repo)
     limit = {} if explanation_limit is None else {"explanation_limit": explanation_limit}
     env.start(script, **limit)
     env.open_issue(1, repo=repo)

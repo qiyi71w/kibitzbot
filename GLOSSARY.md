@@ -44,6 +44,9 @@ _Avoid_: 管理员、owner、成员
 bot 照常处理事件，但所有 GitHub 写操作只记录、不发布的运行模式。
 _Avoid_: dry run、演练模式
 
+**Publish mode**:
+bot 处理事件并直接执行全部 GitHub 写操作的运行模式；与 Shadow mode 相对。
+
 **Draft**:
 Shadow mode 下被拦截、等待人工评审的一组写操作，连同产生它的 Verdict。
 _Avoid_: 预览、草案、pending comment
