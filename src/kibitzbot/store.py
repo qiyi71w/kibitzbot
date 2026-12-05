@@ -28,7 +28,29 @@ from kibitzbot.profile import WriteStage
 from kibitzbot.quota import Pool, RunType
 from kibitzbot.workflow_state import IssueState
 
-_SCHEMA = """
+_REPLAY_SAMPLES_TABLE = """
+CREATE TABLE IF NOT EXISTS replay_samples (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    number INTEGER NOT NULL,
+    candidate TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    body TEXT,
+    author TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    filed_labels TEXT NOT NULL,
+    fix_pr INTEGER,
+    merge_commit TEXT,
+    pre_fix_commit TEXT,
+    pr_commits TEXT,
+    excluded TEXT,
+    selected_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number, candidate)
+);
+"""
+
+_SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS events (
     delivery_id TEXT PRIMARY KEY,
     event TEXT NOT NULL,
@@ -195,23 +217,6 @@ CREATE TABLE IF NOT EXISTS follow_up_windows (
     due_at TEXT NOT NULL,
     PRIMARY KEY (repo, number)
 );
-CREATE TABLE IF NOT EXISTS replay_samples (
-    repo TEXT NOT NULL COLLATE NOCASE,
-    number INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT,
-    author TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    labels TEXT NOT NULL,
-    filed_labels TEXT NOT NULL,
-    fix_pr INTEGER,
-    merge_commit TEXT,
-    pre_fix_commit TEXT,
-    pr_commits TEXT,
-    excluded TEXT,
-    selected_at TEXT NOT NULL,
-    PRIMARY KEY (repo, number)
-);
 CREATE TABLE IF NOT EXISTS replay_jobs (
     job_id INTEGER PRIMARY KEY,
     commit_id TEXT NOT NULL,
@@ -221,6 +226,8 @@ CREATE TABLE IF NOT EXISTS replay_jobs (
     cumulative TEXT
 );
 """
+    + _REPLAY_SAMPLES_TABLE
+)
 
 _ISSUE_COLUMNS = {
     "classification": "TEXT",
@@ -242,7 +249,20 @@ _RUN_COLUMNS = {
 """Run columns added after the first release, added to older databases on open."""
 
 _REPLAY_SAMPLE_COLUMNS = {"pr_commits": "TEXT"}
-"""Replay sample columns added after the first release, added to older databases on open."""
+"""Replay sample columns added after the first release, added to older databases on open.
+The ``candidate`` key column came later still: it is part of the primary key, so an older
+table is rebuilt (``Store._key_samples_by_candidate``)."""
+
+_REPLAY_JOB_COLUMNS = {
+    "candidate": "TEXT NOT NULL DEFAULT ''",
+    "candidate_profile": "TEXT",
+    "candidate_profile_digest": "TEXT",
+    "candidate_dir": "TEXT",
+    "candidate_image_digest": "TEXT",
+}
+"""Replay job columns added after the first release, added to older databases on open: the
+candidate profile a job runs with (``CandidateSnapshot``); ``candidate`` is its key, empty
+for a job of the service's deployed profile."""
 
 _DRAFT_OPENING_COLUMNS = {"job_id": "INTEGER NOT NULL DEFAULT 0"}
 """Draft opening columns added after the first release, added to older databases on open;
@@ -456,6 +476,10 @@ class ReplaySample:
     excluded: str | None
     """Why the sample is not run; ``None`` when it is runnable."""
     selected_at: datetime
+    candidate: str = ""
+    """The profile the sample was selected for: empty for the service's deployed profile,
+    else a candidate profile's ``CandidateSnapshot.key``. Each has its own selection of
+    the issue, its own jobs and its own results."""
 
     def commit_for(self, kind: JobKind) -> str | None:
         """The commit the sample's ``kind`` of Replay job runs on: a job on any other commit
@@ -465,6 +489,30 @@ class ReplaySample:
         if kind is JobKind.REPLAY_POST_FIX:
             return self.merge_commit
         raise ValueError(f"{kind} is not a Replay job kind")
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateSnapshot:
+    """A candidate profile as recorded when its Replay job was queued (``kibitz replay run
+    --candidate``): the job runs with this, not with a profile the service loaded."""
+
+    profile: str
+    """The profile file's content (YAML) as read and checked when queued."""
+    profile_digest: str
+    """SHA-256 of the profile file's bytes."""
+    directory: str
+    """The candidate directory, laid out like ``profiles_dir``: the job's Exec image
+    definition is read from its ``images/`` when the job runs."""
+    image_digest: str | None
+    """Content digest of the Exec image definition the profile uses
+    (``kibitzbot.runtime.images.content_digest``); ``None`` when the profile names an image
+    used as is."""
+
+    @property
+    def key(self) -> str:
+        """The candidate's identity in Replay samples, jobs and results: both digests, so a
+        changed profile or image definition is another candidate."""
+        return f"{self.profile_digest}:{self.image_digest or '-'}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,6 +527,12 @@ class ReplayJobRow:
     """What the check of that clone found (commits, refs, remotes)."""
     conversation_id: str | None
     cumulative: SessionUsage | None
+    candidate: CandidateSnapshot | None = None
+    """The candidate profile the job runs with; ``None`` for the service's deployed one."""
+
+    @property
+    def candidate_key(self) -> str:
+        return self.candidate.key if self.candidate is not None else ""
 
 
 class Store:
@@ -492,12 +546,36 @@ class Store:
             ("issues", _ISSUE_COLUMNS),
             ("runs", _RUN_COLUMNS),
             ("replay_samples", _REPLAY_SAMPLE_COLUMNS),
+            ("replay_jobs", _REPLAY_JOB_COLUMNS),
             ("draft_openings", _DRAFT_OPENING_COLUMNS),
         ):
-            columns = {r["name"] for r in self._conn().execute(f"PRAGMA table_info({table})")}
+            columns = self._columns(table)
             for name, kind in added.items():
                 if name not in columns:
                     self._conn().execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        self._key_samples_by_candidate()
+
+    def _columns(self, table: str) -> set[str]:
+        return {r["name"] for r in self._conn().execute(f"PRAGMA table_info({table})")}
+
+    def _key_samples_by_candidate(self) -> None:
+        """Rebuild a ``replay_samples`` table from before candidate profiles with the
+        ``candidate`` column in its primary key; its samples are the deployed profile's."""
+        if "candidate" in self._columns("replay_samples"):
+            return
+        with self.transaction():
+            columns = self._columns("replay_samples")
+            if "candidate" in columns:  # another process rebuilt it meanwhile
+                return
+            conn = self._conn()
+            conn.execute("ALTER TABLE replay_samples RENAME TO replay_samples_before_candidates")
+            conn.execute(_REPLAY_SAMPLES_TABLE)
+            names = ", ".join(sorted(columns))
+            conn.execute(
+                f"INSERT INTO replay_samples ({names})"  # noqa: S608 - the table's own columns
+                f" SELECT {names} FROM replay_samples_before_candidates"
+            )
+            conn.execute("DROP TABLE replay_samples_before_candidates")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -1364,15 +1442,17 @@ class Store:
     # Replay -------------------------------------------------------------------------
 
     def save_replay_sample(self, sample: ReplaySample) -> None:
-        """Store the issue's sample as just selected, replacing an earlier selection."""
+        """Store the issue's sample as just selected for its profile (``sample.candidate``),
+        replacing that profile's earlier selection; other profiles' selections stay."""
         self._exec(
-            "INSERT OR REPLACE INTO replay_samples (repo, number, title, body, author,"
-            " created_at, labels, filed_labels, fix_pr, merge_commit, pre_fix_commit,"
+            "INSERT OR REPLACE INTO replay_samples (repo, number, candidate, title, body,"
+            " author, created_at, labels, filed_labels, fix_pr, merge_commit, pre_fix_commit,"
             " pr_commits, excluded, selected_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 sample.repo,
                 sample.number,
+                sample.candidate,
                 sample.title,
                 sample.body,
                 sample.author,
@@ -1388,36 +1468,58 @@ class Store:
             ),
         )
 
-    def replay_sample(self, repo: str, number: int) -> ReplaySample | None:
+    def replay_sample(self, repo: str, number: int, candidate: str = "") -> ReplaySample | None:
+        """The issue's sample for the deployed profile, or for the candidate ``candidate``
+        (a ``CandidateSnapshot.key``)."""
         rows = self._rows(
-            "SELECT * FROM replay_samples WHERE repo = ? AND number = ?", (repo, number)
+            "SELECT * FROM replay_samples WHERE repo = ? AND number = ? AND candidate = ?",
+            (repo, number, candidate),
         )
         return _sample(rows[0]) if rows else None
 
-    def replay_samples(self, repo: str | None = None) -> list[ReplaySample]:
-        """Every selected sample (of ``repo``), by repository and number."""
+    def replay_samples(self, repo: str | None = None, candidate: str = "") -> list[ReplaySample]:
+        """Every sample (of ``repo``) selected for the deployed profile, or for the candidate
+        ``candidate``, by repository and number."""
         if repo is None:
-            rows = self._rows("SELECT * FROM replay_samples ORDER BY repo, number")
+            rows = self._rows(
+                "SELECT * FROM replay_samples WHERE candidate = ? ORDER BY repo, number",
+                (candidate,),
+            )
         else:
             rows = self._rows(
-                "SELECT * FROM replay_samples WHERE repo = ? ORDER BY number", (repo,)
+                "SELECT * FROM replay_samples WHERE repo = ? AND candidate = ? ORDER BY number",
+                (repo, candidate),
             )
         return [_sample(r) for r in rows]
 
     def enqueue_replay(
-        self, kind: JobKind, repo: str, number: int, commit: str, now: datetime
+        self,
+        kind: JobKind,
+        repo: str,
+        number: int,
+        commit: str,
+        now: datetime,
+        candidate: CandidateSnapshot | None = None,
     ) -> int:
         """Queue a Replay job of ``kind`` on ``commit`` in the Replay lane, gated as the run
-        type of the same name. An unfinished one for the issue on ``commit`` is reused; one
-        still queued on another commit (an earlier selection's fix) is finished as
-        superseded, and one running on another commit is left to end on its own."""
+        type of the same name, to run with the deployed profile or with ``candidate``. Only
+        jobs of that same profile count: an unfinished one for the issue on ``commit`` is
+        reused (a queued candidate job takes ``candidate``'s directory); one still queued on
+        another commit (an earlier selection's fix) is finished as superseded, and one
+        running on another commit is left to end on its own."""
         if not kind.is_replay:
             raise ValueError(f"{kind} is not a Replay job kind")
+        key = candidate.key if candidate is not None else ""
         with self.transaction():
-            for job in self.replay_jobs(repo, number):
+            for job in self.replay_jobs(repo, number, key):
                 if job.kind is not kind or job.status is JobStatus.DONE:
                     continue
                 if self.replay_job(job.id).commit == commit:
+                    if candidate is not None and job.status is JobStatus.QUEUED:
+                        self._conn().execute(
+                            "UPDATE replay_jobs SET candidate_dir = ? WHERE job_id = ?",
+                            (candidate.directory, job.id),
+                        )
                     return job.id
                 if job.status is JobStatus.QUEUED:
                     self.finish_job(job.id, f"superseded: selected again at {commit}", now)
@@ -1437,7 +1539,18 @@ class Store:
             )
             job_id = int(cur.lastrowid or 0)
             self._conn().execute(
-                "INSERT INTO replay_jobs (job_id, commit_id) VALUES (?, ?)", (job_id, commit)
+                "INSERT INTO replay_jobs (job_id, commit_id, candidate, candidate_profile,"
+                " candidate_profile_digest, candidate_dir, candidate_image_digest)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    commit,
+                    key,
+                    candidate.profile if candidate else None,
+                    candidate.profile_digest if candidate else None,
+                    candidate.directory if candidate else None,
+                    candidate.image_digest if candidate else None,
+                ),
             )
             return job_id
 
@@ -1450,7 +1563,17 @@ class Store:
             clone_facts=json.loads(r["clone_facts"]) if r["clone_facts"] else None,
             conversation_id=r["conversation_id"],
             cumulative=_usage(r["cumulative"]),
+            candidate=_candidate(r),
         )
+
+    def unfinished_candidates(self) -> list[CandidateSnapshot]:
+        """The candidate profiles of queued and running Replay jobs."""
+        rows = self._rows(
+            "SELECT replay_jobs.* FROM replay_jobs JOIN jobs ON jobs.id = replay_jobs.job_id"
+            " WHERE jobs.status != ? AND replay_jobs.candidate != '' ORDER BY jobs.id",
+            (JobStatus.DONE.value,),
+        )
+        return [c for c in map(_candidate, rows) if c is not None]
 
     def set_replay_source(self, job_id: int, source: str, facts: dict[str, Any]) -> None:
         self._exec(
@@ -1466,13 +1589,22 @@ class Store:
             (conversation_id, _json(cumulative), job_id),
         )
 
-    def replay_jobs(self, repo: str, number: int) -> list[Job]:
-        """The issue's Replay jobs of both kinds, oldest first."""
+    def replay_jobs(self, repo: str, number: int, candidate: str = "") -> list[Job]:
+        """The issue's Replay jobs of both kinds with the deployed profile, or with the
+        candidate ``candidate`` (a ``CandidateSnapshot.key``), oldest first."""
         return [
             _job(r)
             for r in self._rows(
-                "SELECT * FROM jobs WHERE repo = ? AND number = ? AND kind IN (?, ?) ORDER BY id",
-                (repo, number, JobKind.REPLAY_PRE_FIX.value, JobKind.REPLAY_POST_FIX.value),
+                "SELECT jobs.* FROM jobs JOIN replay_jobs ON replay_jobs.job_id = jobs.id"
+                " WHERE jobs.repo = ? AND jobs.number = ? AND jobs.kind IN (?, ?)"
+                " AND replay_jobs.candidate = ? ORDER BY jobs.id",
+                (
+                    repo,
+                    number,
+                    JobKind.REPLAY_PRE_FIX.value,
+                    JobKind.REPLAY_POST_FIX.value,
+                    candidate,
+                ),
             )
         ]
 
@@ -1597,4 +1729,16 @@ def _sample(r: sqlite3.Row) -> ReplaySample:
         ),
         excluded=r["excluded"],
         selected_at=_dt(r["selected_at"]),
+        candidate=r["candidate"],
+    )
+
+
+def _candidate(r: sqlite3.Row) -> CandidateSnapshot | None:
+    if not r["candidate"]:
+        return None
+    return CandidateSnapshot(
+        profile=r["candidate_profile"],
+        profile_digest=r["candidate_profile_digest"],
+        directory=r["candidate_dir"],
+        image_digest=r["candidate_image_digest"],
     )

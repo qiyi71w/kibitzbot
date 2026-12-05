@@ -78,6 +78,14 @@ def build_parser() -> argparse.ArgumentParser:
     replay_run.add_argument(
         "--again", action="store_true", help="replay versions that already have a result"
     )
+    replay_run.add_argument(
+        "--candidate",
+        type=Path,
+        metavar="<directory>",
+        help="run with the repository's profile in this directory (laid out like "
+        "profiles_dir, all of it owned by root and not group or other writable) instead of "
+        "the service's: a candidate profile, whose results are kept apart",
+    )
     replay_run.set_defaults(handler=_replay_run)
     replay_report = replay_commands.add_parser(
         "report", help="Replay metrics per project and the detail of every run"
@@ -479,9 +487,25 @@ def _replay_run(args: argparse.Namespace) -> int:
     config = _config(args)
     try:
         orchestrator = build_orchestrator(config)
+        candidate = None
+        if args.candidate is not None:
+            candidate = orchestrator.load_candidate(args.candidate, args.repo)
+            snapshot = candidate.snapshot
+            image = (
+                f"Exec image definition {candidate.profile.exec_image}"
+                f" (sha256 {snapshot.image_digest[:12]})"
+                if snapshot.image_digest is not None
+                else f"Exec image {candidate.profile.exec_image} used as is"
+            )
+            print(
+                f"candidate profile {candidate.path} (sha256 {snapshot.profile_digest[:12]});"
+                f" {image}"
+            )
         queued: list[int] = []
         for number in args.numbers:
-            sample, jobs = orchestrator.queue_replay(args.repo, number, again=args.again)
+            sample, jobs = orchestrator.queue_replay(
+                args.repo, number, again=args.again, candidate=candidate
+            )
             queued += jobs
             if sample.excluded is not None:
                 print(f"#{number}: excluded - {sample.excluded}")

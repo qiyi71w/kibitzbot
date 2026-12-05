@@ -34,6 +34,11 @@ PROFILE_IMAGES_DIR = "images"
 EGRESS_FILE = "egress.txt"
 
 
+class DefinitionChanged(RuntimeError):
+    """An Exec image definition no longer has the content recorded for it (a candidate
+    profile's definition changed or was removed after its Replay job was queued)."""
+
+
 @dataclass(frozen=True, slots=True)
 class ImageDefinition:
     prefix: str
@@ -42,7 +47,17 @@ class ImageDefinition:
 
     @property
     def tag(self) -> str:
-        return f"{self.prefix}-{self.name}:{content_hash(self.context)}"
+        return tag_for(self.prefix, self.name, content_digest(self.context))
+
+
+def tag_for(prefix: str, name: str, digest: str) -> str:
+    """The tag of the image ``name`` built from a definition with content ``digest``."""
+    return f"{prefix}-{name}:{digest[:12]}"
+
+
+def exec_tag(prefix: str, name: str, digest: str) -> str:
+    """The tag of the Exec image built from definition ``name`` with content ``digest``."""
+    return tag_for(prefix, f"exec-{name}", digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,15 +102,22 @@ def read_egress(path: Path) -> tuple[str, ...]:
     return tuple(h for h in hosts if h)
 
 
-def content_hash(context: Path) -> str:
-    """Short hash of every file under ``context`` (relative path and bytes)."""
+def definition_digest(image: ExecImage) -> str | None:
+    """Content digest of the definition ``image`` is built from; ``None`` for an image
+    reference used as is."""
+    return content_digest(image.definition.context) if image.definition is not None else None
+
+
+def content_digest(context: Path) -> str:
+    """SHA-256 of every file under ``context`` (relative path and bytes); the image tag
+    carries its first 12 hex digits."""
     digest = hashlib.sha256()
     for path in sorted(
         p for p in context.rglob("*") if p.is_file() and "__pycache__" not in p.parts
     ):
         digest.update(path.relative_to(context).as_posix().encode() + b"\0")
         digest.update(path.read_bytes() + b"\0")
-    return digest.hexdigest()[:12]
+    return digest.hexdigest()
 
 
 def ensure(docker: Docker, definition: ImageDefinition) -> str:

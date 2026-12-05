@@ -160,14 +160,25 @@ Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出�
 
    容器关闭后，worktree 连同其中的 `.git` 都只当作数据：取补丁时，git 用的是在本次运行目录（状态卷上）里临时新建的私有仓库（自己的配置、索引和新对象，借用 `RunContext.source` 的对象），以 worktree 作工作区，并以本次运行的提交为基准，不使用服务的 `/tmp`。容器写进 `.git` 的过滤器驱动、fsmonitor hook 和其他配置都不会生效，worktree 里的属性文件在没有配置驱动时也不执行任何命令。git 存入任何内容之前，先只用 `lstat` 统计新增和改动的文件：未被忽略的新文件（边由 git 列出边统计），以及类型或大小与该提交不同的已跟踪文件。超过 10000 个文件或 32 MiB 时立即停止统计并结束列出文件的 git 进程，不取补丁，重跑判为失败，原因写进 `audit_problems`。agent 自己写的测试和小程序只有几 KB，构建产物通常已被忽略，这个上限让补丁在内存里和运行记录里都远小于服务的内存上限。应用补丁用的是宿主新建的干净 worktree，`git apply` 拒绝写进 `.git`、写到 worktree 之外或经符号链接写出去的路径。宿主读 Harness 日志目录时不跟随符号链接，也不读非普通文件。
 
-任一步不通过（包括重跑本身没能启动），`audit` 为 `failed`，Verdict 的 `outcome` 降级为 `not_reproduced`，`error_kind` 保持为空：这不算阶段失败。不通过的原因和降级记在运行摘要（`run.json` 的 `audit_problems`、`downgraded`）里。
+任一步不通过（包括重跑本身没能启动），`audit` 为 `failed`，Verdict 的 `outcome` 降级为 `not_reproduced`，`error_kind` 保持为空：这不算阶段失败。不通过的原因和降级记在运行摘要（`run.json` 的 `audit_problems`、`downgraded`）里。唯一的例外是候选 profile 的任务在重跑时发现镜像定义已不是排队时记录的那份：这时该阶段按 `runtime_error` 失败，见[候选 profile 的 Replay 任务](#候选-profile-的-replay-任务)。
 
 ### 清理与持久数据
 
 - 每次运行结束删除 worktree、HOME、agy 日志目录和构建产物；运行记录（agy 的 stdout、stderr 和日志，MCP 日志，执行记录，运行摘要，Replay 重跑时还有 agent 的工作区补丁和重跑记录）另存，agy 日志含账号邮箱，只留本地。
 - **保留期**（`kibitzbot.retention`，`serve` 每小时检查一次，期限可配置，见[运维](operations.md#保留期)）：issue 关闭 30 天后删除它在会话存储里的目录（`live/<owner>/<name>/<number>`），并忘掉 issue 上的会话 ID；关闭后又 reopen 的不删。运行记录里的 agy 日志保留 14 天。MCP 执行记录和运行摘要跟着运行记录走，不随会话删除。删除只发生在配置的状态目录里：会话目录由仓库名和编号算出，必须落在会话存储之内；运行记录里只删名为 `agy.log` 的文件，符号链接不跟随。
 - 共享缓存每个 Exec 镜像一个目录，总量超过上限（默认 20 GiB）时按最近使用时间从旧到新删除，正在用的不删。
-- 镜像按周期清理（默认每天一次）：只清理本实例的镜像。镜像名带实例的前缀（`RuntimeConfig.prefix`，默认 `kibitz`，例如 `kibitz-harness:<哈希>`），并带有记录前缀的标签；其中标签不是当前定义的（旧版本）和悬空的层被删除。共用一个 Docker daemon 的实例要用不同的前缀，彼此的镜像互不覆盖、互不清理。
+- 镜像按周期清理（默认每天一次）：只清理本实例的镜像。镜像名带实例的前缀（`RuntimeConfig.prefix`，默认 `kibitz`，例如 `kibitz-harness:<哈希>`），并带有记录前缀的标签；其中标签不是当前定义的（旧版本）和悬空的层被删除。排队中和运行中的候选 Replay 任务所用的候选镜像不算旧版本，照样保留（见[候选 profile 的 Replay 任务](#候选-profile-的-replay-任务)）。共用一个 Docker daemon 的实例要用不同的前缀，彼此的镜像互不覆盖、互不清理。
+
+## 候选 profile 的 Replay 任务
+
+`kibitz replay run <owner/name> <number> … --candidate <目录>` 用一份还没部署的 profile（候选 profile）排 Replay 任务，任务由服务在实时任务之间执行，不用停服务。全程只有服务的一个状态库和一把运行锁。
+
+- **读取与校验**：目录的布局和 `profiles_dir` 相同，即 profile YAML 加 `images/<名字>/` 镜像定义。命令从中找到目标仓库的 profile，按服务加载 profile 的规则校验格式，再核对仓库的标签（`kibitzbot.replay.candidate`、`Orchestrator.load_candidate`）。服务已加载的同名 profile 不参与；目标仓库也可以是服务没有 profile 的仓库。
+- **信任边界**（[ADR 0005](adr/0005-project-profiles-live-in-kibitzbot.md)）：候选目录本身、到 profile 文件为止的每一级目录和 profile 文件，以及 `images/`、profile 用到的镜像定义目录和其中的全部文件与子目录，都必须属于 root，组和其他人没有写权限，也不能是符号链接。不满足时命令拒绝排队，并指出是哪个路径。
+- **排队**：任务写进服务的状态库。每个任务记下候选标记、profile 文件内容的快照和它的 SHA-256、候选目录的位置，以及所用镜像定义的内容摘要（profile 直接写镜像名时没有这一项）。命令照常尝试拿运行锁，服务持锁时只排队，并提示由服务执行。
+- **身份**：profile 摘要和镜像定义摘要一起构成候选的身份，Replay 的样本选择、任务和结果都按身份分开（`ReplaySample.candidate`、`CandidateSnapshot.key`）。候选与已部署 profile 互不复用、互不顶替，同一 issue、同一提交也是如此；候选重新选样或排除样本，不改变已部署 profile 的样本、排队任务和计分。同一身份内照旧是“失败的重试，成功的跳过，除非 `--again`”；改了 profile 或镜像定义就是新身份，再跑时直接排队。
+- **执行**：服务按原来的通道顺序取任务，live 先于 Replay，一次一个，正在跑的任务不会被打断；候选任务和其他 Replay 任务一样受 Quota reserve 约束。执行时用快照里的 profile，不查服务加载的 profile。Exec container 的镜像定义从候选目录的 `images/` 读取（`RunContext.exec_images`），首次运行和复现核查的重跑都是如此；直接写镜像名的 profile 照旧把它当作镜像引用。每个阶段开始前重新核对镜像定义：已删除、读不了、内容与记录的摘要不同，或者不再满足上面的所有权要求时，任务以对应的原因失败（`failed: <阶段>: candidate Exec image definition …`），不使用改动后的定义。构建镜像时，运行环境先把定义复制到一个私有的临时目录，副本的摘要与记录一致才从副本构建，所以核对之后才改动的定义也不会被构建；不一致时该阶段失败，任务同样以上面的原因结束。复现核查的重跑遇到这种情况也按阶段失败处理，不算核查不通过。
+- **计分**：`replay report` 和升档门槛只用已部署 profile 的样本和任务。
 
 ## issue 索引
 

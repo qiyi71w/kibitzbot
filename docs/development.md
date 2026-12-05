@@ -191,8 +191,11 @@ Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：�
 
 ```bash
 kibitz replay run <owner/name> <number> [<number> ...]   # 选样本、入队、运行队列
+kibitz replay run <owner/name> <number> … --candidate <目录>  # 用目录里的候选 profile
 kibitz replay report [<owner/name>]                      # 指标与每次运行的明细
 ```
+
+`--candidate` 用一份还没部署的 profile 排任务，样本、任务和结果按候选的身份（profile 和镜像定义的内容摘要）与已部署 profile 的分开，下面“是否重跑”的规则在各自的身份内适用；目录要求和执行方式见[架构](architecture.md#候选-profile-的-replay-任务)。
 
 `replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`）。是否重跑看每个版本在当前提交上的最新结果，也就是报告计分用的那一条：最新结果成功的版本不再重跑，加 `--again` 才会重跑；最新结果是失败（`failed: …`）的版本不加 `--again` 也会重新入队，不论它是从未成功过，还是成功之后用 `--again` 重跑时失败了（这时报告也按这次失败计，样本不算两版本都已评估）。所以恢复失败的批次时直接再执行一次 `replay run` 即可，加 `--again` 会把最新结果成功的版本也重跑一遍。重新选样时修复 PR 变了（比如 issue 被 reopen 后由另一个 PR 修复），两个版本的提交也随之改变：之前在旧提交上的结果不沿用、不计分，只在明细里列出；还在排队的旧任务被作废（`superseded: …`），两个版本按新的提交重新入队。作废的任务从未运行，不算结果：之后又选回原来的修复时，这两个版本照样重新入队，跑完之前不计入两版本都已评估的样本数。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
 

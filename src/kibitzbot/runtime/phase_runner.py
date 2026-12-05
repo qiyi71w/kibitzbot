@@ -21,7 +21,10 @@ passing first step is followed by the second: after the run's own environment is
 the agent's workspace changes are taken as a patch (kept with the run record), applied to a
 clean checkout from the same ``RunContext.source``, and the claimed commands are re-run
 there in a new Exec container. A failed audit, at either step, never fails the phase: the
-Verdict is downgraded to ``not_reproduced`` and the problems go into the run record.
+Verdict is downgraded to ``not_reproduced`` and the problems go into the run record. The
+exception is a candidate's Exec image definition found changed when the re-run starts
+(``DefinitionChanged``): the claims cannot be judged in the image the job was queued with,
+so the phase fails as ``runtime_error``.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from kibitzbot import prompts
-from kibitzbot.context import RunContext, RunMode
+from kibitzbot.context import ExecImages, RunContext, RunMode
 from kibitzbot.followup import format_changes
 from kibitzbot.harness import PhaseResult
 from kibitzbot.harness.agy import WEB_SEARCH_TOOL, AgyHarness, read_log, tool_steps
@@ -55,6 +58,7 @@ from kibitzbot.runtime.audit import (
 )
 from kibitzbot.runtime.docker import DockerError
 from kibitzbot.runtime.execution import Captured, ExecRecord, read_records
+from kibitzbot.runtime.images import DefinitionChanged
 from kibitzbot.runtime.worktree import (
     PATCH_MAX_BYTES,
     PATCH_MAX_FILES,
@@ -92,11 +96,13 @@ class RunSpec:
 
 @dataclass(frozen=True, slots=True)
 class RerunSpec:
-    """A clean checkout with the agent's changes applied, for the Replay re-run."""
+    """A clean checkout with the agent's changes applied, for the Replay re-run; its Exec
+    image comes from the same definition as the run's (``RunContext.exec_images``)."""
 
     run_id: str
     worktree: Path
     profile: ProjectProfile
+    exec_images: ExecImages | None = None
 
 
 class Environment(Protocol):
@@ -263,8 +269,9 @@ PHASE_PLANS: dict[Phase, PhasePlan] = {
     Phase.FOLLOW_UP: PhasePlan(follow_up_prompt, follow_up_audit),
 }
 
-_RUNTIME_FAILURES = (DockerError, OSError, subprocess.SubprocessError)
-"""Failures of the run environment (Docker, files, processes); never a phase's own."""
+_RUNTIME_FAILURES = (DockerError, DefinitionChanged, OSError, subprocess.SubprocessError)
+"""Failures of the run environment (Docker, image definitions, files, processes); never a
+phase's own."""
 
 
 def _clean_up(summary: dict[str, Any], what: str, step: Callable[[], None]) -> bool:
@@ -417,7 +424,11 @@ class ContainerPhaseRunner:
             _clean_up(summary, "run environment", environment.close)
         if audit.rerun and ctx.mode is RunMode.REPLAY:
             summary["audit_first_step"] = audit.status.value
-            audit = self._rerun(spec, audit.rerun, summary)
+            try:
+                audit = self._rerun(spec, audit.rerun, summary)
+            except DefinitionChanged as exc:
+                summary["runtime_error"] = f"{type(exc).__name__}: {exc}"
+                return result, ErrorKind.RUNTIME_ERROR, None
         summary["audit"] = audit.status.value
         summary["audit_problems"] = list(audit.problems)
         if (
@@ -452,10 +463,12 @@ class ContainerPhaseRunner:
             summary["rerun_checkout"] = create_worktree(spec.ctx.source, spec.ctx.commit, worktree)
             apply_patch(worktree, patch)
             sandbox = self.backend.open_exec(
-                RerunSpec(f"{spec.run_id}-rerun", worktree, spec.profile)
+                RerunSpec(f"{spec.run_id}-rerun", worktree, spec.profile, spec.ctx.exec_images)
             )
             for claim in claims:
                 results.append(sandbox.run(claim.command, claim.cwd))
+        except DefinitionChanged:
+            raise
         except PatchTooLarge as exc:
             summary["rerun_error"] = f"{type(exc).__name__}: {exc}"
             return AuditResult(
