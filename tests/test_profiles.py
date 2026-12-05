@@ -105,14 +105,16 @@ def test_sandbox_profile_is_valid_shadow_and_uses_default_labels() -> None:
 
 
 def test_committed_profiles_all_load() -> None:
-    loaded = load_profiles(REPO_ROOT / "profiles")
+    directory = REPO_ROOT / "profiles"
+    declared = sorted(
+        yaml.safe_load(path.read_text(encoding="utf-8"))["repo"].casefold()
+        for path in directory.rglob("*.yaml")
+    )
+
+    loaded = load_profiles(directory)
 
     assert loaded.errors == ()
-    assert sorted(loaded.profiles) == [
-        "qiyi71w/kibitzbot-sandbox",
-        "qiyi71w/readboard",
-        "wimi321/lizzieyzy-next",
-    ]
+    assert sorted(loaded.profiles) == declared
     readboard = loaded.profiles["qiyi71w/readboard"]
     assert not readboard.has_executable_platform
     recorded = json.loads((REPO_ROOT / "tests/fixtures/github/readboard.json").read_text())

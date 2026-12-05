@@ -265,6 +265,8 @@ journalctl -u kibitz -f
 
 单元里没有 `PrivateTmp`：每次运行的 MCP socket 目录建在 `/tmp` 下，由 rootless dockerd 挂进中继容器，两者必须看到同一个 `/tmp`。
 
+单元限制服务的内存（`MemoryMax=1G`），并设了 `OOMPolicy=continue`：到达上限时内核杀掉的如果是服务在主机上启动的命令（例如 Replay 重跑时的 `git`），只有那一次运行失败，服务不会因此停下再重启。单元文件有改动时，已部署的主机重新执行上面的 `sed … | sudo install …` 和 `sudo systemctl daemon-reload`，再 `sudo systemctl restart kibitz.service` 才生效。
+
 ## 8. webhook 入口
 
 webhook 用一个单独的子域名，DNS 直接指向主机（不经 CDN 代理）。主机上已有的 nginx/openresty 只为它转发 `POST /webhook/github`，其他路径返回 404：

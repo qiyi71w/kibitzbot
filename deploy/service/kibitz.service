@@ -33,6 +33,9 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 MemoryMax=1G
+# A host command the service runs (git during a Replay re-run) that the kernel kills at the
+# memory limit fails only that run; the default OOMPolicy=stop would stop the whole service.
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
