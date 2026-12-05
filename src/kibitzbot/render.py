@@ -241,15 +241,18 @@ _AUTOLINK = re.compile(r"<((?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|www\.)[^<>\x00-\x20]
 """An autolink of any scheme (CommonMark 0.29, 6.5), and ``<www....>``."""
 _EMAIL_AUTOLINK = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>")
 """An email autolink (CommonMark 0.29, 6.5), with a looser domain."""
-_BARE_URL = re.compile(r"(?:https?://|ftp://|www\.)[^\s<>]+", re.IGNORECASE)
+_BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.IGNORECASE)
 """A bare URL as the cleaning finds it; GitHub may link more of the text after it (see
-``_LINKED_RUN``). One starting with ``ftp://`` is never kept: GitHub shows it as text, but
-cmark-gfm links it, and the check of the result (``_links_only_inside``) reads it so."""
-_LINKED_RUN = re.compile(r"[^ \t\n\r<]*")
-"""How far GitHub links a bare URL: up to a space, tab, line break or ``<``, whatever
-comes before (``>``, a no-break space, a backtick, even inline code). Trailing punctuation
-can only make the link shorter."""
-_URL_START = re.compile(r"https?://|ftp://|www\.", re.IGNORECASE)
+``_RUN_END``)."""
+_RUN_END = re.compile(r"[ \t\n\r<]")
+"""Where a link GitHub makes of a bare URL ends at the latest: a space, tab, line break or
+``<``. Whatever comes before is in its run (``>``, a no-break space, a backtick, even inline
+code); trailing punctuation can only make the link shorter."""
+_URL_START = re.compile(r"https?://|www\.", re.IGNORECASE)
+_INNER_URL_START = re.compile(r"(?<![A-Za-z])https?://|(?<=[\s>*_~(])www\.", re.IGNORECASE)
+"""Where GitHub can start a link of its own inside a run, once something before ends the
+text (a link's ``)``, inline code): a scheme not after a letter, ``www.`` after whitespace,
+``>``, ``*``, ``_``, ``~`` or ``(``. A ``www.`` inside a path (``docs/www.md``) is not one."""
 _ESCAPED_PUNCTUATION = re.compile(r"\\([!-/:-@\[-`{-~])")
 """A backslash escape, which GitHub reads as the character alone (CommonMark 0.31, 2.4)."""
 _LINK_OR_IMAGE = re.compile(r'<a href="([^"]*)"|<img ')
@@ -334,7 +337,7 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int, one_line: bool 
     (paired brackets included) and wherever its definition stands (block quotes, list
     items); keeps no link whose parentheses hold brackets past its destination; drops
     autolinks of any scheme outside ``repo``, email autolinks, and bare URLs outside
-    ``repo``, each judged as far as GitHub would link it (``_LINKED_RUN``); removes ``@``
+    ``repo``, each judged as far as GitHub would link it (``_bare_urls``); removes ``@``
     from every mention except the Reporter's, wherever it stands and however it is
     written; turns references to other repositories (``owner/name#12``) into code;
     escapes a ``<`` opening a line, so no HTML block starts (one could hold the rest of the
@@ -403,9 +406,22 @@ def _clean_all(
 
 def _prepared(text: str, limit: int, one_line: bool) -> str:
     """What ``sanitize`` reads of ``text``: its start, line endings as line feeds, without
-    the characters slots are made of; with ``one_line``, its words joined by spaces."""
-    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
-    return " ".join(text.split()) if one_line else text
+    the characters slots are made of; with ``one_line``, its words joined by spaces. Where
+    the start is cut short, a URL running into the cut is left out (it would link
+    elsewhere: ``…/issues/123`` cut to ``…/issues/1``)."""
+    read = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
+    if len(text) > limit * _INPUT_FACTOR:
+        read = read[: _url_free_end(read)]
+    return " ".join(read.split()) if one_line else read
+
+
+def _url_free_end(text: str, start: int = 0) -> int:
+    """Where ``text`` ends without the URL (starting at ``start`` or later) that runs into its
+    end, if any: cut text must not end in one, since what is left of it, or a "…" written
+    after it, would make GitHub link somewhere else."""
+    begin = max(start, *(text.rfind(char) + 1 for char in " \t\n\r<"))
+    url = _URL_START.search(text, begin)
+    return url.start() if url else len(text)
 
 
 def _finish(
@@ -486,15 +502,23 @@ def _without_markup(text: str) -> str:
 def _bare_urls(text: str, keep: Callable[[str], bool]) -> str:
     """``text`` without the bare URLs ``keep`` refuses, each judged as far as GitHub would
     link it: what the cleaning left right after a kept URL joins it, and a URL starting
-    inside it (after a link's ``)``, say) may be linked on its own. None is kept that holds
-    a backtick or ``~~~``: escaping them later would put a backslash in the link."""
+    inside it (``_INNER_URL_START``) may be linked on its own. None is kept that holds a
+    backtick or ``~~~``: escaping them later would put a backslash in the link.
+
+    A URL with another start later in its run is refused as it is; only the last one of a
+    run is read whole, so the work stays linear in ``text``."""
+    ends = [match.start() for match in _RUN_END.finditer(text)]
+    inner = [match.start() for match in _INNER_URL_START.finditer(text)]
 
     def judged(match: re.Match[str]) -> str:
-        run = _LINKED_RUN.match(text, match.start())[0]
-        inner = (start.start() for start in _URL_START.finditer(run, 1))
-        if "`" in run or "~~~" in run or not all(map(keep, (run, *(run[i:] for i in inner)))):
+        start = match.start()
+        after = bisect.bisect_left(ends, start)
+        end = ends[after] if after < len(ends) else len(text)
+        later = bisect.bisect_right(inner, start)
+        if later < len(inner) and inner[later] < end:
             return ""
-        return match[0]
+        run = text[start:end]
+        return match[0] if keep(run) and "`" not in run and "~~~" not in run else ""
 
     return _BARE_URL.sub(judged, text)
 
@@ -700,12 +724,10 @@ def _assemble(
     body, twin_body = "".join(out).rstrip(), "".join(twin).rstrip()
     if last is None:
         # The text ends in prose, the same in both: a URL GitHub would link running into
-        # its end would take the "…" too (and a cut one would link elsewhere), so the cut
-        # goes before the URL.
-        start = max(prose_from, *(body.rfind(char) + 1 for char in " \t\n\r<"))
-        if url := _URL_START.search(body, start):
-            dropped = len(body) - url.start()
-            body = body[: url.start()].rstrip()
+        # its end would take the "…" too (and a cut one would link elsewhere).
+        dropped = len(body) - _url_free_end(body, prose_from)
+        if dropped:
+            body = body[: len(body) - dropped].rstrip()
             twin_body = twin_body[: len(twin_body) - dropped].rstrip()
     return body + ending, twin_body + ending
 
@@ -960,17 +982,21 @@ def _inside(url: str, repo: str) -> bool:
 def _links_only_inside(markdown: str, repo: str) -> bool:
     """Whether GitHub's parser reads ``markdown`` as showing no image and linking only
     into ``repo`` or within the comment (a footnote). Raw HTML is left out: the cleaning
-    drops every tag that could link or show media."""
+    drops every tag that could link or show media. An ``ftp:`` link counts as text: GitHub
+    drops it, however it is written, where cmark-gfm makes one of a bare ``ftp://``."""
     try:
         html = cmarkgfm.github_flavored_markdown_to_html(
             markdown, options=Options.CMARK_OPT_FOOTNOTES
         )
     except UnicodeEncodeError:
         return False
-    return all(
-        match[1] is not None and (match[1].startswith("#") or _in_repo(unescape(match[1]), repo))
-        for match in _LINK_OR_IMAGE.finditer(html)
-    )
+    for match in _LINK_OR_IMAGE.finditer(html):
+        if match[1] is None:
+            return False
+        href = unescape(match[1])
+        if not (href.startswith("#") or href[:4].casefold() == "ftp:" or _in_repo(href, repo)):
+            return False
+    return True
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -1061,9 +1087,10 @@ def _comment(
         lines += [heading, ""]
     if report.get("duplicate_of"):
         lines += [f"**{h.duplicate_of}:** #{int(report['duplicate_of'])}", ""]
-        lines += [h.duplicate_note, ""]
     if report.get("fixed_in"):
         lines += [f"**{h.fixed_in}:** {line(report['fixed_in'])}", ""]
+    if primary == "duplicate":
+        lines += [h.duplicate_note, ""]
     sections: Mapping[str, Callable[[], list[str]]] = {
         "reproduction": lambda: _reproduction(report, h, clean, style.explanation_limit),
         "platform_unavailable": lambda: _platform_unavailable(report, h, clean, plain),

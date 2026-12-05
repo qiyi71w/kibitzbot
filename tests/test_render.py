@@ -210,6 +210,15 @@ def test_duplicate_note_follows_the_comment_language(env: Env) -> None:
     assert "**重复于:** #12\n\n如果这不是重复问题，请回复说明区别，维护者会复核。\n" in body
 
 
+def test_a_duplicate_without_an_issue_number_gets_the_note(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=0, fixed_in="abc1234", needs_reproduction=False
+    )
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert f"**Fixed in:** abc1234\n\n{DUPLICATE_NOTE}\n" in body
+
+
 def test_already_fixed_points_at_the_fix(env: Env) -> None:
     verdict = classification_verdict(fixed_in="abc1234", needs_reproduction=False)
     body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
@@ -296,6 +305,13 @@ def test_heading_language(
         # An image reference without a definition here is text; its "!" is escaped, so a
         # definition elsewhere in the comment cannot make it an image. It shows the same.
         ("Build it with vec![1, 2] and ![x][].", "Build it with vec\\![1, 2] and \\![x][]."),
+        # A path segment starting with "www." is part of the same link, as GitHub reads it.
+        (
+            "See https://github.com/example/widgets/blob/main/docs/www.example.md now.",
+            "See https://github.com/example/widgets/blob/main/docs/www.example.md now.",
+        ),
+        # GitHub shows ftp:// addresses as text.
+        ("Mirror: ftp://example.org/pub/file", "Mirror: ftp://example.org/pub/file"),
         # Links outside the repository keep their text and lose the link.
         ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
         ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),
@@ -662,6 +678,10 @@ def test_an_image_cannot_use_a_definition_in_another_field(env: Env) -> None:
     assert_no_media_or_outside_links(body)
 
 
+def hrefs(markdown: str) -> list[str]:
+    return re.findall(r'\bhref="([^"]*)"', shown_by_github(markdown))
+
+
 def test_a_cut_leaves_no_partial_link() -> None:
     texts = [
         f"see {IN_REPO}/blob/main/docs/guide.md now",
@@ -671,10 +691,22 @@ def test_a_cut_leaves_no_partial_link() -> None:
         f"`x`{IN_REPO}/issues/3 now",
     ]
     for text in texts:
+        [whole] = hrefs(sanitize(text, reporter="alice", repo=TARGET, limit=len(text)))
         for limit in range(3, len(text) + 2):
             out = sanitize(text, reporter="alice", repo=TARGET, limit=limit)
             assert len(out) <= limit, (text, limit, out)
-            assert_no_media_or_outside_links(out)
+            assert set(hrefs(out)) <= {whole}, (text, limit, out)
+
+
+def test_the_input_cap_leaves_no_partial_link() -> None:
+    # Only the first 4 * limit characters are read; the comment takes most of them, so the
+    # URL is cut by the cap while the cleaned text is short enough not to be cut again.
+    text = "<!--" + "x" * 150 + f"-->{IN_REPO}/issues/123"
+
+    out = sanitize(text, reporter="alice", repo=TARGET, limit=50)
+
+    assert len(out) <= 50
+    assert set(hrefs(out)) <= {f"{IN_REPO}/issues/123"}
 
 
 def test_what_the_cleaning_misses_still_shows_no_outside_link(
@@ -826,6 +858,9 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
         "```\n" * 30000,
         "\\`" * 50000,
         "x" + "`" * 1599 + " " + "`a` " * 1599,
+        "https://github.com/example/widgets>" * 20000,
+        "https://" * 100000,
+        "https://github.com/example/widgets/" + "_www.x" * 100000,
         " " * 3000 + "~~~\n" + "\n" * 5000,
     ],
     ids=[
@@ -847,6 +882,9 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
         "fences",
         "escaped-backticks",
         "wide-delimiters",
+        "angle-separated-urls",
+        "dense-url-starts",
+        "inner-www-starts",
         "indented-fence-rows",
     ],
 )
