@@ -232,5 +232,5 @@ $K replay report <owner/name>
 | 仓库 | 复现平台 | Exec 镜像 | 写入阶段 | 说明 |
 |---|---|---|---|---|
 | `qiyi71w/kibitzbot-sandbox` | linux | `python:3.12-slim` | shadow | 受控冒烟用的私有测试仓库 |
-| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | comments | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告 |
-| `wimi321/lizzieyzy-next` | windows | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay。复现平台写成 windows，Replay 因此只跑 Classification，不跑复现 |
+| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | comments | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告。Classification 用 `gemini-4-hydrogen-high` |
+| `wimi321/lizzieyzy-next` | windows | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay。复现平台写成 windows，Replay 因此只跑 Classification，不跑复现。Classification 用 `gemini-4-hydrogen-high` |
