@@ -382,6 +382,67 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("explanation", "expected"),
+    [
+        # Code is posted as written: GitHub shows it as code, so nothing in it links,
+        # shows media or mentions anyone.
+        (
+            "Call `Foo<B>` with `![x](//evil.example/p.png)` and `@bob`.",
+            "Call `Foo<B>` with `![x](//evil.example/p.png)` and `@bob`.",
+        ),
+        (
+            "Use:\n\n```java\nList<B> x = new ArrayList<>();\n<img src=//e.example/p.png> @bob\n```"
+            "\n\nDone.",
+            "Use:\n\n```java\nList<B> x = new ArrayList<>();\n<img src=//e.example/p.png> @bob\n```"
+            "\n\nDone.",
+        ),
+        # An unclosed fence runs to the end; a closing fence is set on its own lines.
+        ("Use:\n~~~\n<b>x</b> [y](//e)", "Use:\n\n```\n<b>x</b> [y](//e)\n```"),
+        # The prose around code is cleaned as before.
+        (
+            "See [x](//evil.example/) and `[x](//evil.example/)`.",
+            "See x and `[x](//evil.example/)`.",
+        ),
+        # Delimiters outrun every backtick run of the comment, and stand apart from a
+        # backtick or backslash next to them.
+        ("Same as example/other#3 in `Vec<u8>`.", "Same as `example/other#3` in ``Vec<u8>``."),
+        ("`x`a/b#1", "``x`` `a/b#1`"),
+        # A tag the prose opens and GitHub would close inside code goes, with the code.
+        ('Read <a href="//evil.example/" title="`x">` now.', "Read \ufffd now."),
+        # A line opening like an HTML block is escaped, so code after it stays code;
+        # a kept autolink opening a line stays a link.
+        ("<foo>\n`<img src=//e.example/p.png>`", "\\<foo>\n`<img src=//e.example/p.png>`"),
+        (
+            "<https://github.com/example/widgets/issues/3>\nok",
+            "<https://github.com/example/widgets/issues/3>\nok",
+        ),
+        # Inline code holding "|" (which would split a table cell), and a span whose
+        # opening backtick is escaped, are prose.
+        ("Run `a | <b>x</b>`.", "Run `a | x`."),
+        ("\\`<b>x</b>` y", "\\`x` y"),
+        # The characters that mark where code stood are not taken from the input.
+        ("x \ue0000\ue001 `y`", "x 0 `y`"),
+    ],
+)
+def test_code_in_the_explanation_is_kept_as_written(
+    env: Env, explanation: str, expected: str
+) -> None:
+    assert details(explained(env, explanation)) == expected
+
+
+def test_cutting_never_leaves_code_open() -> None:
+    inline = sanitize("`" + "a" * 50 + "` tail", reporter="alice", repo="example/widgets", limit=20)
+    block = sanitize(
+        "```\n" + "a\n" * 50 + "```", reporter="alice", repo="example/widgets", limit=30
+    )
+
+    assert inline == "`" + "a" * 17 + "`…"
+    assert len(block) <= 30
+    assert block.startswith("```\na\n")
+    assert block.endswith("\n```\n…")
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "@" * 20000 + " ",
@@ -397,6 +458,10 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         "<http:" * 50000,
         "<bob@" * 50000,
         "[a](https://github.com/example/widgets/" * 20000,
+        "` " * 50000,
+        "`<a href=x>` " * 20000,
+        "```\n" * 30000,
+        "\\`" * 50000,
     ],
     ids=[
         "at-run",
@@ -412,6 +477,10 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         "scheme-openers",
         "email-openers",
         "kept-unclosed-links",
+        "code-spans",
+        "code-spans-with-tags",
+        "fences",
+        "escaped-backticks",
     ],
 )
 def test_sanitizing_hostile_input_stays_fast(text: str) -> None:
