@@ -81,40 +81,28 @@ kibitz profile validate --profiles-dir profiles
 
 ## 接入一个仓库
 
-接入分五步：收集事实、补全草稿、核对、Replay 冒烟、启用 Shadow mode。
+接入分五步：收集事实、补全草稿、核对、Replay 冒烟、启用 Shadow mode。全程不停服务：冒烟样本由服务在实时任务之间执行，GitHub 的投递照常送达。
 
-**在部署主机上接入**：服务的 `profiles_dir`（`/etc/kibitz/profiles`）归 root、组 `kibitz`，服务身份只能读，服务又会加载那里的每个 profile。所以第 1–4 步在一个只给 CLI 用的接入工作区里做，它有自己的配置、profile 目录和状态库；profile 冒烟通过之后，才由 root 装进 `profiles_dir`（第 5 步）。部署目录和秘密的权限都不用动。准备工作区（每次接入前重做一遍，让工作区里有服务当前的全部 profile）：
+**在部署主机上接入**：命令都在服务的配置上运行，用的是服务的状态库和运行锁。新 profile 在启用之前不装进服务的 `profiles_dir`（`/etc/kibitz/profiles`），服务不加载它，新仓库在启用之前也就不会被分诊。冒烟用一个候选目录：布局与 `profiles_dir` 相同（profile YAML 加 `images/<镜像名>/`），只交给 `kibitz replay run --candidate` 使用，见[架构](architecture.md#候选-profile-的-replay-任务)。草稿在归 `kibitz` 的草稿目录里写和改，每次改完由 root 装进候选目录（第 3 步）。准备这两个目录：
 
 ```bash
-S=/var/lib/kibitz/onboarding
-sudo install -d -o kibitz -g kibitz -m 0700 $S $S/profiles
-sudo cp -r /etc/kibitz/profiles/. $S/profiles/ && sudo chown -R kibitz:kibitz $S/profiles
-sudo -u kibitz sh -c "sed -e 's|^database = .*|database = \"$S/onboarding.db\"|' \
-  -e 's|^profiles_dir = .*|profiles_dir = \"$S/profiles\"|' /etc/kibitz/kibitz.toml > $S/kibitz.toml"
-sudo -u kibitz /opt/kibitzbot/current/.venv/bin/python - "$S" <<'EOF'
-import sys
-from pathlib import Path
-from kibitzbot.config import load_config
-s = Path(sys.argv[1])
-config = load_config(s / "kibitz.toml")
-for key, want in (("database", s / "onboarding.db"), ("profiles_dir", s / "profiles")):
-    if getattr(config, key) != want:
-        sys.exit(f"{s}/kibitz.toml: {key} is {getattr(config, key)}, not {want}")
-EOF
-K="sudo -u kibitz env KIBITZ_CONFIG=$S/kibitz.toml DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock \
+W=/var/lib/kibitz/onboarding   # 草稿目录：归 kibitz，用 sudo -u kibitz 编辑
+C=/etc/kibitz/candidate        # 候选目录：归 root，组 kibitz
+sudo install -d -o kibitz -g kibitz -m 0700 $W
+sudo install -d -o root -g kibitz -m 0750 $C
+K="sudo -u kibitz env KIBITZ_CONFIG=/etc/kibitz/kibitz.toml DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock \
   DOCKER_CONFIG=/var/lib/kibitz/docker /opt/kibitzbot/current/.venv/bin/kibitz"
 ```
 
-- 工作区的配置只换了 `database` 和 `profiles_dir`，App 凭据、运行环境和 clone 池与服务相同。工作区里的文件归 `kibitz`，用 `sudo -u kibitz` 编辑。
-- `sed` 只改写行首的 `database = ` 和 `profiles_dir = `。服务的配置换了别的合法写法（缩进、带引号的键等）时改写不到，工作区就会沿用服务的状态库和 profile 目录，冒烟会写进服务的库。所以生成之后用 kibitzbot 自己读配置的代码核对这两项：不是工作区的值时命令报错、以非零状态退出，这时不要继续，手工改好 `$S/kibitz.toml` 再执行一次核对命令。
-- 状态库是单独的一份。GitHub 的投递只进服务的状态库；工作区里的 `replay run` 跑队列时会先处理库里已收到、还没路由的事件，再按 live 优先跑任务，但它看到的是工作区的库，所以新仓库在冒烟完成之前不会被分诊、不会出 Draft。冒烟结果也只在这份库里，不计入服务那边升档门槛的样本数。
-- 工作区的 profile 目录先复制服务现有的 profile：运行环境按配置的 profile 目录判断哪些 Exec 镜像还在用，定期删掉其余的；只放新 profile 会把其他项目的镜像删掉。
-- 运行锁跟着状态库走，工作区和服务不是同一把锁，`replay run` 不会因为服务在跑而停下。所以第 4 步跑冒烟时要停服务，保证同一时间只有一次运行。第 1–3 步不运行 agent，服务照常运行。
+- 候选目录是信任边界（[ADR 0005](adr/0005-project-profiles-live-in-kibitzbot.md)）：服务按它构建并运行 Exec 镜像。目录本身、到 profile 文件为止的每一级目录和 profile 文件，以及 `images/`、profile 用到的镜像定义目录和其中的全部文件，都要归 root、组和其他人没有写权限、不是符号链接，否则 `replay run --candidate` 拒绝排队并指出是哪个路径。服务（组 `kibitz`）要能读到它们。
+- 冒烟任务写进服务的队列：实时任务优先，一次只跑一个，正在跑的任务不会被打断。服务没在运行时，`replay run` 自己跑队列。
+- 冒烟结果在 `replay report` 里按候选单独列出，不计入[升档门槛](operations.md#升档门槛)。
+- 候选任务没跑完时，它们用到的候选镜像在每日清理中保留。
 
 ### 1. 收集事实：`kibitz profile draft`
 
 ```bash
-$K profile draft <owner/name>                            # 部署主机：写进接入工作区
+$K profile draft <owner/name> --profiles-dir $W           # 部署主机：写进草稿目录
 kibitz profile draft <owner/name> --profiles-dir <目录>  # 本机：写进指定的目录
 ```
 
@@ -128,7 +116,7 @@ kibitz profile draft <owner/name> --profiles-dir <目录>  # 本机：写进指�
 
 读取方式：需要配置文件（App 凭据）。kibitzbot App 安装在这个仓库上时用该安装的 token；没有安装时，用配置里 `[github] public_read_installation` 指定的现有安装的 token 只读公开数据（见[运维](operations.md#没有安装-app-的公开仓库)）。两者都不满足时命令报错退出，不改用不带凭据的访问。没有安装 App 的私有仓库读不到。
 
-它在 profile 目录（默认是配置里的 `profiles_dir`，没有配置文件时是 `./profiles`）写出三个文件：
+它在 profile 目录（默认是配置里的 `profiles_dir`，没有配置文件时是 `./profiles`）写出下面三个文件。部署主机上要加 `--profiles-dir $W`，因为配置里的 `profiles_dir` 是服务加载的目录：
 
 | 文件 | 内容 |
 |---|---|
@@ -169,8 +157,33 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 
 ### 3. 核对
 
+每次改完草稿，由 root 把它装进候选目录。草稿目录归 `kibitz`、权限 0700，所以路径都写在 `sudo sh -c` 里面，由 root 去读，不靠调用者的 shell 展开。先装 profile：
+
 ```bash
-$K profile validate
+sudo sh -c 'set -e
+W=/var/lib/kibitz/onboarding C=/etc/kibitz/candidate
+install -d -o root -g kibitz -m 0750 "$C/<owner>"
+install -o root -g kibitz -m 0640 "$W/<owner>/<name>.yaml" "$C/<owner>/"'
+```
+
+profile 有自己的镜像目录时，再把候选目录里的整个镜像目录换成草稿里的这一份：
+
+```bash
+sudo sh -c 'set -e
+W=/var/lib/kibitz/onboarding C=/etc/kibitz/candidate I=<镜像名>
+install -d -o root -g kibitz -m 0750 "$C/images"
+rm -rf "$C/images/$I"
+cp -rT --preserve=mode "$W/images/$I" "$C/images/$I"
+chown -R root:kibitz "$C/images/$I"
+chmod -R go-w,g+rX "$C/images/$I"'
+```
+
+服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录。Docker 的 `COPY` 会把构建上下文里的权限位带进镜像，复制进去的文件归 root；Exec 镜像按约定以 uid 10001 运行，Dockerfile 在 `USER 10001` 之后执行的脚本要靠 other 的执行位。所以复制时保留草稿的权限位，只去掉组和其他人的写权限、让组 `kibitz` 能读，不统一改成 0640/0750。第 5 步部署时原样保留这些权限位，冒烟构建和部署后构建用的输入就一致。
+
+然后核对：
+
+```bash
+$K profile validate --profiles-dir $C
 ```
 
 全部 `ok` 才能继续。项目有自己的 Exec 镜像时，在本机构建一次，确认 `Dockerfile` 能构建成功：
@@ -181,68 +194,100 @@ docker build profiles/images/<镜像名>
 
 ### 4. Replay 冒烟
 
-启用 Shadow mode 之前，用这个 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay。Replay 在指定的历史提交上重跑分诊，在标签空间里比较 bot 按 `label_map` 会打的标签和 issue 实际带的标签，并对照 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像，重新核对，再用 `--again` 把全部样本重跑一遍（见下）。
+启用 Shadow mode 之前，用候选 profile 对仓库里**至少 5 个已关闭的 issue** 跑 Replay。Replay 在指定的历史提交上重跑分诊，在标签空间里比较 bot 按 `label_map` 会打的标签和 issue 实际带的标签，并对照 issue 的实际结局打分，不写入目标仓库，也不产生 Draft。冒烟没通过时，回到第 2 步调整 profile 或镜像，按第 3 步装进候选目录、核对，再执行同样的 `replay run`（见下）。
 
 ```bash
-sudo -u kibitz chmod -R go-w $S/profiles/images/<镜像名>  # profile 有自己的镜像目录时
-$K index sync <owner/name>              # 第一次是回填：把仓库的历史 issue 收进工作区的索引
-sudo systemctl stop kibitz.service      # 跑冒烟时停服务
-$K replay run <owner/name> <number> <number> <number> <number> <number>
+$K index sync <owner/name>    # 第一次是回填：把仓库的历史 issue 收进服务的索引
+$K replay run <owner/name> <number> <number> <number> <number> <number> --candidate $C
 $K replay report <owner/name>
 ```
 
-冒烟通过后，**服务保持停着**，直接做第 5 步：先把 profile 装进服务的 `profiles_dir`，再启动服务。
-
-- 第 5 步部署的镜像目录没有组和其他人的写权限，所以冒烟之前先在工作区同样去掉，冒烟构建和部署后构建用的输入才一致。这一步要在第一次冒烟之前做：镜像标签只按文件内容计算，权限变了不会重新构建。已经用带写权限的输入构建过时（第 5 步的核对会因此报错），去掉写权限后还要删掉这个镜像再重跑冒烟：`docker image ls kibitz-<镜像名>` 列出它的标签，`docker image rm kibitz-<镜像名>:<标签>` 删掉（两条都以 `sudo -u kibitz env DOCKER_HOST=unix:///srv/kibitz-run/run/docker.sock` 开头执行；`kibitz` 是 `[runner] prefix` 的默认值，配置了别的前缀时换成它）。
-- Replay 只从本地 issue 索引选样本，索引里没有的 issue 列为排除（`not in the issue index`），所以先同步索引。索引的保留和对账见[运维](operations.md#issue-索引)。
-- **通过的标准**：报告第二行的 `<n> evaluated on both versions` 至少为 5。一个样本算进去，要求它修复前、修复后两个版本在当前选定的提交上最新的结果都成功；当前版本失败、还在排队（例如被 Quota reserve 挡住）或者还没有结果的样本都不算。
+- `index sync` 在服务的配置上执行。Replay 只从本地 issue 索引选样本，索引里没有的 issue 列为排除（`not in the issue index`），所以先同步。服务只为已加载 profile 的仓库对账索引，新仓库在启用之前要手动同步，启用之后由服务接着对账。索引的保留和对账见[运维](operations.md#issue-索引)。
+- `replay run` 先打印候选 profile 的路径和 SHA-256 摘要，以及镜像定义的内容摘要（profile 直接写镜像名时是 `used as is`），摘要都取前 12 位；排好任务后提示 `queued; the running serve will execute the jobs`：任务由服务执行，命令随即结束。
+- **通过的标准**：`replay report` 里这个候选的一节，标题为 `Replay report: <owner/name> (candidate profile sha256 <profile 摘要>, Exec image definition sha256 <镜像定义摘要>; not counted toward the stage gate)`（直接写镜像名时是 `Exec image used as is`），两个摘要都与 `replay run` 打印的相同。只改镜像定义时 profile 摘要不变，之前的候选一节还在，要靠镜像定义摘要分辨。这一节第二行的 `<n> evaluated on both versions` 至少为 5。一个样本算进去，要求它修复前、修复后两个版本在当前选定的提交上最新的结果都成功；当前版本失败、还在排队（例如在等实时任务或被 Quota reserve 挡住）或者还没有结果的样本都不算。
 - 有版本失败时，再执行一次同样的 `replay run`：失败的版本会重新入队，已经成功的不重跑。重跑成功后这个样本就算进去，明细里仍列出早先失败的那次，只作参考，不影响是否通过。命令的细节见[开发与测试](development.md#replay)。
-- 回到第 2 步调整过 profile 或镜像之后，各版本的最新结果还是旧配置下跑出来的。不加 `--again` 时，最新结果成功的版本不会重跑，旧结果照样计入，可能凑满 5 个。所以调整之后在同样的命令末尾加 `--again`，把全部样本重跑一遍：`$K replay run <owner/name> <number> … --again`。通过的标准只看这次重跑之后的结果；重跑中有版本失败时，再执行一次不带 `--again` 的同样命令，失败的版本会重新入队。
-- 冒烟没跑完或没通过时，也可以先 `sudo systemctl start kibitz.service`，下次再停服务接着跑，但有代价。服务启动后马上处理库里已收到、还没路由的投递，这时新 profile 还不在服务的 `profiles_dir` 里，这个仓库的投递都记为 `ignored: no profile`，算已处理，以后启用、重投都不会再处理它们（同一个投递只处理一次）。启用后，这些 issue 里需要分诊的要用 `kibitz retry <owner/name>#<n>` 补。冒烟期间先停服务，就是为了不在这时启动它。
-
-**停机期间的投递**：服务停着时，GitHub 发来的投递都会失败（主机的 openresty 连不上服务，返回 502），GitHub 不会自动重投，这段时间新开的 issue 和新评论都不会被分诊。冒烟占用的就是这段停机时间，所以挑接入的各仓库都不太活跃的时段做。冒烟结束、服务重新启动之后，到 App 设置页的 Advanced → Recent Deliveries 里，把停机期间失败的投递逐个 Redeliver；也可以用 `kibitz webhook deliveries` 列出状态码不是 202 的投递，再对每个运行 `kibitz webhook redeliver <编号>`。重投的投递沿用原来的 `X-GitHub-Delivery`。kibitzbot 收到投递、验签通过后，先按这个值把投递存进状态库（这个值是主键，存过的投递不会被删），存过的再到达时直接返回 200 `duplicate delivery`，不会再处理一次；所以多点了一次 Redeliver，或者重投了一个其实已经收到的投递，都不会造成重复分诊。
+- 回到第 2 步调整过 profile 或镜像定义之后，候选的内容摘要变了，就是一个新的候选：同样的 `replay run` 按新内容把全部样本重新排队，不需要 `--again`；报告为它另列一节，通过的标准只看这一节。还排着的旧候选任务照样执行，其中镜像定义的内容已经变了的，以对应的原因失败。
+- `--again` 只在候选内容没变、又要重跑全部样本时用（例如服务升级了阶段提示词或 agy）。这时报告在新排的任务跑完之前，仍按上一次的结果计分。`replay run` 为每个样本打印它排进队列的任务编号（`queued jobs <编号>, <编号>`）；等这些任务在报告这一节的明细里都有了结果（不再显示 `queued` 或 `running`），再执行一次 `replay report`，按上面的标准判断。
+- 冒烟期间新仓库不会被分诊。App 已经安装在这个仓库上时，GitHub 照常投递，服务处理这个仓库的投递时都记为 `ignored: no profile`，算已处理，以后启用、重投都不会再处理它们（同一个投递只处理一次）。这段时间新开、需要分诊的 issue，启用后用 `kibitz retry` 补（第 5 步）。
 
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
-2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 装进服务的 `profiles_dir`，然后启动服务（profile 在服务启动时加载）。权限与已有的一致：profile 文件和它所在的目录归 root、组 `kibitz`，文件 0640、目录 0750；镜像定义归 root、组 `kibitz`，权限位与冒烟时工作区里的相同，组和其他人都没有写权限（见下）。工作区归 `kibitz`、权限 0700，所以路径都写在 `sudo sh -c` 里面，由 root 去读，不靠调用者的 shell 展开。先装 profile：
+2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 从候选目录装进服务的 `profiles_dir`，然后重启服务（profile 在服务启动时加载）。权限与已有的一致：profile 文件和它所在的目录归 root、组 `kibitz`，文件 0640、目录 0750；镜像定义归 root、组 `kibitz`，权限位与候选目录里的相同（第 3 步）。先装 profile：
 
    ```bash
    sudo sh -c 'set -e
-   S=/var/lib/kibitz/onboarding/profiles D=/etc/kibitz/profiles
+   C=/etc/kibitz/candidate D=/etc/kibitz/profiles
    install -d -o root -g kibitz -m 0750 "$D/<owner>"
-   install -o root -g kibitz -m 0640 "$S/<owner>/<name>.yaml" "$D/<owner>/"'
+   install -o root -g kibitz -m 0640 "$C/<owner>/<name>.yaml" "$D/<owner>/"'
    ```
 
-   profile 有自己的镜像目录时，再把整个目录原样复制过去。服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录。Docker 的 `COPY` 会把构建上下文里的权限位带进镜像，复制进去的文件归 root；Exec 镜像按约定以 uid 10001 运行，Dockerfile 在 `USER 10001` 之后执行的脚本要靠 other 的执行位。所以复制时保留工作区的权限位（第 4 步已经去掉了组和其他人的写权限），只把属主改成 root、组 `kibitz`，不统一改成 0640/0750。外层的 `profiles_dir` 是 root:kibitz 0750，其他用户进不来，镜像目录里留着读和执行位不会因此暴露。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
+   profile 有自己的镜像目录时，再把整个目录原样复制过去，保留权限位。外层的 `profiles_dir` 是 root:kibitz 0750，其他用户进不来，镜像目录里留着读和执行位不会因此暴露。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
 
    ```bash
    sudo sh -c 'set -e
-   S=/var/lib/kibitz/onboarding/profiles D=/etc/kibitz/profiles I=<镜像名>
+   C=/etc/kibitz/candidate D=/etc/kibitz/profiles I=<镜像名>
    [ -d "$D/images" ] || install -d -o root -g kibitz -m 0750 "$D/images"
    test ! -e "$D/images/$I" || { echo "$D/images/$I already exists" >&2; exit 1; }
-   [ -z "$(find "$S/images/$I" -perm /022 -print)" ] \
-     || { echo "$S/images/$I is group or other writable: chmod -R go-w it and run the smoke test again" >&2; exit 1; }
-   cp -rT --preserve=mode "$S/images/$I" "$D/images/$I"
+   [ -z "$(find "$C/images/$I" -perm /022 -print)" ] \
+     || { echo "$C/images/$I is group or other writable" >&2; exit 1; }
+   cp -rT --preserve=mode "$C/images/$I" "$D/images/$I"
    chown -R root:kibitz "$D/images/$I"
-   diff -r "$S/images/$I" "$D/images/$I"
+   diff -r "$C/images/$I" "$D/images/$I"
    modes() { find "$1" -printf "%P %M\n" | sort; }
-   [ "$(modes "$S/images/$I")" = "$(modes "$D/images/$I")" ] \
+   [ "$(modes "$C/images/$I")" = "$(modes "$D/images/$I")" ] \
      || { echo "permissions differ" >&2; exit 1; }
    [ -z "$(find "$D/images/$I" \( ! -perm -040 -o -type d ! -perm -010 \) -print)" ] \
      || { echo "group kibitz cannot read everything" >&2; exit 1; }'
    ```
 
-   命令正常结束、没有输出，说明部署目录和冒烟时工作区的构建输入一致：工作区的镜像目录里还有组或其他人可写的文件或目录时，命令在复制之前报错退出，因为冒烟用的输入和部署后的不一样，这时按第 4 步去掉写权限、重跑冒烟后再部署；`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限，有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位。最后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录；工作区里有只给属主的文件时，先在工作区放开组的读权限再部署。然后启动服务（服务已经在运行时，改用 `restart`）：
+   命令正常结束、没有输出，说明部署目录和冒烟时候选目录的构建输入一致，部署的镜像目录也没有组和其他人的写权限：`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限，有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位；最后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录。然后重启服务：
 
    ```bash
-   sudo systemctl start kibitz.service
+   sudo systemctl restart kibitz.service
    ```
 
-   事实报告（`.facts.md`）不用装。冒烟期间服务一直停着的话，停服务前已经收下、还没路由的这个仓库的投递，在这次启动时按已启用的 profile 处理一次，不需要 `retry`。冒烟没完成时启动过服务、或者启用之前服务已经处理过的这个仓库的投递，都记为 `ignored: no profile`，重投也不会再处理（同一个投递只处理一次）；这些 issue 里需要分诊的，用 `kibitz retry <owner/name>#<n>` 排一次。
+   事实报告（`.facts.md`）不用装。重启时正在跑的任务被打断，服务启动后把它重新排进队列。服务在启用之前处理过的这个仓库的投递都记为 `ignored: no profile`，重投也不会再处理；重启时已经收到、还没处理的投递（例如服务正忙着跑任务时到达的），启动后按已启用的 profile 处理。所以重启之后，先等 `kibitz status` 的 `deliveries not yet routed` 变成 0：这时重启前收到的投递都已处理，按已启用的 profile 排了分诊的 issue 都出现在 issue 列表里。之后需要分诊、却没有列出的 issue，用 `kibitz retry <owner/name>#<n>` 排一次。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
 
+冒烟结果不计入升档门槛。要让这个项目计入门槛，启用之后用不带 `--candidate` 的 `replay run`，以已部署的 profile 跑样本。候选目录里这个项目的文件，等它的候选任务都跑完之后可以删掉。
+
 此后这个仓库的分诊结果都以 Draft 的形式发到 shadow 仓库，由运营者评审，见[运维](operations.md#shadow-mode)。调到 `publish` 之前要先达到[升档门槛](operations.md#升档门槛)，是否以及何时调整由运营者决定。
+
+## 试跑已接入项目的 profile 改动
+
+改已接入项目的 profile 之前（例如调整标签映射或 Exec 镜像），可以先用候选目录对几个样本跑 Replay，不部署、不重启，服务照常运行。草稿目录、候选目录和 `$K` 与[接入](#接入一个仓库)时相同：
+
+1. 把服务现有的 profile 复制进草稿目录：
+
+   ```bash
+   sudo sh -c 'set -e
+   W=/var/lib/kibitz/onboarding D=/etc/kibitz/profiles
+   install -d -o kibitz -g kibitz -m 0700 "$W/<owner>"
+   install -o kibitz -g kibitz -m 0600 "$D/<owner>/<name>.yaml" "$W/<owner>/"'
+   ```
+
+   profile 用自己的镜像目录时，即使镜像不改也要把镜像目录一起复制：候选目录里没有 `images/<镜像名>/` 时，`exec_image` 会被当作镜像引用直接使用。
+
+   ```bash
+   sudo sh -c 'set -e
+   W=/var/lib/kibitz/onboarding D=/etc/kibitz/profiles I=<镜像名>
+   install -d -o kibitz -g kibitz -m 0700 "$W/images"
+   rm -rf "$W/images/$I"
+   cp -rT --preserve=mode "$D/images/$I" "$W/images/$I"
+   chown -R kibitz:kibitz "$W/images/$I"'
+   ```
+
+2. 在草稿里改，按第 3 步装进候选目录并核对。
+3. 跑样本、看报告：
+
+   ```bash
+   $K replay run <owner/name> <number> … --candidate $C
+   $K replay report <owner/name>
+   ```
+
+   报告先列已部署 profile 的一节，再按候选各列一节，可以逐项对比。候选结果不计入升档门槛，也不会顶替已部署 profile 在同一 issue、同一提交上的结果。
+4. 满意后把改动合入 kibitzbot 仓库，按第 5 步的命令装进 `profiles_dir` 并重启服务；更新已有的镜像目录时，先把旧目录移出 `profiles_dir`。已部署 profile 已有的 Replay 结果是改动之前跑出来的，要让升档门槛反映改动，用 `replay run … --again` 重跑这些样本。
 
 ## 已接入的仓库
 

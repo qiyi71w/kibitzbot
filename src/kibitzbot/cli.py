@@ -551,21 +551,29 @@ def _replay_run(args: argparse.Namespace) -> int:
 
 
 def _replay_report(args: argparse.Namespace) -> int:
-    from kibitzbot.replay.report import render, score_project
+    from kibitzbot.replay.report import render, score_candidate, score_project
 
     config = _config(args)
     store = Store(config.database)
     profiles = load_profiles(config.profiles_dir).profiles
-    repos = sorted({s.repo for s in store.replay_samples(args.repo)}, key=str.casefold)
+    # Samples keep their profile's spelling of the repository, so a candidate's may differ
+    # from the deployed profile's; both belong under the one repository.
+    deployed = {s.repo.casefold(): s.repo for s in store.replay_samples(args.repo)}
+    candidates = store.replay_candidates(args.repo)
+    repos = sorted(deployed.keys() | {repo.casefold() for repo, _ in candidates})
     if not repos:
         print("no Replay samples" + (f" for {args.repo}" if args.repo else ""))
         return 0
-    for repo in repos:
-        profile = profiles.get(repo.casefold())
-        if profile is None:
-            print(f"{repo}: no profile, cannot score")
-            continue
-        print("\n".join(render(score_project(store, repo, profile), profile, store)))
+    for key in repos:
+        if key in deployed:
+            profile = profiles.get(key)
+            if profile is None:
+                print(f"{deployed[key]}: no profile, cannot score the deployed profile's samples")
+            else:
+                print("\n".join(render(score_project(store, deployed[key], profile), store)))
+        for repo, candidate in candidates:
+            if repo.casefold() == key:
+                print("\n".join(render(score_candidate(store, repo, candidate), store)))
     return 0
 
 
@@ -584,6 +592,7 @@ def _status(args: argparse.Namespace) -> int:
         for job in jobs:
             note = f" - {job.result}" if job.result else ""
             print(f"  job {job.id} {job.lane.value} {job.kind.value} {job.repo}#{job.number}{note}")
+    print(f"deliveries not yet routed: {store.pending_event_count()}")
     issues = store.issues()
     print(f"issues: {len(issues)}")
     for issue in issues:

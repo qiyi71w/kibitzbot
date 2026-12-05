@@ -96,7 +96,7 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | 命令 | 作用 |
 |---|---|
 | `kibitz serve` | 启动 webhook 服务（`127.0.0.1:<port>`，入口 `POST /webhook/github`）和运行队列 |
-| `kibitz status` | 已加载和被拒绝的 profile 及各项目的实际写入阶段、运行中和排队的任务、各 issue 的状态和失败原因；当场读一次额度，显示两个额度池、队列是否暂停、各类运行的预留线和能否开跑，以及心跳现在会报 up 还是 down |
+| `kibitz status` | 已加载和被拒绝的 profile 及各项目的实际写入阶段、运行中和排队的任务、已收到还没路由的投递数（`deliveries not yet routed`）、各 issue 的状态和失败原因；当场读一次额度，显示两个额度池、队列是否暂停、各类运行的预留线和能否开跑，以及心跳现在会报 up 还是 down |
 | `kibitz drafts` | 每个 Draft 对应的原 issue、shadow 仓库里的编号、帖子数和最近一次评审结论 |
 | `kibitz retry <owner/name>#<n>` | 为一个 issue 排一次分诊，不经过触发策略 |
 | `kibitz project stage <owner/name> <stage>` | 设置项目写入阶段的运行时覆盖（急停开关），见[写入阶段](#写入阶段) |
@@ -106,7 +106,7 @@ kibitzbot 对 GitHub 的所有读取（服务核对标签和读 issue、issue �
 | `kibitz index search <owner/name> <query>` | 按 `search_issues` 工具的方式搜索索引 |
 | `kibitz index show <owner/name>#<n> [--page <k>]` | 按 `fetch_issue_thread` 工具的方式输出一个条目的一页 |
 | `kibitz replay run <owner/name> <number> [<number> ...] [--again] [--candidate <目录>]` | 对已关闭、有修复 PR 的 issue 选样本，排入修复前、修复后两个 Replay 任务并运行队列，见[开发与测试](development.md#replay)；服务持有运行锁时只排队，由服务执行。`--candidate` 改用目录里还没部署的候选 profile，见[架构](architecture.md#候选-profile-的-replay-任务) |
-| `kibitz replay report [<owner/name>]` | 各项目的 Replay 指标和每次运行的明细，用于[升档门槛](#升档门槛) |
+| `kibitz replay report [<owner/name>]` | 各项目的 Replay 指标和每次运行的明细：已部署 profile 的一节用于[升档门槛](#升档门槛)；候选 profile 的结果按快照各列一节，不计入门槛 |
 | `kibitz credentials install (--from-volume <卷> \| --files <token> <scope>)` | 把 agy 登录复制进凭据存储，见 [agy 凭据](#agy-凭据) |
 | `kibitz credentials status` | 凭据存储里有没有登录及其指纹 |
 | `kibitz webhook set-url <https URL>` | 把 App 的 webhook 指向这个地址，secret 取自 `[github] webhook_secret_file`（不显示），格式为 JSON，校验 TLS |
@@ -158,14 +158,14 @@ bot 对目标仓库的写操作分两级开放：
 
 ### 升档门槛
 
-升档看 bot 整体的判断质量，不按项目分别计算：单个项目的样本往往太少，算出的比率波动大。把所有项目的 Replay 结果合在一起（看不带参数的 `kibitz replay report`，它列出每个项目），满足下面四项后，运营者可以把任何已接入项目的 profile `write_stage` 调到 `publish`：
+升档看 bot 整体的判断质量，不按项目分别计算：单个项目的样本往往太少，算出的比率波动大。把所有项目的 Replay 结果合在一起（看不带参数的 `kibitz replay report`，它列出每个项目；每个项目只看标题带 `(deployed profile)` 的一节），满足下面四项后，运营者可以把任何已接入项目的 profile `write_stage` 调到 `publish`：
 
 - 各项目 `<n> evaluated on both versions` 之和至少 40。`<n>` 在报告第二行 `samples: <a> selected, <b> runnable, <c> excluded; <n> evaluated on both versions`，是修复前、修复后两个版本都已跑完且都没有失败的样本数；
 - 各项目 Classification 一致率（`Classification agreement (pre-fix only)`）的分子之和除以分母之和 ≥ 80%（报告的比率写成 `命中/分母 (百分比)`）；
 - 各项目修复后“已修复”识别率（`post-fix "fixed" recognition`）的分子之和除以分母之和 ≥ 70%；
 - 各项目修复前的重复误判（`pre-fix duplicate misjudgments`）都是 0。
 
-门槛只算当前部署的版本跑出的结果：改了阶段提示词、Harness 设置或 agy 版本之后，用 `replay run … --again` 重跑再计算。参与计算的项目可以是只做 Replay、不启用 live 分诊的仓库（App 没有安装在上面，Replay 只读取公开内容）。
+门槛只算当前部署的版本跑出的结果：改了阶段提示词、Harness 设置或 agy 版本之后，用 `replay run … --again` 重跑再计算。参与计算的项目可以是只做 Replay、不启用 live 分诊的仓库（App 没有安装在上面，Replay 只读取公开内容）。候选 profile（`replay run --candidate`）跑出的结果不计入：报告把它们按快照单独列出，标题带 `not counted toward the stage gate`；同一 issue、同一提交上较新的候选结果也不会顶替已部署 profile 的结果。
 
 - 各项的计分口径见[开发与测试](development.md#运行与报告)：一致率不计没有可映射标签的 issue，阶段失败的运行不打分，比率后面的分母就是实际计入的运行数。`reproduction confirmed` 只作参考，不是门槛。
 - Replay 的运行不开放 `search_web`，live 运行开放，所以 Replay 的分数衡量的是不带搜索的配置；带搜索的 live 配置可以参考 Shadow mode 下 Draft 的评审结果，评审不是门槛。

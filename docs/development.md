@@ -99,7 +99,7 @@ runner = FakePhaseRunner(
 - **Kuma 接收端**（`kibitzbot.testing.kuma.serve_kuma`）在本机随机端口上模拟 Kuma 的 push 监控，`pushes` 记录每次心跳的 `status` 和 `msg`。`Env.start(alerter=KumaAlerter(KumaPush(kuma.url)))` 让暂停立即推送 down，`Orchestrator.beat(push)` 推送一次心跳。
 - **CLI 读额度**：`[quota] agy_command` 可以指向 Harness fake（`python -m kibitzbot.testing.fake_agy --recording tests/fixtures/agy/usage-json`），`kibitz status` 就回放录制的 `agy usage --json`。
 - **Replay**：`tests/test_replay.py` 用本地 git 历史（修复分支经 merge 提交合入，之后还有新提交、标签和分支）和直接写入 `IndexStore` 的 issue、PR 记录驱动 `Orchestrator.queue_replay` 与队列。大多数用例用工作流 fake runner；检查运行记录的用例用真实的 `ContainerPhaseRunner` 加 fake 后端，断言每次运行（含第二步重跑）的 worktree 都来自该任务的受限 clone、只看得到截断提交及其祖先。
-- **端到端场景**（`kibitzbot.testing.scenario.Scenario`，用例在 `tests/test_scenarios.py`）：在一个目录里搭好 `serve` 需要的全部东西，按 `kibitz.toml` 用 `build_orchestrator` 在进程内建出服务：fake GitHub（目标仓库和 shadow 仓库，以及一个已关闭的早先 issue）、签名投递、工作流 fake runner 的脚本、Harness fake 回放的 `agy usage --json`（`set_quota` 决定读数）、本地 git 远端；第一次 `start` 时从 fake GitHub 对账建好 issue 索引。不需要 Docker 和 agy 登录，进 CI。
+- **端到端场景**（`kibitzbot.testing.scenario.Scenario`，用例在 `tests/test_scenarios.py`）：在一个目录里搭好 `serve` 需要的全部东西，按 `kibitz.toml` 用 `build_orchestrator` 在进程内建出服务：fake GitHub（目标仓库和 shadow 仓库，以及一个已关闭的早先 issue）、签名投递、工作流 fake runner 的脚本、Harness fake 回放的 `agy usage --json`（`set_quota` 决定读数）、本地 git 远端；第一次 `start` 时从 fake GitHub 对账建好 issue 索引。`serving` 改为在单独的进程里运行真正的 `kibitz serve`：它持有运行锁，经 HTTP 接收签名投递、经本地 HTTP 访问 fake GitHub，期间 CLI 命令（`kibitzbot.cli.main`）在同一份配置上运行；`prepare_onboarding` 加一个服务没有 profile 的仓库（一个由合并的 PR 修复的已关闭 issue 及对应的 git 历史）和它的候选 profile 目录；`hold` 让 fake GitHub 暂缓回答某个请求，用来在服务正忙着某个任务时做别的操作。不需要 Docker 和 agy 登录，进 CI。
 
 ## 真实 Harness 测试
 
@@ -196,7 +196,7 @@ kibitz replay run <owner/name> <number> … --candidate <目录>  # 用目录里
 kibitz replay report [<owner/name>]                      # 指标与每次运行的明细
 ```
 
-`--candidate` 用一份还没部署的 profile 排任务，样本、任务和结果按候选的身份（profile 和镜像定义的内容摘要）与已部署 profile 的分开，下面“是否重跑”的规则在各自的身份内适用；目录要求和执行方式见[架构](architecture.md#候选-profile-的-replay-任务)。
+`--candidate` 用一份还没部署的 profile 排任务，样本、任务和结果按候选的身份（profile 和镜像定义的内容摘要）与已部署 profile 的分开，下面“是否重跑”的规则在各自的身份内适用；目录要求和执行方式见[架构](architecture.md#候选-profile-的-replay-任务)。`replay report` 先列已部署 profile 的一节（标题带 `(deployed profile)`），再按候选各列一节，标题写明候选的 profile 摘要和镜像定义摘要（前 12 位），并注明 `not counted toward the stage gate`；候选的一节用它自己的快照计分，下面的指标和样本数都只算它自己的结果。仓库还没有已部署 profile 时只列候选的各节。
 
 `replay run` 为每个 issue 定位修复 PR：先找关闭这个 issue 的 PR（timeline 的 `closed` 事件来自该 PR），再找合并提交等于关闭提交（`closed` 事件的 `commit_id`）的 PR，最后找在侧栏关联的 PR；只被提及（cross-reference）的 PR 不算修复，同一层有多个候选时样本被排除。每个样本入队两个任务（`replay_pre_fix`、`replay_post_fix`）。是否重跑看每个版本在当前提交上的最新结果，也就是报告计分用的那一条：最新结果成功的版本不再重跑，加 `--again` 才会重跑；最新结果是失败（`failed: …`）的版本不加 `--again` 也会重新入队，不论它是从未成功过，还是成功之后用 `--again` 重跑时失败了（这时报告也按这次失败计，样本不算两版本都已评估）。所以恢复失败的批次时直接再执行一次 `replay run` 即可，加 `--again` 会把最新结果成功的版本也重跑一遍。重新选样时修复 PR 变了（比如 issue 被 reopen 后由另一个 PR 修复），两个版本的提交也随之改变：之前在旧提交上的结果不沿用、不计分，只在明细里列出；还在排队的旧任务被作废（`superseded: …`），两个版本按新的提交重新入队。作废的任务从未运行，不算结果：之后又选回原来的修复时，这两个版本照样重新入队，跑完之前不计入两版本都已评估的样本数。任务在 Replay 车道里排队：每取一个 Replay 任务之前，先处理期间到达的 webhook，live 任务总是先跑，正在跑的阶段不会被打断。闸门挡住时，命令打印当时的额度读数和每个池的计算（剩余、预留线、c）。
 

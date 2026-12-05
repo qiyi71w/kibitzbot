@@ -518,6 +518,13 @@ class CandidateSnapshot:
         return f"{self.profile_digest}:{self.image_digest or '-'}"
 
 
+def candidate_digests(key: str) -> tuple[str, str | None]:
+    """The profile digest and the Exec image definition digest (``None`` for an image used
+    as is) that make up a ``CandidateSnapshot.key``."""
+    profile, _, image = key.partition(":")
+    return profile, None if image == "-" else image
+
+
 @dataclass(frozen=True, slots=True)
 class ReplayJobRow:
     """What a Replay job runs on and the conversation it has so far."""
@@ -656,6 +663,11 @@ class Store:
         """When the oldest stored, not yet handled delivery arrived."""
         rows = self._rows("SELECT MIN(received_at) AS at FROM events WHERE handled_at IS NULL")
         return _dt(rows[0]["at"]) if rows[0]["at"] else None
+
+    def pending_event_count(self) -> int:
+        """How many stored deliveries are not yet handled."""
+        rows = self._rows("SELECT COUNT(*) AS n FROM events WHERE handled_at IS NULL")
+        return int(rows[0]["n"])
 
     def finish_event(self, delivery_id: str, outcome: str, now: datetime) -> None:
         self._exec(
@@ -1517,6 +1529,17 @@ class Store:
                 (repo, candidate),
             )
         return [_sample(r) for r in rows]
+
+    def replay_candidates(self, repo: str | None = None) -> list[tuple[str, str]]:
+        """The candidate profiles with samples (of ``repo``): ``(repository, key)`` pairs by
+        repository, each repository's in the order they first selected a sample."""
+        rows = self._rows(
+            "SELECT repo, candidate FROM replay_samples"
+            " WHERE candidate != '' AND (? IS NULL OR repo = ?)"
+            " GROUP BY repo, candidate ORDER BY repo, MIN(selected_at), candidate",
+            (repo, repo),
+        )
+        return [(r["repo"], r["candidate"]) for r in rows]
 
     def enqueue_replay(
         self,

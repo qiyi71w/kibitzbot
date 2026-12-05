@@ -946,7 +946,7 @@ def test_reselecting_back_to_the_first_fix_replays_the_jobs_that_never_ran(
     # The superseded jobs never ran: nothing is scored or evaluated, they are only listed.
     project = score_project(env.store, TARGET, _profile())
     assert project.jobs == []
-    lines = render(project, _profile(), env.store)
+    lines = render(project, env.store)
     assert lines[1].endswith("; 0 evaluated on both versions")
     for job in first + second:
         assert any(f"job {job}: done - superseded" in line for line in lines)
@@ -1046,7 +1046,7 @@ def test_report_counts_the_samples_evaluated_on_both_versions(env: Env, history:
     env.step()
     service.queue_replay(TARGET, ENHANCEMENT)  # queued, not run yet
 
-    lines = render(score_project(env.store, TARGET, _profile()), _profile(), env.store)
+    lines = render(score_project(env.store, TARGET, _profile()), env.store)
 
     # Only #5 has a result on both versions; #8 failed one, #9 has run neither.
     assert lines[1] == (
@@ -1361,17 +1361,22 @@ def trusted(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _candidate_dir(
-    env: Env, *, hints: str = CANDIDATE_HINTS, dockerfile: str = "FROM python:3.12-slim\n"
+    env: Env,
+    *,
+    hints: str = CANDIDATE_HINTS,
+    dockerfile: str = "FROM python:3.12-slim\n",
+    repo: str = TARGET,
 ) -> Path:
-    """A candidate directory for ``TARGET``, laid out like ``profiles_dir`` and nothing in it
-    group or other writable. Unlike the deployed profile, it labels ``proposal`` as
-    ``enhancement`` and builds its Exec image from ``images/widgets/``."""
+    """A candidate directory for ``TARGET`` (spelled ``repo``), laid out like
+    ``profiles_dir`` and nothing in it group or other writable. Unlike the deployed profile,
+    it labels ``proposal`` as ``enhancement`` and builds its Exec image from
+    ``images/widgets/``."""
     root = env.tmp / "candidate"
     (root / "example").mkdir(parents=True, exist_ok=True)
     (root / "images" / "widgets").mkdir(parents=True, exist_ok=True)
     (root / "images" / "widgets" / "Dockerfile").write_text(dockerfile)
     (root / "example" / "widgets.yaml").write_text(
-        profile_yaml(TARGET, extra=f"build_hints: {hints!r}\n")
+        profile_yaml(repo, extra=f"build_hints: {hints!r}\n")
         .replace("proposal: null", "proposal: enhancement")
         .replace("exec_image: python:3.12-slim", "exec_image: widgets")
     )
@@ -1599,6 +1604,113 @@ def test_changing_the_candidate_profile_or_image_definition_queues_it_again_with
 
     assert rebuilt.snapshot.profile_digest == edited.snapshot.profile_digest
     assert len(service.queue_replay(TARGET, ISSUE, candidate=rebuilt)[1]) == 2
+
+
+def _report(env: Env, capsys: pytest.CaptureFixture[str]) -> dict[str, list[str]]:
+    """``kibitz replay report`` for ``TARGET``: each section's lines by its title, with any
+    lines before the first title under ``""``."""
+    with serve_http(env.github) as url:
+        config = write_config(env, url)
+        assert main(["--config", str(config), "replay", "report", TARGET]) == 0
+    lines: list[str] = []
+    sections = {"": lines}
+    for line in capsys.readouterr().out.splitlines():
+        if line.startswith("Replay report: "):
+            sections[line] = lines = []
+        else:
+            lines.append(line)
+    if not sections[""]:
+        del sections[""]
+    return sections
+
+
+def _candidate_title(root: Path, repo: str = TARGET) -> str:
+    profile = hashlib.sha256((root / "example" / "widgets.yaml").read_bytes()).hexdigest()
+    image = images.content_digest(root / "images" / "widgets")
+    return (
+        f"Replay report: {repo} (candidate profile sha256 {profile[:12]},"
+        f" Exec image definition sha256 {image[:12]}; not counted toward the stage gate)"
+    )
+
+
+@pytest.mark.usefixtures("trusted")
+@pytest.mark.parametrize(
+    "spelling", [TARGET, TARGET.upper()], ids=["same-spelling", "candidate-spells-it-otherwise"]
+)
+def test_report_scores_the_deployed_profile_without_the_newer_candidate_results(
+    env: Env, history: History, capsys: pytest.CaptureFixture[str], spelling: str
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    question = classification_verdict(primary=Primary.QUESTION, needs_reproduction=False)
+    runner = FakePhaseRunner(
+        [
+            # Deployed profile: bug agrees with the issue's label; post-fix names the fix.
+            (Phase.CLASSIFICATION, succeeded(NO_REPRO)),
+            (Phase.CLASSIFICATION, succeeded(replace(NO_REPRO, fixed_in=f"#{FIX_PR}"))),
+            # Candidate, later, on the same issue and commits: question disagrees, and the
+            # post-fix run names no fix.
+            (Phase.CLASSIFICATION, succeeded(question)),
+            (Phase.CLASSIFICATION, succeeded(question)),
+        ]
+    )
+    service = _start(env, runner)
+    _, deployed = service.queue_replay(TARGET, ISSUE)
+    env.step()
+    root = _candidate_dir(env, repo=spelling)
+    if spelling != TARGET:  # GitHub answers to either spelling; the local remote needs both
+        alias = env.remotes / spelling
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.symlink_to(history.origin)
+    _, tried = service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
+    env.step()
+    assert [env.store.replay_job(j).commit for j in tried] == [
+        env.store.replay_job(j).commit for j in deployed
+    ]
+
+    sections = _report(env, capsys)
+
+    assert list(sections) == [
+        f"Replay report: {TARGET} (deployed profile)",
+        _candidate_title(root, spelling),
+    ]
+    gate, candidate = sections.values()
+    assert "  samples: 1 selected, 1 runnable, 0 excluded; 1 evaluated on both versions" in gate
+    assert "  Classification agreement (pre-fix only): 1/1 (100.0%)" in gate
+    assert '  post-fix "fixed" recognition: 1/1 (100.0%)' in gate
+    assert not any(f"job {job}:" in line for line in gate for job in tried)
+    assert (
+        "  samples: 1 selected, 1 runnable, 0 excluded; 1 evaluated on both versions" in candidate
+    )
+    assert "  Classification agreement (pre-fix only): 0/1 (0.0%)" in candidate
+    assert '  post-fix "fixed" recognition: 0/1 (0.0%)' in candidate
+    assert [line for line in candidate if " job " in line] == [
+        f"    pre-fix  job {tried[0]}: classified: question",
+        f"    post-fix job {tried[1]}: classified: question",
+    ]
+
+
+@pytest.mark.usefixtures("trusted")
+def test_report_lists_a_candidate_for_a_repository_with_no_deployed_profile(
+    env: Env, history: History, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _standard_index(env, history)
+    _quota(env)
+    (env.profiles / "widgets.yaml").unlink()
+    runner = FakePhaseRunner([(Phase.CLASSIFICATION, succeeded(NO_REPRO))] * 2)
+    service = _start(env, runner)
+    root = _candidate_dir(env)
+    service.queue_replay(TARGET, ISSUE, candidate=service.load_candidate(root, TARGET))
+    env.step()
+
+    sections = _report(env, capsys)
+
+    assert list(sections) == [_candidate_title(root)]
+    [candidate] = sections.values()
+    assert (
+        "  samples: 1 selected, 1 runnable, 0 excluded; 1 evaluated on both versions" in candidate
+    )
+    assert "  Classification agreement (pre-fix only): 1/1 (100.0%)" in candidate
 
 
 def _change_definition(root: Path) -> str:

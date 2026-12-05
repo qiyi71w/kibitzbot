@@ -179,7 +179,7 @@ Reproduction 的结论只有经过执行证据核对才算数。Verdict 列出�
 - **排队**：任务写进服务的状态库。每个任务记下候选标记、profile 文件内容的快照和它的 SHA-256、候选目录的位置，以及所用镜像定义的内容摘要（profile 直接写镜像名时没有这一项）。命令照常尝试拿运行锁，服务持锁时只排队，并提示由服务执行。
 - **身份**：profile 摘要和镜像定义摘要一起构成候选的身份，Replay 的样本选择、任务和结果都按身份分开（`ReplaySample.candidate`、`CandidateSnapshot.key`）。候选与已部署 profile 互不复用、互不顶替，同一 issue、同一提交也是如此；候选重新选样或排除样本，不改变已部署 profile 的样本、排队任务和计分。同一身份内照旧是“失败的重试，成功的跳过，除非 `--again`”；改了 profile 或镜像定义就是新身份，再跑时直接排队。
 - **执行**：服务按原来的通道顺序取任务，live 先于 Replay，一次一个，正在跑的任务不会被打断；候选任务和其他 Replay 任务一样受 Quota reserve 约束。执行时用快照里的 profile，不查服务加载的 profile。Exec container 的镜像定义从候选目录的 `images/` 读取（`RunContext.exec_images`），首次运行和复现核查的重跑都是如此；直接写镜像名的 profile 照旧把它当作镜像引用。每个阶段开始前重新核对镜像定义：已删除、读不了、内容与记录的摘要不同，或者不再满足上面的所有权要求时，任务以对应的原因失败（`failed: <阶段>: candidate Exec image definition …`），不使用改动后的定义。构建镜像时，运行环境先把定义复制到一个私有的临时目录，副本的摘要与记录一致才从副本构建，所以核对之后才改动的定义也不会被构建；不一致时该阶段失败，任务同样以上面的原因结束。复现核查的重跑遇到这种情况也按阶段失败处理，不算核查不通过。
-- **计分**：`replay report` 和升档门槛只用已部署 profile 的样本和任务。
+- **计分**：升档门槛只用已部署 profile 的样本和结果。`replay report` 在已部署 profile 的一节之后，按候选（profile 摘要和镜像定义摘要）各列一节，用快照里的 profile 计分，给出候选自己的样本数和各项指标（`kibitzbot.replay.report.score_candidate`）；仓库还没有已部署 profile 时也照样列出。同一 issue、同一提交上较新的候选结果不会顶替已部署 profile 的结果。
 
 ## issue 索引
 

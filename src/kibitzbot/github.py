@@ -33,6 +33,8 @@ log = logging.getLogger(__name__)
 
 _TOKEN_MARGIN = timedelta(minutes=5)
 _PAGE = 100
+REQUEST_TIMEOUT = 30.0
+"""Seconds the client waits for one GitHub response before giving up on it."""
 _HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -136,7 +138,7 @@ class GitHubApp:
         self._installation_lookup = installation_lookup
         self._public_read_installation = public_read_installation
         self._http = httpx.Client(
-            base_url=api_url, transport=transport, timeout=30.0, headers=_HEADERS
+            base_url=api_url, transport=transport, timeout=REQUEST_TIMEOUT, headers=_HEADERS
         )
         self._tokens: dict[int, tuple[str, datetime]] = {}
         self._lock = threading.Lock()
