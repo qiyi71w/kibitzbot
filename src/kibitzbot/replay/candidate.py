@@ -78,13 +78,14 @@ def load_candidate(directory: Path, repo: str) -> Candidate:
         raise CandidateError(str(exc)) from None
     if profile.repo.casefold() != repo.casefold():
         raise CandidateError(f"{path}: changed while it was read (now for {profile.repo})")
+    definition = root / images.PROFILE_IMAGES_DIR / profile.exec_image
     try:
         image = images.exec_image(profile.exec_image, root)
     except OSError as exc:
-        raise CandidateError(f"{exc.filename}: {exc.strerror}") from None
+        # A read failing after open (EIO) names no file: point at the whole definition.
+        raise CandidateError(f"{exc.filename or definition}: {exc.strerror or exc}") from None
     except UnicodeDecodeError as exc:
-        where = root / images.PROFILE_IMAGES_DIR / profile.exec_image / images.EGRESS_FILE
-        raise CandidateError(f"{where}: cannot read: {exc}") from None
+        raise CandidateError(f"{definition / images.EGRESS_FILE}: cannot read: {exc}") from None
     if image.definition is not None:
         _check_definition(root, image.definition.context)
     snapshot = CandidateSnapshot(
