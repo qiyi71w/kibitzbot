@@ -142,7 +142,7 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 | `reproduction_platforms` | 问运营者 | 项目的 issue 通常需要在哪些平台上复现。事实报告里 CI runner 的操作系统可以参考，但 CI 跑在哪里不等于 issue 出现在哪里 |
 | Exec 镜像 | agent 补全，运营者审核出网 | 按构建清单和 CI 的 `setup-*` 步骤把工具链加进骨架；构建要下载依赖时写 `egress.txt`。`egress.txt` 决定沙箱能访问哪些主机，属于运营方的信任边界，新增主机要经运营者同意。项目没有可执行平台时，保留静态分析镜像即可 |
 | `build_hints` | agent | 从 CI 的 `run` 命令、仓库的 `AGENTS.md` 或 `CONTRIBUTING` 里摘出构建、测试、快速验证的命令，以及运行条件（例如需要显示器、需要关闭格式检查）。只写 Exec container 里能用的命令；镜像里没有的工具链要写明 |
-| `write_stage` | 保持 `shadow` | 接入时一律从 `shadow` 开始。之后逐级开放由运营者决定 |
+| `write_stage` | 保持 `shadow` | 接入时一律从 `shadow` 开始。之后开放到哪个阶段由运营者决定 |
 | `triage_maintainer_issues` | 问运营者 | 默认 `false` |
 | `reply_language` | 问运营者 | 默认跟随 issue 的语言 |
 | `phase_models` | 问运营者 | 默认不覆盖 |
@@ -232,5 +232,5 @@ $K replay report <owner/name>
 | 仓库 | 复现平台 | Exec 镜像 | 写入阶段 | 说明 |
 |---|---|---|---|---|
 | `qiyi71w/kibitzbot-sandbox` | linux | `python:3.12-slim` | shadow | 受控冒烟用的私有测试仓库 |
-| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | shadow | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告 |
-| `wimi321/lizzieyzy-next` | linux | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay |
+| `qiyi71w/readboard` | windows | `images/readboard/`（静态分析） | comments | Windows 桌面程序。v1 不能在 Windows 上执行命令，所以只做 Classification，需要复现的 issue 得到“当前平台无法复现”的报告 |
+| `wimi321/lizzieyzy-next` | windows | `images/lizzieyzy-next/`（JDK 21、Maven、Xvfb） | shadow | App 没有安装在这个仓库上，v1 只用于 Replay。复现平台写成 windows，Replay 因此只跑 Classification，不跑复现 |

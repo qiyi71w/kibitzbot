@@ -17,7 +17,7 @@ label_map:
   invalid: invalid
   duplicate: duplicate
   needs-info: needs-info
-write_stage: shadow
+write_stage: comments
 reply_language: null
 triage_maintainer_issues: false
 phase_models: {}

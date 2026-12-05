@@ -5,7 +5,7 @@
 # Xvfb, CJK fonts) with Maven Central as its only egress.
 repo: wimi321/lizzieyzy-next
 exec_image: lizzieyzy-next
-reproduction_platforms: [linux]
+reproduction_platforms: [windows]
 label_map:
   bug: bug
   documentation: documentation

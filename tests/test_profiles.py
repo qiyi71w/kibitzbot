@@ -104,7 +104,7 @@ def test_sandbox_profile_is_valid_shadow_and_uses_default_labels() -> None:
     assert missing_labels(profile, DEFAULT_LABELS) == []
 
 
-def test_committed_profiles_all_load_at_the_shadow_stage() -> None:
+def test_committed_profiles_all_load() -> None:
     loaded = load_profiles(REPO_ROOT / "profiles")
 
     assert loaded.errors == ()
@@ -113,7 +113,6 @@ def test_committed_profiles_all_load_at_the_shadow_stage() -> None:
         "qiyi71w/readboard",
         "wimi321/lizzieyzy-next",
     ]
-    assert {p.write_stage for p in loaded.profiles.values()} == {WriteStage.SHADOW}
     readboard = loaded.profiles["qiyi71w/readboard"]
     assert not readboard.has_executable_platform
     recorded = json.loads((REPO_ROOT / "tests/fixtures/github/readboard.json").read_text())

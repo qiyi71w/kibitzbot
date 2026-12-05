@@ -4,7 +4,7 @@
 
 ## 状态
 
-v1 已部署在一台 aarch64 Linux 主机上运行。私有的测试仓库在受控测试中依次走过全部写入阶段（`labels`、`comments`、`close-duplicates`，包括 reopen 之后不再关闭和运行中急停），测完已恢复为 `shadow`。第一个真实项目 `qiyi71w/readboard` 已以 Shadow mode 启用：bot 照常处理它的 issue，但不往这个仓库写任何东西，计划的写操作都以 Draft 发到单独的 shadow 仓库，由运营者评审。生产项目在达到[升档门槛](docs/operations.md#升档门槛)之前不会调到 `shadow` 以上。
+v1 已部署在一台 aarch64 Linux 主机上运行。私有的测试仓库在受控测试中依次走过全部写入阶段（`labels`、`comments`、`close-duplicates`，包括 reopen 之后不再关闭和运行中急停），测完已恢复为 `shadow`。第一个真实项目 `qiyi71w/readboard` 达到[升档门槛](docs/operations.md#升档门槛)后调到了 `comments` 阶段：bot 在这个仓库直接打标签、发分诊评论；以 duplicate 关闭不在这个阶段内，仍以 Draft 发到单独的 shadow 仓库，由运营者评审。
 
 ## 快速开始
 
