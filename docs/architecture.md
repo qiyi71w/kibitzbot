@@ -137,7 +137,7 @@ Harness 网络（internal）                        Exec 网络（internal）
 ### Exec container 与 MCP 执行工具
 
 - **镜像**：profile 的 `exec_image` 指向 `profiles/images/` 下的一个目录时，从该目录构建（标签带定义内容的哈希），目录里的 `egress.txt` 列出 Exec container 可以经代理访问的主机；否则把它当作镜像引用直接使用，不开放任何出网。第一个镜像是 `profiles/images/lizzieyzy-next/`（Java 21、Maven、Xvfb、CJK 字体，可多架构构建），Maven 经 `egress-proxy:3128` 解析依赖，本地仓库放在共享缓存里。镜像需要提供 `bash` 和 coreutils 的 `timeout`，uid 10001 的 HOME 要可写（运行时设为 `/tmp`）。
-- **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs；四个工作区定制目录和 Harness 一样是只读的空挂载点（见上），容器里删不掉、改不了名、写不进。没有凭据、没有 Harness 的 HOME。
+- **挂载**：同一份 worktree 挂在 `/work`，该镜像的共享缓存挂在 `/cache`，`/tmp` 是可执行的 tmpfs；四个工作区定制目录和 Harness 一样是只读的空挂载点（见上），容器里删不掉、改不了名、写不进。没有凭据、没有 Harness 的 HOME。`shared_group` 布局下 worktree 的属主不是容器用户，git 默认拒绝读这样的仓库，所以容器的环境变量（`GIT_CONFIG_*`）把 `/work` 设为 git 的 `safe.directory`，命令可以直接读 checkout 的提交历史。
 - **MCP 服务**在 Orchestrator 进程里运行，监听本次运行专用的 Unix socket（放在固定的 `/tmp` 下一个只有 Orchestrator 用户可进入的目录里，`shared_group` 时改为状态目录的组、权限 0710，只有中继容器经组进入；只把放 socket 的那一层挂进中继容器；运行结束即删除。父目录固定且很短，不随状态目录或 `TMPDIR` 变化，所以两者再长，socket 地址也不会超过 `AF_UNIX` 的长度上限；万一完整路径超限，启动 MCP 服务时就明确报错）；运行记录仍写在状态目录里。Harness 网络上的中继容器把 `kibitz-mcp:8080` 转发到这个 socket。服务只接受 `/mcp/<run id>` 路径和本次运行随机生成的 bearer token，token 只写在 HOME 的 `mcp_config.json` 里，那里在读取 deny 的范围内。服务按 HTTP/1.0 每个连接处理一个请求：实测 agy 在长连接上完成 `initialize` 之后就不再继续握手，工具也就不会出现。
 - **工具可用性**：agy 在 MCP 握手失败时不报错，带着“缺工具”继续运行。所以以服务端日志为准：本次运行的 run id 下出现过 `initialize`，才算执行工具可用，否则该阶段按 `harness_error` 失败。
 - **`exec_command`** 用 `docker exec` 在 Exec container 里以 uid 10001 运行 `bash -c <命令>`，工作目录限定在 checkout 内。每条命令有超时（默认 300 秒，agent 可以要求更短或更长，上限 1800 秒）。执行记录里 stdout 和 stderr 各保留 16000 字节，超出时保留开头和结尾，中间注明省略的字节数。
