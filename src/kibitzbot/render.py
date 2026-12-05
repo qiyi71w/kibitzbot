@@ -253,6 +253,12 @@ _INNER_URL_START = re.compile(r"(?<![A-Za-z])https?://|(?<=[\s>*_~(])www\.", re.
 """Where GitHub can start a link of its own inside a run, once something before ends the
 text (a link's ``)``, inline code): a scheme not after a letter, ``www.`` after whitespace,
 ``>``, ``*``, ``_``, ``~`` or ``(``. A ``www.`` inside a path (``docs/www.md``) is not one."""
+_URL_BREAK = re.compile(r"[\s<>]")
+"""Where the text of a bare URL ends (``_BARE_URL``)."""
+_MAX_URL_STARTS = 8
+"""URL starts one run may hold before every URL in it is dropped. Each start is judged
+against the rest of the run, so the bound keeps the work linear; written text has one or
+two in a run."""
 _ESCAPED_PUNCTUATION = re.compile(r"\\([!-/:-@\[-`{-~])")
 """A backslash escape, which GitHub reads as the character alone (CommonMark 0.31, 2.4)."""
 _LINK_OR_IMAGE = re.compile(r'<a href="([^"]*)"|<img ')
@@ -382,6 +388,8 @@ def _keep_code(
     prose, codes = _protect_code(prepared, fences=not one_line)
     if not _holds(prepared, codes):
         return None
+    if _capped(text, limit):
+        prose = prose[: _url_free_end(prose)]
     return _finish(prose, codes, reporter=reporter, repo=repo, limit=limit, tokens=tokens)
 
 
@@ -401,18 +409,23 @@ def _clean_all(
     """``text`` cleaned whole, its code as prose: shown with its delimiters, not as code;
     with ``bare``, also without any character markup needs (see ``_without_markup``)."""
     prepared = _prepared(text, limit, one_line)
+    if _capped(text, limit):
+        prepared = prepared[: _url_free_end(prepared)]
     return _finish(prepared, [], reporter=reporter, repo=repo, limit=limit, tokens={}, bare=bare)[0]
 
 
 def _prepared(text: str, limit: int, one_line: bool) -> str:
     """What ``sanitize`` reads of ``text``: its start, line endings as line feeds, without
-    the characters slots are made of; with ``one_line``, its words joined by spaces. Where
-    the start is cut short, a URL running into the cut is left out (it would link
-    elsewhere: ``…/issues/123`` cut to ``…/issues/1``)."""
-    read = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
-    if len(text) > limit * _INPUT_FACTOR:
-        read = read[: _url_free_end(read)]
-    return " ".join(read.split()) if one_line else read
+    the characters slots are made of; with ``one_line``, its words joined by spaces."""
+    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
+    return " ".join(text.split()) if one_line else text
+
+
+def _capped(text: str, limit: int) -> bool:
+    """Whether ``sanitize`` reads only a start of ``text``. The prose it reads then must not
+    end in a URL (``_url_free_end``): one the cut shortens links elsewhere (``…/issues/123``
+    cut to ``…/issues/1``). Code set apart first keeps the URLs it holds."""
+    return len(text) > limit * _INPUT_FACTOR
 
 
 def _url_free_end(text: str, start: int = 0) -> int:
@@ -500,27 +513,51 @@ def _without_markup(text: str) -> str:
 
 
 def _bare_urls(text: str, keep: Callable[[str], bool]) -> str:
-    """``text`` without the bare URLs ``keep`` refuses, each judged as far as GitHub would
-    link it: what the cleaning left right after a kept URL joins it, and a URL starting
-    inside it (``_INNER_URL_START``) may be linked on its own. None is kept that holds a
-    backtick or ``~~~``: escaping them later would put a backslash in the link.
+    """``text`` without the bare URLs ``keep`` refuses, each judged as far as GitHub may
+    link it. A run (up to ``_RUN_END``) that holds a bare URL is split where GitHub can
+    begin a link: at each bare URL and each ``_INNER_URL_START`` (after a link's ``)``,
+    say). Each part keeps its URL only if both readings stay in the repository, the link
+    running to the end of the run and the link ending where the next part begins, and
+    neither holds a backtick or ``~~~`` (escaping them later would put a backslash in the
+    link). A refused part loses its URL text, up to whitespace, ``<`` or ``>``.
 
-    A URL with another start later in its run is refused as it is; only the last one of a
-    run is read whole, so the work stays linear in ``text``."""
+    A run with more than ``_MAX_URL_STARTS`` starts loses every URL in it, so each run is
+    read a bounded number of times and the work stays linear in ``text``."""
     ends = [match.start() for match in _RUN_END.finditer(text)]
+    breaks = [match.start() for match in _URL_BREAK.finditer(text)]
     inner = [match.start() for match in _INNER_URL_START.finditer(text)]
+    matches = list(_BARE_URL.finditer(text))
 
-    def judged(match: re.Match[str]) -> str:
-        start = match.start()
-        after = bisect.bisect_left(ends, start)
-        end = ends[after] if after < len(ends) else len(text)
-        later = bisect.bisect_right(inner, start)
-        if later < len(inner) and inner[later] < end:
-            return ""
-        run = text[start:end]
-        return match[0] if keep(run) and "`" not in run and "~~~" not in run else ""
+    def following(positions: list[int], start: int) -> int:
+        after = bisect.bisect_left(positions, start)
+        return positions[after] if after < len(positions) else len(text)
 
-    return _BARE_URL.sub(judged, text)
+    def kept(link: str) -> bool:
+        return keep(link) and "`" not in link and "~~~" not in link
+
+    out: list[str] = []
+    done = 0
+    index = 0
+    while index < len(matches):
+        first = matches[index].start()
+        end = following(ends, first)
+        starts = {first}
+        index += 1
+        while index < len(matches) and matches[index].start() < end:
+            starts.add(matches[index].start())
+            index += 1
+        starts.update(inner[bisect.bisect_right(inner, first) : bisect.bisect_left(inner, end)])
+        ordered = sorted(starts)
+        bounded = len(ordered) <= _MAX_URL_STARTS
+        for number, start in enumerate(ordered):
+            stop = ordered[number + 1] if number + 1 < len(ordered) else end
+            url_end = min(stop, following(breaks, start))
+            out.append(text[done:start])
+            if bounded and kept(text[start:end]) and kept(text[start:stop]):
+                out.append(text[start:url_end])
+            done = url_end
+    out.append(text[done:])
+    return "".join(out)
 
 
 def _destination(written: str) -> str:

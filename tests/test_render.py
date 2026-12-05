@@ -312,6 +312,13 @@ def test_heading_language(
         ),
         # GitHub shows ftp:// addresses as text.
         ("Mirror: ftp://example.org/pub/file", "Mirror: ftp://example.org/pub/file"),
+        # Links next to each other stay links.
+        (
+            "See [one](https://github.com/example/widgets/issues/1)"
+            "[two](https://github.com/example/widgets/issues/2) now.",
+            "See [one](https://github.com/example/widgets/issues/1)"
+            "[two](https://github.com/example/widgets/issues/2) now.",
+        ),
         # Links outside the repository keep their text and lose the link.
         ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
         ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),
@@ -641,6 +648,7 @@ def test_a_no_break_space_cannot_hide_a_definition_from_the_cleaning(env: Env) -
         f"See {IN_REPO}\u00a0https://evil.example/p now.",
         f"See {IN_REPO}>www.evil.example now.",
         f"See {IN_REPO}\u3000https://evil.example/p now.",
+        f"See [a]({IN_REPO})https://evil.example/p now.",
     ],
     ids=[
         "entity-destination",
@@ -652,6 +660,7 @@ def test_a_no_break_space_cannot_hide_a_definition_from_the_cleaning(env: Env) -
         "glued-no-break-space",
         "glued-angle",
         "glued-ideographic-space",
+        "glued-after-link",
     ],
 )
 def test_links_cannot_leave_the_repository(env: Env, explanation: str) -> None:
@@ -707,6 +716,20 @@ def test_the_input_cap_leaves_no_partial_link() -> None:
 
     assert len(out) <= 50
     assert set(hrefs(out)) <= {f"{IN_REPO}/issues/123"}
+
+
+def test_the_input_cap_keeps_code_whole() -> None:
+    # The cap (4 * limit characters) falls right after inline code holding a URL: the code
+    # is kept as written.
+    code = f"`fetch {IN_REPO}/`."
+    text = "<!--" + "x" * (200 - len(code) - 8) + "-->\n" + code + " more prose" * 10
+
+    out = sanitize(text, reporter="alice", repo=TARGET, limit=50)
+    shown = render._read(out)
+
+    assert text[:200].endswith(code)
+    assert shown is not None
+    assert shown[1] == [(False, f"fetch {IN_REPO}/")]
 
 
 def test_what_the_cleaning_misses_still_shows_no_outside_link(
@@ -861,6 +884,7 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
         "https://github.com/example/widgets>" * 20000,
         "https://" * 100000,
         "https://github.com/example/widgets/" + "_www.x" * 100000,
+        "xhttps://github.com/example/widgets>" * 20000,
         " " * 3000 + "~~~\n" + "\n" * 5000,
     ],
     ids=[
@@ -885,6 +909,7 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
         "angle-separated-urls",
         "dense-url-starts",
         "inner-www-starts",
+        "letter-glued-urls",
         "indented-fence-rows",
     ],
 )
