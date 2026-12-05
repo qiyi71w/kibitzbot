@@ -263,11 +263,11 @@ _FENCE_OPEN = re.compile(
 indentation, then the fence and its info string. A marker takes the spaces after it
 (CommonMark 0.31, 5.1 and 5.2), so nothing is read two ways."""
 _QUOTE_MARKER = r"[ ]{0,3}>[ ]?+"
-_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}|$)")
-"""A line opening a list item, up to the column its content starts at."""
 _INFO = re.compile(r"[\w+#.-]{1,32}")
 """An info string (language name) kept on a fenced block written anew."""
 _TICKS = re.compile(r"`+")
+_CODE_DELIMITER = re.compile(_UNESCAPED + r"(`|~{3,})")
+"""A backtick, or a run of tildes that could open a fenced block, not escaped already."""
 _HTML_BLOCK_START = re.compile(rf"^({_CONTAINERS})<(?=[A-Za-z/!?])", re.MULTILINE)
 """A ``<`` opening a line (inside its container blocks) the way an HTML block starts."""
 _RENDERED_CODE = re.compile(
@@ -298,10 +298,11 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int, one_line: bool 
     Code is kept as written: inline code on one line and fenced code blocks (in block
     quotes and list items too; none with ``one_line``) are set apart, the rest is cleaned,
     and the code is put back between delimiters longer than any backtick run of the
-    result. GitHub's parser (cmark-gfm) must then read the result as it reads its twin,
-    where each code's content is a token (see ``_renders_as_twin``); otherwise the whole
-    text is cleaned instead, code included. So code shows as code, and nothing outside
-    code escapes the cleaning. ``render_comment`` checks its whole comment the same way.
+    result. GitHub's parser (cmark-gfm) must read ``text`` as holding exactly the code set
+    apart, and the result as it reads its twin, where each code's content is a token (see
+    ``_renders_as_twin``). Otherwise the whole text is cleaned instead, its code as prose.
+    So code shows as code, as written, and nothing outside code escapes the cleaning.
+    ``render_comment`` checks its whole comment the same way.
 
     The cleaning drops HTML comments, closed or not, and the tags of every HTML element
     (links, images, media, frames, SVG and MathML among them), keeping the text between
@@ -313,8 +314,10 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int, one_line: bool 
     email autolinks; removes ``@`` from every mention except the Reporter's, wherever it
     stands and however it is written; turns references to other repositories
     (``owner/name#12``) into code; escapes a ``<`` opening a line, so no HTML block starts
-    (one could hold the rest of the comment, template and code included, as raw HTML).
-    Then cuts to ``limit`` characters, never inside code it keeps or writes.
+    (one could hold the rest of the comment, template and code included, as raw HTML), and
+    every backtick and the first of three or more tildes in a row, so the prose writes no
+    code (a cut one could hold the rest of the comment). Then cuts to ``limit``
+    characters, never inside code it keeps or writes.
 
     Removing one construct can join the text around it into another (``[@](x)bob``), so
     the steps repeat until none changes the text. Only the first ``limit`` times
@@ -322,11 +325,11 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int, one_line: bool 
     prose still changing after ``_MAX_PASSES`` rounds loses every character markup needs.
     """
     tokens: dict[str, tuple[bool, str]] = {}
-    kept, twin = _keep_code(
+    kept = _keep_code(
         text, reporter=reporter, repo=repo, limit=limit, one_line=one_line, tokens=tokens
     )
-    if _renders_as_twin(kept, twin, tokens):
-        return kept
+    if kept and _renders_as_twin(*kept, tokens):
+        return kept[0]
     return _clean_all(text, reporter=reporter, repo=repo, limit=limit, one_line=one_line)
 
 
@@ -338,10 +341,50 @@ def _keep_code(
     limit: int,
     one_line: bool,
     tokens: dict[str, tuple[bool, str]],
-) -> tuple[str, str]:
+) -> tuple[str, str] | None:
     """``text`` cleaned around its code, which is kept, and its twin (see ``_assemble``);
-    references to other repositories become kept code too."""
-    prose, codes = _protect_code(_prepared(text, limit, one_line), fences=not one_line)
+    ``None`` when GitHub's parser does not read ``text`` as holding exactly that code."""
+    prepared = _prepared(text, limit, one_line)
+    prose, codes = _protect_code(prepared, fences=not one_line)
+    if not _holds(prepared, codes):
+        return None
+    return _finish(prose, codes, reporter=reporter, repo=repo, limit=limit, tokens=tokens)
+
+
+def _holds(markdown: str, codes: list[_Code]) -> bool:
+    """Whether GitHub's parser reads ``markdown`` as holding ``codes`` and no other code, in
+    order, each as it is written anew (``_read_back``; a block of no line as one of an
+    empty line)."""
+    read = _read(markdown)
+    return read is not None and [
+        (block, content or "\n" if block else content) for block, content in read[1]
+    ] == [_read_back(code, code.text) for code in codes]
+
+
+def _clean_all(text: str, *, reporter: str, repo: str, limit: int, one_line: bool) -> str:
+    """``text`` cleaned whole, its code as prose: shown with its delimiters, not as code."""
+    prepared = _prepared(text, limit, one_line)
+    return _finish(prepared, [], reporter=reporter, repo=repo, limit=limit, tokens={})[0]
+
+
+def _prepared(text: str, limit: int, one_line: bool) -> str:
+    """What ``sanitize`` reads of ``text``: its start, line endings as line feeds, without
+    the characters slots are made of; with ``one_line``, its words joined by spaces."""
+    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
+    return " ".join(text.split()) if one_line else text
+
+
+def _finish(
+    prose: str,
+    codes: list[_Code],
+    *,
+    reporter: str,
+    repo: str,
+    limit: int,
+    tokens: dict[str, tuple[bool, str]],
+) -> tuple[str, str]:
+    """``prose`` cleaned, its code delimiters escaped, with references to other
+    repositories as code, and put together with ``codes`` (see ``_assemble``)."""
 
     def keep(url: str) -> bool:
         return _in_repo(url, repo)
@@ -351,28 +394,8 @@ def _keep_code(
         return f"\ue000{len(codes) - 1}\ue001"
 
     prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep, code=protect)
-    return _assemble(_escape_html_block_starts(prose, keep).strip(), codes, limit, tokens)
-
-
-def _clean_all(text: str, *, reporter: str, repo: str, limit: int, one_line: bool) -> str:
-    """``text`` cleaned whole, its code as prose. What the cleaned text still writes as code
-    (references to other repositories among it) is then set apart and put back like kept
-    code, so a cut never leaves a delimiter open."""
-
-    def keep(url: str) -> bool:
-        return _in_repo(url, repo)
-
-    prepared = _prepared(text, limit, one_line)
-    cleaned = _clean_markup(prepared, reporter=reporter, repo=repo, keep=keep, code=code_span)
-    prose, codes = _protect_code(cleaned, fences=not one_line)
-    return _assemble(_escape_html_block_starts(prose, keep).strip(), codes, limit, {})[0]
-
-
-def _prepared(text: str, limit: int, one_line: bool) -> str:
-    """What ``sanitize`` reads of ``text``: its start, line endings as line feeds, without
-    the characters slots are made of; with ``one_line``, its words joined by spaces."""
-    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
-    return " ".join(text.split()) if one_line else text
+    prose = _escape_html_block_starts(_CODE_DELIMITER.sub(r"\1\\\2", prose), keep)
+    return _assemble(prose.strip(), codes, limit, tokens)
 
 
 def _clean_markup(
@@ -419,10 +442,9 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
     """``text`` with each code segment replaced by a slot, and the segments by number.
 
     A fenced block runs to its closing fence, to the end of its block quote, to a line
-    that ends the list item holding it (indented less than the item's content, CommonMark
-    0.31, 5.2), or to the end of the text; its lines are kept without their markers and
-    indentation. A list item ends at a line indented less than its content after a blank
-    line. Whether GitHub reads all this the same way is checked on the result."""
+    indented less than the fence (one that ends the list item holding it), or to the end
+    of the text; its lines are kept without their markers and indentation. Whether GitHub
+    reads it the same way is checked on the result."""
     codes: list[_Code] = []
 
     def slot(code: _Code) -> str:
@@ -431,18 +453,11 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
 
     lines = text.split("\n")
     prose: list[str] = []
-    item = 0  # the content column of the list item the text stands in; 0 for none
-    blank = False
     index = 0
     while index < len(lines):
         opening = _FENCE_OPEN.fullmatch(lines[index]) if fences else None
         if opening and not (opening[3][0] == "`" and "`" in opening[4]):
             quote, indent, fence = opening[1], len(opening[2]), opening[3]
-            if opening[2].strip():  # the fence opens a list item
-                ends = indent
-                item = item if quote else indent
-            else:
-                ends = item if not quote and 0 < item <= indent else 0
             inside = re.compile(rf"(?:{_QUOTE_MARKER}){{{quote.count('>')}}}")
             closing = re.compile(
                 rf" {{0,{indent + 3}}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*"
@@ -455,7 +470,7 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
                 if closing.fullmatch(line):
                     index += 1
                     break
-                if spaces < ends and line.strip():
+                if spaces < indent and line.strip():
                     break
                 body.append(line[min(indent, spaces) :])
                 index += 1
@@ -463,18 +478,8 @@ def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
             info = words[0] if words and _INFO.fullmatch(words[0]) else ""
             code = _Code("\n".join(body), info, quote + opening[2], quote + " " * indent)
             prose.append(slot(code))
-            blank = False
             continue
-        line = lines[index]
-        if not line.strip():
-            blank = True
-        else:
-            if start := _LIST_ITEM.match(line):
-                item = len(start[0])
-            elif blank and len(line) - len(line.lstrip(" ")) < item:
-                item = 0
-            blank = False
-        prose.append(_protect_inline_code(line, slot))
+        prose.append(_protect_inline_code(lines[index], slot))
         index += 1
     return "\n".join(prose), codes
 
@@ -875,16 +880,19 @@ def _truncate(text: str, limit: int) -> str:
 def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
     """The issue comment for ``report``: skeleton first, the explanation last.
 
-    Agent-written fields keep their code, and GitHub's parser must read the whole comment
-    as it reads its twin (see ``_renders_as_twin``), since one field can change how another
-    reads: a reference defined in one can take the delimiter of code in another. Otherwise
-    every field is cleaned whole, code included."""
+    Agent-written fields keep their code, each read as holding exactly that code, and
+    GitHub's parser must read the whole comment as it reads its twin (see
+    ``_renders_as_twin``), since one field can change how another reads: a reference
+    defined in one can take the delimiter of code in another. Otherwise every field is
+    cleaned whole, its code as prose."""
     tokens: dict[str, tuple[bool, str]] = {}
     twins: list[str] = []
+    held = True
 
     def kept(one_line: bool) -> Callable[[str], str]:
         def clean(text: str) -> str:
-            text, twin = _keep_code(
+            nonlocal held
+            result = _keep_code(
                 text,
                 reporter=style.reporter,
                 repo=style.repo,
@@ -892,8 +900,11 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
                 one_line=one_line,
                 tokens=tokens,
             )
-            twins.append(twin)
-            return text
+            if result is None:
+                held = False
+                return ""
+            twins.append(result[1])
+            return result[0]
 
         return clean
 
@@ -910,10 +921,11 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
         return clean
 
     comment = _comment(report, style, kept(False), kept(True), whole(True))
-    order = iter(twins)
-    twin = _comment(report, style, lambda _: next(order), lambda _: next(order), whole(True))
-    if _renders_as_twin(comment, twin, tokens):
-        return comment
+    if held:
+        order = iter(twins)
+        twin = _comment(report, style, lambda _: next(order), lambda _: next(order), whole(True))
+        if _renders_as_twin(comment, twin, tokens):
+            return comment
     return _comment(report, style, whole(False), whole(True), whole(True))
 
 

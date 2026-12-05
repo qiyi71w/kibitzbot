@@ -411,8 +411,6 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         ("```\r\nFoo<B>\r\n```\r\nDone.", "```\nFoo<B>\n```\nDone."),
         # A line indented less than an unclosed fence ends the list item, and the fence.
         ("10. Run:\n    ~~~\n    x\n11. Done.", "10. Run:\n    ```\n    x\n    ```\n11. Done."),
-        # Outside a list item, lines indented less than the fence stay in it.
-        ("Example:\n\n  ~~~\nFoo<B>\n  ~~~", "Example:\n\n  ```\n  Foo<B>\n  ```"),
         # An empty block is kept, and so is what follows it.
         ("Before:\n```\n```\nafter `<b>`.", "Before:\n```\n\n```\nafter `<b>`."),
         # The prose around code is cleaned as before.
@@ -425,19 +423,19 @@ def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> 
         ("Same as example/other#3 in `Vec<u8>`.", "Same as `example/other#3` in `Vec<u8>`."),
         ("`x`a/b#1", "`x` `a/b#1`"),
         ("Run `` a`<b>`b `` now.", "Run `` a`<b>`b `` now."),
-        ("\\`<b>x</b>` y", "\\`x` y"),
+        ("\\`<b>x</b>` y", "\\`x\\` y"),
         # Inline code holding "|" is code as well, outside a table.
         ("Run `a | <b>x</b>`.", "Run `a | <b>x</b>`."),
         # Where GitHub would not read the code as written (a tag around a delimiter, "|"
-        # splitting a table cell), the whole text is cleaned, code included.
+        # splitting a table cell, a line opening an HTML block), the whole text is cleaned,
+        # its code as prose: every backtick escaped.
         (
             'Read <a href="//evil.example/" title="`x">` now and `<b>y</b>`.',
-            "Read `` now and ``y`.",
+            "Read \\` now and \\`y\\`.",
         ),
-        ("| a |\n|---|\n| `<b>x</b>|y` |", "| a |\n|---|\n| `x|y` |"),
-        # A line opening like an HTML block is escaped, so code after it stays code;
-        # a kept autolink opening a line stays a link.
-        ("<foo>\n`<img src=//e.example/p.png>`", "\\<foo>\n`<img src=//e.example/p.png>`"),
+        ("| a |\n|---|\n| `<b>x</b>|y` |", "| a |\n|---|\n| \\`x|y\\` |"),
+        ("<foo>\n`<img src=//e.example/p.png>`", "\\<foo>\n\\`\\`"),
+        # A kept autolink opening a line stays a link.
         (
             "<https://github.com/example/widgets/issues/3>\nok",
             "<https://github.com/example/widgets/issues/3>\nok",
@@ -561,13 +559,40 @@ def test_a_reference_defined_in_another_field_cannot_take_a_code_delimiter(env: 
     assert_no_media_or_outside_links(body)
 
 
-def test_text_cleaned_whole_closes_code_it_cuts(env: Env) -> None:
-    # The table's code makes the comment fall back to cleaning every field whole; the
-    # summary's long block, cut, must still end before Details.
+@pytest.mark.parametrize(
+    "explanation",
+    [
+        # Outside a list item, lines indented less than the fence stay in it.
+        "Example:\n\n  ~~~\nFoo<B>\n  ~~~",
+        # In a block quote, a line indented less than the item's content ends the fence.
+        "> - Run:\n>   ~~~\n>   Foo<B>\n> - Done.",
+        # "- - -" is a thematic break, not a list item.
+        "- - -\n  ~~~\nFoo<B>\n  ~~~",
+    ],
+)
+def test_code_is_shown_as_written_or_not_at_all(env: Env, explanation: str) -> None:
+    written = render._read(explanation)
+    shown = render._read(details(explained(env, explanation)))
+
+    assert written is not None
+    assert shown is not None
+    assert shown[1] in (written[1], [])
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "~~~\n" + "a" * 50 + "\n~~~",
+        # "2." cannot interrupt a paragraph: no code here, but a fence written anew would be.
+        "Intro\n2. ~~~\n   " + "a" * 50,
+        'Intro\n2. ~~~\n   <?xml version="1.0"',
+    ],
+)
+def test_text_cleaned_whole_writes_no_code_that_takes_the_rest(env: Env, summary: str) -> None:
+    # The table's code makes the comment fall back to cleaning every field whole; nothing
+    # in the summary, cut or not, may hold Details.
     verdict = reproduction_verdict(
-        outcome=ReproductionOutcome.NOT_REPRODUCED,
-        commands=(),
-        summary="~~~\n" + "a" * 50 + "\n~~~",
+        outcome=ReproductionOutcome.NOT_REPRODUCED, commands=(), summary=summary
     )
     table = classification_verdict(explanation="| a |\n|---|\n| `<b>x</b>|y` |")
     body = posted_comment(
@@ -581,6 +606,26 @@ def test_text_cleaned_whole_closes_code_it_cuts(env: Env) -> None:
 
     assert "<p><strong>Details:</strong></p>" in shown_by_github(body)
     assert "<b>" not in body
+
+
+def test_text_cleaned_whole_keeps_a_reference_defined_in_another_field(env: Env) -> None:
+    # The definition's label holds code GitHub does not show, so every field is cleaned
+    # whole; the label must still read the same in both fields.
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NOT_REPRODUCED,
+        commands=(),
+        summary=f"[API `init`]: {IN_REPO}",
+    )
+    explanation = classification_verdict(explanation="Read [guide][API `init`] and ``v`1``.")
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(explanation)),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert f'<a href="{IN_REPO}">guide</a>' in shown_by_github(body)
 
 
 def test_a_code_element_of_the_prose_cannot_stand_in_for_kept_code() -> None:
@@ -613,7 +658,7 @@ def test_text_cleaned_whole_is_cut_outside_references(monkeypatch: pytest.Monkey
 
     out = sanitize("See `<b>x</b>` o/r#12345.", reporter="alice", repo="example/widgets", limit=17)
 
-    assert out == "See `x` `o/r#12`…"
+    assert out == "See \\`x\\` ``o/``…"
 
 
 @pytest.mark.parametrize(
