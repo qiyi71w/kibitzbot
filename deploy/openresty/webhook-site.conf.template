@@ -1,0 +1,44 @@
+# Webhook ingress for kibitzbot on a host's existing nginx/openresty: one subdomain that
+# only forwards POST /webhook/github to the Orchestrator on 127.0.0.1. Replace
+# <webhook-domain>, <cert-dir> (directory holding fullchain.pem and privkey.pem as the
+# server sees it), <acme-root> (the server's webroot for HTTP-01 challenges) and <port>
+# ([port] in kibitz.toml, default 8787).
+#
+# First install only the port-80 server (the certificate does not exist yet), test, reload,
+# obtain the certificate with the webroot, copy it to <cert-dir> (run the certbot deploy hook
+# once by hand), then install the whole file, test and reload.
+
+server {
+    listen 80;
+    server_name <webhook-domain>;
+    access_log off;
+    location ^~ /.well-known/acme-challenge/ { root <acme-root>; allow all; }
+    location / { return 301 https://<webhook-domain>$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name <webhook-domain>;
+    ssl_certificate <cert-dir>/fullchain.pem;
+    ssl_certificate_key <cert-dir>/privkey.pem;
+    ssl_protocols TLSv1.3 TLSv1.2;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 10m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    # Payloads carry issue text and the sender's identity; no access log for this host.
+    access_log off;
+    # GitHub caps webhook payloads at 25 MB; kibitzbot refuses larger ones as well.
+    client_max_body_size 25m;
+
+    location = /webhook/github {
+        limit_except POST { deny all; }
+        proxy_pass http://127.0.0.1:<port>;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_redirect off;
+        proxy_read_timeout 30s;
+    }
+    location / { return 404; }
+}

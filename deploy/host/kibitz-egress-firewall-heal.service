@@ -1,0 +1,8 @@
+[Unit]
+Description=kibitzbot: verify the uid egress jumps are first in OUTPUT (fail closed)
+Requisite=kibitz-egress-firewall.service
+After=kibitz-egress-firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kibitz-egress-firewall heal

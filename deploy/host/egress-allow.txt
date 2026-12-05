@@ -1,0 +1,22 @@
+# Hosts the run user's egress proxy may reach (exact host, or *.suffix).
+# Ports: CONNECT 443; plain HTTP GET/HEAD 80. Installed as /etc/kibitz/egress-allow.txt; the
+# proxy rereads it on every request. This is the union of every role: each run's own proxies
+# narrow it per container (Harness: the three Google hosts; Exec: the image's egress.txt).
+
+# Exec image package registry (Maven Central)
+repo.maven.apache.org
+repo1.maven.org
+# rootless dockerd image pulls (Docker Hub)
+registry-1.docker.io
+auth.docker.io
+production.cloudfront.docker.com
+# Harness container (agy): model calls, eligibility check, token refresh
+daily-cloudcode-pa.googleapis.com
+oauth2.googleapis.com
+www.googleapis.com
+
+# Image builds only; add while building, remove afterwards:
+#   archive.ubuntu.com, security.ubuntu.com, ports.ubuntu.com   (apt in Ubuntu base images)
+#   storage.googleapis.com                                       (the pinned agy release)
+#   deb.debian.org                                               (apt in Debian-based Exec images, e.g. profiles/images/readboard;
+#                                                                 the first build only, see docs/operations.md)

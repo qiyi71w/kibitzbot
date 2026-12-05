@@ -1,0 +1,29 @@
+[Unit]
+Description=kibitzbot: allowlist egress proxy for kibitz-run (127.0.0.1:3128)
+Requires=kibitz-egress-firewall.service
+After=network-online.target kibitz-egress-firewall.service
+Wants=network-online.target
+
+[Service]
+User=kibitz-proxy
+Group=kibitz-proxy
+Environment=PROXY_LISTEN=127.0.0.1:3128
+Environment=PROXY_ALLOW_FILE=/etc/kibitz/egress-allow.txt
+ExecStart=/usr/bin/python3 /usr/local/lib/kibitz/kibitz-egress-proxy.py
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

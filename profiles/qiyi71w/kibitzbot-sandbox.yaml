@@ -1,0 +1,21 @@
+# Test profile for the private sandbox repository used in controlled smoke tests.
+# It stays at the shadow write stage: every write becomes a Draft.
+repo: qiyi71w/kibitzbot-sandbox
+exec_image: python:3.12-slim
+reproduction_platforms: [linux]
+label_map:
+  bug: bug
+  documentation: documentation
+  enhancement: enhancement
+  proposal: null
+  question: question
+  wontfix: wontfix
+  invalid: invalid
+  duplicate: duplicate
+  needs-info: null
+write_stage: shadow
+reply_language: null
+triage_maintainer_issues: false
+phase_models: {}
+build_hints: ""
+pr_review: false

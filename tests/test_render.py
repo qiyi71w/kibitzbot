@@ -1,0 +1,454 @@
+"""Issue comments as posted: template fields, heading languages, sanitizing, length limit.
+
+Each test runs an issue at the ``comments`` stage from a signed webhook with scripted
+Verdicts and inspects the comment fake GitHub received.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from conftest import DESKTOP, REPORTER, TARGET, Env
+from kibitzbot import render
+from kibitzbot.phases import AuditStatus, Phase
+from kibitzbot.render import sanitize
+from kibitzbot.testing.fake_runner import (
+    audit_failed,
+    classification_verdict,
+    reproduction_verdict,
+    succeeded,
+)
+from kibitzbot.verdict import Primary, Priority, ReproductionOutcome
+
+NO_REPRO = classification_verdict(needs_reproduction=False)
+SHOT = "https://github.com/example/widgets/raw/main/docs/shot.png"
+GUIDE = "https://github.com/example/widgets/blob/main/docs/guide.md"
+
+
+def posted_comment(
+    env: Env,
+    script: list,
+    *,
+    repo: str = TARGET,
+    profile_extra: str = "",
+    explanation_limit: int | None = None,
+) -> str:
+    env.set_profile(stage="comments", extra=profile_extra, repo=repo)
+    limit = {} if explanation_limit is None else {"explanation_limit": explanation_limit}
+    env.start(script, **limit)
+    env.open_issue(1, repo=repo)
+    env.step()
+    [comment] = env.github.comments_of(repo, 1)
+    return comment["body"]
+
+
+def explained(env: Env, explanation: str, **kwargs: object) -> str:
+    """The posted comment for a Classification whose explanation is ``explanation``."""
+    verdict = classification_verdict(needs_reproduction=False, explanation=explanation)
+    return posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))], **kwargs)  # type: ignore[arg-type]
+
+
+def details(body: str) -> str:
+    """The explanation section of a posted comment."""
+    return body.split("**Details:**\n\n", 1)[1].rstrip("\n")
+
+
+# Template fields ----------------------------------------------------------------------
+
+
+def test_bug_shows_classification_and_priority(env: Env) -> None:
+    verdict = classification_verdict(needs_reproduction=False, priority=Priority.P1)
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert body.startswith("### kibitzbot triage\n\n**Classification:** `bug` · **Priority:** `p1`")
+    assert details(body) == "Thanks for the report; this looks like a parser bug."
+
+
+def test_other_classifications_show_no_priority(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.QUESTION, priority=Priority.P3, needs_reproduction=False
+    )
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert "**Classification:** `question`\n" in body
+    assert "Priority" not in body
+
+
+def test_reproduction_shows_rerunnable_commands_and_key_output(env: Env) -> None:
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(reproduction_verdict(), audit=AuditStatus.PASSED)),
+        ],
+    )
+
+    assert "**Reproduction:** reproduced\n\nThe parser raises on the reporter's input." in body
+    assert (
+        "**Commands to rerun:**\n\n```console\n$ python -m pytest tests/test_parser.py\n"
+        "ValueError: bad token\n```\nexit code: `1`"
+    ) in body
+    assert details(body).endswith("I reproduced the error on the current default branch.")
+
+
+def test_unconfirmed_reproduction_keeps_none_of_the_agents_claims(env: Env) -> None:
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, audit_failed(reproduction_verdict())),
+        ],
+    )
+
+    assert body.count("**Reproduction:** not reproduced") == 1
+    assert "The execution record did not confirm the claimed reproduction." in body
+    assert "The parser raises on the reporter's input." not in body
+    assert "I reproduced" not in body
+    assert details(body) == "Thanks for the report; this looks like a parser bug."
+
+
+def test_platform_unavailable_from_the_reproduction_verdict(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.PLATFORM_UNAVAILABLE,
+        commands=(),
+        required_platform="windows",
+        static_findings="The path handling only differs on Windows.",
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert "**Reproduction:** not possible on the available platforms" in body
+    assert "**Required platform:** `windows`" in body
+    assert "**Static analysis:**\n\nThe path handling only differs on Windows." in body
+
+
+def test_platform_unavailable_from_audited_classification_evidence(env: Env) -> None:
+    verdict = classification_verdict(
+        static_findings="Checked the registry key lookup.",
+        code_refs=("src/registry.py:lookup", "src/paths.py:12"),
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict, audit=AuditStatus.PASSED))], repo=DESKTOP
+    )
+
+    assert "**Required platform:** `windows`, `macos`" in body
+    assert "**Static analysis:**\n\nChecked the registry key lookup." in body
+    assert "**Code references:** `src/registry.py:lookup`, `src/paths.py:12`" in body
+
+
+def test_code_references_show_only_the_path_and_its_line_or_symbol(env: Env) -> None:
+    # A ref is posted as code: text after its path and line or symbol, a blank line that
+    # would end the code span included, never reaches the comment as Markdown.
+    verdict = classification_verdict(
+        static_findings="Checked the main window.",
+        code_refs=(
+            "src/Main.cs:12\n\n@bob @carol [click](https://evil.example/x) "
+            "![p](https://evil.example/p.png)",
+            "`src/lib.rs:Parser::next` see @dave",
+            "\n\n",
+        ),
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict, audit=AuditStatus.PASSED))], repo=DESKTOP
+    )
+
+    assert "**Code references:** `src/Main.cs:12`, `src/lib.rs:Parser::next`\n" in body
+    assert "@" not in body
+    assert "evil.example" not in body
+
+
+def test_needs_info_lists_what_to_add(env: Env) -> None:
+    verdict = reproduction_verdict(
+        outcome=ReproductionOutcome.NEEDS_INFO, missing_info=("OS version", "sample file")
+    )
+    body = posted_comment(
+        env,
+        [
+            (Phase.CLASSIFICATION, succeeded(classification_verdict())),
+            (Phase.REPRODUCTION, succeeded(verdict)),
+        ],
+    )
+
+    assert "**Information needed:**\n\n- OS version\n- sample file\n" in body
+
+
+def test_duplicate_points_at_the_original_and_the_fix(env: Env) -> None:
+    verdict = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=12, fixed_in="#40", needs_reproduction=False
+    )
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert "**Duplicate of:** #12\n\n**Fixed in:** #40\n" in body
+
+
+def test_already_fixed_points_at_the_fix(env: Env) -> None:
+    verdict = classification_verdict(fixed_in="abc1234", needs_reproduction=False)
+    body = posted_comment(env, [(Phase.CLASSIFICATION, succeeded(verdict))])
+
+    assert "**Fixed in:** abc1234\n" in body
+    assert "Duplicate of" not in body
+
+
+# Languages ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("verdict_language", "profile_extra", "title", "classification"),
+    [
+        ("zh-CN", "", "### kibitzbot 分诊结果", "**分类:** `bug` · **优先级:** `p2`"),
+        ("en", "", "### kibitzbot triage", "**Classification:** `bug` · **Priority:** `p2`"),
+        ("ja", "", "### kibitzbot triage", "**Classification:** `bug` · **Priority:** `p2`"),
+        # The profile's language wins over the Verdict's, either way.
+        ("en", "reply_language: zh\n", "### kibitzbot 分诊结果", "**分类:**"),
+        ("zh-CN", "reply_language: en\n", "### kibitzbot triage", "**Classification:**"),
+    ],
+)
+def test_heading_language(
+    env: Env, verdict_language: str, profile_extra: str, title: str, classification: str
+) -> None:
+    verdict = classification_verdict(
+        needs_reproduction=False, reply_language=verdict_language, explanation="説明です。"
+    )
+    body = posted_comment(
+        env, [(Phase.CLASSIFICATION, succeeded(verdict))], profile_extra=profile_extra
+    )
+
+    assert body.startswith(f"{title}\n\n{classification}")
+    assert body.rstrip().endswith("説明です。")
+
+
+# Sanitizing ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("explanation", "expected"),
+    [
+        # Only the Reporter may be @-mentioned.
+        (
+            f"Thanks @{REPORTER}, cc @someone and @example/team.",
+            f"Thanks @{REPORTER}, cc someone and example/team.",
+        ),
+        # Images go, Markdown (inline or reference) or HTML.
+        ("Before ![screenshot](https://example.com/a.png) after", "Before  after"),
+        ('Before <img src="https://example.com/a.png" alt="x"> after', "Before  after"),
+        (f"Before ![screenshot][shot] after\n\n[shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot][] after\n\n[shot]: {SHOT}", "Before  after"),
+        (f"Before ![Shot] after\n\n[shot]: {SHOT} 'title'", "Before  after"),
+        # A definition a remaining link uses stays.
+        (f"![shot] and [shot]\n\n[shot]: {SHOT}", f"and [shot]\n\n[shot]: {SHOT}"),
+        # A definition inside a container block (block quote, list item, nested or
+        # indented) defines its label for the whole document (GFM 0.29-gfm, 4.7 and its
+        # example 187; list items hold blocks like block quotes, 5.2); it goes with the
+        # line's container markers.
+        (f"Before ![shot][shot] after\n>\n> [shot]: {SHOT}", "Before  after\n>"),
+        (f"Before ![shot][shot] after\n\n- [shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot][shot] after\n\n> > [shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot] after\n\n1. [shot]: {SHOT}", "Before  after"),
+        (f"Before ![shot][] after\n\n> - [shot]: {SHOT}", "Before  after"),
+        (f"- Before ![shot][shot] after\n\n  [shot]: {SHOT}", "- Before  after"),
+        (f"![shot] and [shot]\n\n> [shot]: {SHOT}", f"and [shot]\n\n> [shot]: {SHOT}"),
+        # A label may run over several lines of its container block; the markers that open
+        # each line are not part of it.
+        (f"Before ![foo bar] after\n\n> [foo\n> bar]: {SHOT}", "Before  after"),
+        (f"Before ![x][foo bar] after\n\n> [foo\n> bar]: {SHOT}", "Before  after"),
+        (f"Before ![foo bar] after\n\n> > [foo\n> > bar]: {SHOT}", "Before  after"),
+        (f"> Before ![foo\n> bar] after\n\n[foo bar]: {SHOT}", "> Before  after"),
+        (f"see [foo bar]\n\n> [foo\n> bar]: {GUIDE}", f"see [foo bar]\n\n> [foo\n> bar]: {GUIDE}"),
+        # An escaped "!" before a link, and brackets with no definition, are no images.
+        (
+            f"See \\![指南][guide].\n\n[guide]: {GUIDE}",
+            f"See \\![指南][guide].\n\n[guide]: {GUIDE}",
+        ),
+        (
+            f"\\![指南][guide] ![shot][shot]\n\n[guide]: {GUIDE}\n[shot]: {SHOT}",
+            f"\\![指南][guide] \n\n[guide]: {GUIDE}",
+        ),
+        ("Build it with vec![1, 2] and ![x][].", "Build it with vec![1, 2] and ![x][]."),
+        # Links outside the repository keep their text and lose the link.
+        ("Read [the docs](https://example.com/docs) first.", "Read the docs first."),
+        ('Read <a href="https://example.com">the docs</a> first.', "Read the docs first."),
+        ("Read https://example.com/docs first.", "Read  first."),
+        ("Read www.example.com/docs first.", "Read  first."),
+        ("Read <https://example.com/docs> first.", "Read  first."),
+        ("[ref]: https://example.com/docs\nText.", "Text."),
+        ("See https://github.com/example/widgets-fork/issues/3 too.", "See  too."),
+        # References to other repositories become code, so GitHub links nothing.
+        ("Same as example/other#3.", "Same as `example/other#3`."),
+        # Links and references inside the repository stay.
+        (
+            "See [#3](https://github.com/example/widgets/issues/3) and example/widgets#4.",
+            "See [#3](https://github.com/example/widgets/issues/3) and example/widgets#4.",
+        ),
+        (
+            "See https://github.com/example/widgets/pull/5.",
+            "See https://github.com/example/widgets/pull/5.",
+        ),
+        # Link text may hold paired brackets; the destination decides, and a
+        # protocol-relative or relative URL points outside the repository.
+        ("Before ![a [b] c](//evil.example/p.png) after", "Before  after"),
+        ("Read [a [b] c](//evil.example/) first.", "Read a [b] c first."),
+        ("Read [a [b](//evil.example/) c](<//evil.example/y> 'x') first.", "Read a b c first."),
+        ("Read [the guide](docs/guide.md) first.", "Read the guide first."),
+        ("Before ![a [b] c](https://github.com/example/widgets/raw/x.png) after", "Before  after"),
+        (
+            "See [a [b] c](https://github.com/example/widgets/issues/3).",
+            "See [a [b] c](https://github.com/example/widgets/issues/3).",
+        ),
+        # Any other @ is neutralized: after any character, and written as an HTML entity.
+        ("中@bob 你好@carol", "中bob 你好carol"),
+        ("&#64;bob &#x40;carol &commat;dave &#0064;erin", "bob carol dave erin"),
+        (f"你好@{REPORTER} &#64;{REPORTER}", f"你好@{REPORTER} &#64;{REPORTER}"),
+        ("cc @@@bob and @@", "cc bob and @@"),
+        # Link definitions inside block quotes and list items count too, judged by their
+        # destination like any other link.
+        ("see [click][x]\n\n> [x]: //evil.example/", "see [click][x]"),
+        ("see [x]\n\n- [x]: //evil.example/", "see [x]"),
+        ("see [x]\n\n> 1. [x]: <//evil.example/> 'title'", "see [x]"),
+        (f"see [guide]\n\n> [guide]: {GUIDE}", f"see [guide]\n\n> [guide]: {GUIDE}"),
+        # An HTML link without its closing tag, and a closing tag without its link.
+        ('Read <a href="//evil.example/">the docs first.', "Read the docs first."),
+        ("Read <a href=//evil.example/>the <a>docs</a></a> first.", "Read the docs first."),
+        ("Read the docs</a> first.", "Read the docs first."),
+        # Every HTML link goes, its text kept, whatever its attributes hold: only a
+        # Markdown link may stay.
+        (f'Read <a href="{GUIDE}">the guide</a>.', "Read the guide."),
+        (
+            "<a data-href=https://github.com/example/widgets/ href=//evil.example/>x</a>",
+            "x",
+        ),
+        (
+            '<a title="y href=https://github.com/example/widgets/ z" href="//evil.example/">x</a>',
+            "x",
+        ),
+        # A link kept for its destination holds nothing more inside its parentheses.
+        (
+            "Read [a](https://github.com/example/widgets/x [b](//evil.example/)) first.",
+            "Read a first.",
+        ),
+        (
+            "Read [a](<https://github.com/example/widgets/x> ![i](//evil.example/p.png)) first.",
+            "Read a first.",
+        ),
+        (
+            'See [#3](https://github.com/example/widgets/issues/3 "the bug").',
+            'See [#3](https://github.com/example/widgets/issues/3 "the bug").',
+        ),
+        # Autolinks of any scheme, and email autolinks, outside the repository go.
+        ("Read <http:evil.example> and <HTTP:evil.example/x> first.", "Read  and  first."),
+        ("Mail <mailto:bob@evil.example> or <bob@evil.example> now.", "Mail  or  now."),
+        ("Chat on <irc://evil.example/room>.", "Chat on ."),
+        (
+            "See <https://github.com/example/widgets/issues/3>.",
+            "See <https://github.com/example/widgets/issues/3>.",
+        ),
+        # A GitHub URL whose path leaves the repository once normalized is outside it.
+        ("Read [a](https://github.com/example/widgets/../../evil/x) first.", "Read a first."),
+        ("Read [a](https://github.com/example/widgets/%2e%2E/x) first.", "Read a first."),
+        ("Read [a](https://github.com/example/widgets/./x) first.", "Read a first."),
+        ("Read [a](https://github.com/example/widgets\\..\\..\\evil) first.", "Read a first."),
+        ("See https://github.com/example/widgets/../../evil/x too.", "See  too."),
+        # HTML comments go, closed or not, so they cannot split a mention from its @.
+        ("cc @<!-- -->bob and <!-- hidden --> text", "cc bob and  text"),
+        ("text <!-- never closed\n[x](//evil.example/)", "text"),
+        # Every tag of an HTML element goes (the parser's alias <image> included), keeping
+        # the text between: no element can then link or show media.
+        ("a <image src=/o/r/raw/x.png> b", "a  b"),
+        ("a <IMAGE SRC=//e/x> b", "a  b"),
+        ('a <svg><image href="/o/r/raw/x.png"/></svg> b', "a  b"),
+        ('a <iframe src="/o/r"></iframe> b', "a  b"),
+        ('a <object data="/o/r/raw/x.swf">fallback</object> b', "a fallback b"),
+        ("a <embed src=/o/r/raw/x> b", "a  b"),
+        ("a <input type=image src=/o/r/raw/x.png> b", "a  b"),
+        ("a <audio src=/o/r/raw/x.mp3 controls></audio> b", "a  b"),
+        ("a <video poster=/o/r/raw/x.png></video> b", "a  b"),
+        ('a <picture><source srcset="//evil.example/p.png"></picture> b', "a  b"),
+        ("a <Details><summary>s</summary>t</details> b", "a st b"),
+        # Angle brackets around what no HTML element is named stay, as in generics.
+        (
+            "Use List<Integer>, Vec<String> or HashMap<String, Vec<u8>>.",
+            "Use List<Integer>, Vec<String> or HashMap<String, Vec<u8>>.",
+        ),
+    ],
+)
+def test_explanation_is_sanitized(env: Env, explanation: str, expected: str) -> None:
+    assert details(explained(env, explanation)) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@" * 20000 + " ",
+        "&#64;" * 20000 + " ",
+        "](x) " * 8000,
+        ("\\" * 50 + "](x)") * 4000,
+        "[" * 50000 + "](x)",
+        "](" * 50000,
+        "![" * 50000,
+        '<a href="//e">' * 20000,
+        "<<!---->!---->" * 5000,
+        "> " * 50000 + "[x]",
+        "<http:" * 50000,
+        "<bob@" * 50000,
+        "[a](https://github.com/example/widgets/" * 20000,
+    ],
+    ids=[
+        "at-run",
+        "entity-run",
+        "closers",
+        "escaped-closers",
+        "openers",
+        "unclosed-destinations",
+        "image-openers",
+        "unclosed-html-links",
+        "nested-comments",
+        "deep-quote",
+        "scheme-openers",
+        "email-openers",
+        "kept-unclosed-links",
+    ],
+)
+def test_sanitizing_hostile_input_stays_fast(text: str) -> None:
+    """Worst cases of the review, and more of the same kind: the time sanitizing takes
+    must not grow with the square of the input (each one took seconds to minutes)."""
+    started = time.monotonic()
+    for limit in (2000, 200_000):
+        out = sanitize(text, reporter="alice", repo="example/widgets", limit=limit)
+        assert len(out) <= limit
+    assert time.monotonic() - started < 5
+
+
+def test_markup_that_does_not_settle_loses_every_markup_character(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(render, "_MAX_PASSES", 1)
+
+    out = sanitize(
+        "see [docs](https://evil.example/) [@](x)bob &#64;carol ![x](y) <a href=x>z",
+        reporter="alice",
+        repo="example/widgets",
+        limit=2000,
+    )
+
+    assert not set(out) & set("[]()<>!@&")
+    assert "evil" not in out
+
+
+def test_explanation_is_cut_at_2000_characters_by_default(env: Env) -> None:
+    text = details(explained(env, "x" * 3000))
+
+    assert len(text) == 2000
+    assert text == "x" * 1999 + "…"
+
+
+def test_explanation_limit_is_configurable(env: Env) -> None:
+    text = details(explained(env, "word " * 100, explanation_limit=50))
+
+    assert len(text) <= 50
+    assert text.endswith("…")

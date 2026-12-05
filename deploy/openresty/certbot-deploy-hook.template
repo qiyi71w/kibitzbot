@@ -1,0 +1,15 @@
+#!/bin/sh
+# certbot deploy hook for the webhook subdomain: copy the renewed certificate to where the
+# web server reads it, test the configuration, reload. Install as
+# /etc/letsencrypt/renewal-hooks/deploy/<name>.sh (root, 0755). Replace <webhook-domain>,
+# <cert-dir> (host path of the site's certificate directory), <test-command> and
+# <reload-command> (for a containerized openresty: docker exec <container> openresty -t /
+# openresty -s reload). certbot runs it after renewals only: after the first issuance run it
+# once by hand, RENEWED_LINEAGE=/etc/letsencrypt/live/<webhook-domain> <this hook>.
+set -eu
+[ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/<webhook-domain> ] || exit 0
+install -d -m 755 <cert-dir>
+install -m 644 "$RENEWED_LINEAGE/fullchain.pem" <cert-dir>/fullchain.pem
+install -m 600 "$RENEWED_LINEAGE/privkey.pem" <cert-dir>/privkey.pem
+<test-command>
+<reload-command>

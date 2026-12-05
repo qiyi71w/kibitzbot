@@ -1,0 +1,569 @@
+"""Issue comment rendering: a fixed template skeleton plus the agent's explanation.
+
+``render_comment`` turns a report (the structured content of one comment) into Markdown.
+The skeleton headings come in Chinese and English; any other language gets the English
+headings. Agent-written text is cleaned by ``sanitize`` before it is placed in the
+comment: it may @-mention only the Reporter, carries no images, links only within the
+target repository, and is cut to the configured length.
+
+Report keys (all optional except where a kind needs them):
+
+- ``kind``: ``classification``, ``duplicate``, ``reproduction``, ``platform_unavailable``,
+  ``needs_info`` or ``stopped``; any other kind (e.g. ``follow_up``) renders only the
+  generic parts.
+- ``primary``, ``priority``: the Classification; the priority is shown for bugs.
+- ``duplicate_of`` (issue number, ``0`` = none), ``fixed_in``: what the issue duplicates
+  or what already fixed it.
+- ``reproduction``: ``outcome``, ``audit``, ``summary``, ``commands``
+  (``command``/``exit_code``/``output_excerpt``). With ``audit`` ``failed`` the comment
+  says the run was not confirmed and shows none of the summary, commands or
+  ``reproduction_explanation``: nothing of the agent's unconfirmed account.
+- ``platform_unavailable``: ``required_platforms``, ``static_findings``, ``code_refs``
+  (each shown as code, cut to its path and line or symbol).
+- ``needs_info``: ``missing_info``.
+- ``stopped``: ``stop`` (``intended_design`` or ``not_an_issue``) and ``stop_quote``, the
+  Maintainer's words the stop rests on, quoted so the Maintainer can correct a misreading.
+- ``explanation``, ``reproduction_explanation``: the agent's paragraphs for the Reporter.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from kibitzbot.drafts import code_span, fenced
+
+DEFAULT_EXPLANATION_LIMIT = 2000
+"""Characters of agent-written text kept per comment section."""
+
+
+@dataclass(frozen=True, slots=True)
+class CommentStyle:
+    language: str
+    """Reply language; pick it with ``reply_language``."""
+    reporter: str
+    """Login of the Reporter, the only account the comment may @-mention."""
+    repo: str
+    """Target repository (``owner/name``); links may only point into it."""
+    explanation_limit: int = DEFAULT_EXPLANATION_LIMIT
+
+
+def reply_language(profile_language: str | None, source_language: str) -> str:
+    """The comment language: the profile's forced language, else ``source_language``.
+
+    ``source_language`` is the Classification Verdict's ``reply_language`` for a triage
+    comment, or ``detect_language`` of the latest human comment for a Follow-up reply.
+    """
+    return profile_language or source_language
+
+
+_SCRIPTS = (
+    ("ja", re.compile(r"[\u3040-\u30ff]")),
+    ("ko", re.compile(r"[\uac00-\ud7af]")),
+    ("zh", re.compile(r"[\u4e00-\u9fff]")),
+    ("ru", re.compile(r"[\u0400-\u04ff]")),
+)
+
+
+def detect_language(text: str) -> str:
+    """A language code for ``text`` judged by its script; ``en`` for Latin script or none.
+
+    Only the script is reliable without a model: languages written in Latin script all
+    come out as ``en``, and so get the English headings they would get anyway.
+    """
+    for code, script in _SCRIPTS:
+        if len(script.findall(text)) >= 2:
+            return code
+    return "en"
+
+
+@dataclass(frozen=True, slots=True)
+class _Headings:
+    title: str
+    classification: str
+    priority: str
+    duplicate_of: str
+    fixed_in: str
+    reproduction: str
+    reproduced: str
+    not_reproduced: str
+    unconfirmed: str
+    commands: str
+    exit_code: str
+    platform_unavailable: str
+    required_platform: str
+    static_findings: str
+    code_refs: str
+    missing_info: str
+    details: str
+    stopped_intended: str
+    stopped_not_an_issue: str
+    stop_quote: str
+
+
+_ENGLISH = _Headings(
+    title="kibitzbot triage",
+    classification="Classification",
+    priority="Priority",
+    duplicate_of="Duplicate of",
+    fixed_in="Fixed in",
+    reproduction="Reproduction",
+    reproduced="reproduced",
+    not_reproduced="not reproduced",
+    unconfirmed="The execution record did not confirm the claimed reproduction.",
+    commands="Commands to rerun",
+    exit_code="exit code",
+    platform_unavailable="not possible on the available platforms",
+    required_platform="Required platform",
+    static_findings="Static analysis",
+    code_refs="Code references",
+    missing_info="Information needed",
+    details="Details",
+    stopped_intended=(
+        "A Maintainer said this behavior is intended. kibitzbot stops working on this issue."
+    ),
+    stopped_not_an_issue=(
+        "A Maintainer said this is not an issue. kibitzbot stops working on this issue."
+    ),
+    stop_quote="Based on these words from the Maintainer's comment",
+)
+
+_CHINESE = _Headings(
+    title="kibitzbot 分诊结果",
+    classification="分类",
+    priority="优先级",
+    duplicate_of="重复于",
+    fixed_in="已修复于",
+    reproduction="复现",
+    reproduced="已复现",
+    not_reproduced="未复现",
+    unconfirmed="执行记录未能证实所述的复现结果。",
+    commands="可重跑的命令",
+    exit_code="退出码",
+    platform_unavailable="当前平台无法复现",
+    required_platform="所需平台",
+    static_findings="静态检查",
+    code_refs="相关代码",
+    missing_info="需要补充的信息",
+    details="说明",
+    stopped_intended="维护者表示这是有意的设计。kibitzbot 不再处理此 issue。",
+    stopped_not_an_issue="维护者表示这不是问题。kibitzbot 不再处理此 issue。",
+    stop_quote="依据维护者评论中的原话",
+)
+
+_CHINESE_NAMES = ("chinese", "中文", "汉语", "漢語", "简体", "繁體", "繁体")
+
+
+def _headings(language: str) -> _Headings:
+    name = language.strip().casefold()
+    if name.startswith("zh") or any(n in name for n in _CHINESE_NAMES):
+        return _CHINESE
+    return _ENGLISH
+
+
+# Sanitizing ---------------------------------------------------------------------------
+
+_INPUT_FACTOR = 4
+"""``sanitize`` reads at most ``limit`` times this many characters of its input. Cleaning
+only removes text, and ordinary text loses far less than three quarters of itself (a link
+outside the repository keeps its text); past this point nothing could still reach the
+``limit`` characters shown, while every step stays bounded by the input it gets."""
+_MAX_PASSES = 16
+"""Rounds of cleaning before ``sanitize`` gives up on the markup. Ordinary text settles in
+two or three; only constructs nested to join anew after each removal take more."""
+
+_UNESCAPED = r"(?<!\\)((?:\\\\)*)"
+"""Opens an image pattern: its ``!`` is not backslash-escaped (``\\![x]`` is a literal
+``!`` before a link); group 1 keeps the escaped backslashes before it."""
+_LABEL = r"\[([^\]]{1,999})\]"
+"""A link label: at most 999 characters (GFM 0.29-gfm, 4.7), which also bounds every
+match attempt."""
+_MD_IMAGE_REFERENCE = re.compile(_UNESCAPED + r"!\[([^\]]{0,999})\]\[([^\]]{0,999})\]")
+"""``![alt][label]`` and ``![label][]``."""
+_MD_IMAGE_SHORTCUT = re.compile(_UNESCAPED + r"!" + _LABEL + r"(?![\[(])")
+"""``![label]``."""
+_CONTAINERS = r"(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])[ \t]))*[ \t]*"
+"""The markers of the block quotes and list items holding a line (``> - ``)."""
+_DEFINITION_LINE = re.compile(rf"^{_CONTAINERS}{_LABEL}:[^\n]*\n?", re.MULTILINE)
+"""A link reference definition line with its container markers: a definition in a
+container block defines its label for the whole document (GFM 0.29-gfm, 4.7, example
+187)."""
+_LINK_DEFINITION = re.compile(
+    rf"^{_CONTAINERS}\[[^\]]{{1,999}}\]:[ \t]*(<[^<>\n]*>|\S*)[^\n]*", re.MULTILINE
+)
+"""The same line, with the definition's destination."""
+_BRACKETED = re.compile(_LABEL)
+_HTML_COMMENT = re.compile(r"<!--(?:.*?-->|.*)", re.DOTALL)
+"""An HTML comment; one never closed runs to the end of the text."""
+_HTML_ELEMENT_NAMES = """
+    a abbr address area article aside audio b base bdi bdo blockquote body br button
+    canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl
+    dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header
+    hgroup hr html i iframe img input ins kbd label legend li link main map mark math menu
+    meta meter nav noscript object ol optgroup option output p picture pre progress q rp
+    rt ruby s samp script search section select slot small source span strong style sub
+    summary sup svg table tbody td template textarea tfoot th thead time title tr track u
+    ul var video wbr
+    acronym applet basefont bgsound big blink center dir font frame frameset image
+    isindex keygen listing marquee menuitem multicol nextid nobr noembed noframes param
+    plaintext rb rtc spacer strike tt xmp
+"""
+"""Names the HTML parser makes elements of: the WHATWG HTML Standard's element index
+(https://html.spec.whatwg.org/multipage/indices.html#elements-3; ``svg`` and ``math``
+open SVG and MathML), then the obsolete elements it still parses (section 16, "Obsolete
+features"), ``image`` included, which the parser turns into ``<img>``. Any other name
+makes an unknown element, which can neither link nor show media."""
+_HTML_ELEMENTS = frozenset(_HTML_ELEMENT_NAMES.split())
+_HTML_TAG = re.compile(
+    rf"</?(?:{'|'.join(sorted(_HTML_ELEMENTS))})(?=[\t\n\f\r />])", re.IGNORECASE
+)
+"""Start of an opening or closing tag of an element in ``_HTML_ELEMENTS``: the name ends at
+whitespace, ``/`` or ``>`` as the parser reads it (``Vec<u8>`` names no ``u``)."""
+_DESTINATION = re.compile(r"\s*(?:<([^<>\n]*)>|(\S*))")
+"""The URL opening an inline link's ``(...)`` part, before any title."""
+_BRACKET = re.compile(r"[\[\]]")
+_AUTOLINK = re.compile(r"<((?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|www\.)[^<>\x00-\x20]*)>", re.IGNORECASE)
+"""An autolink of any scheme (CommonMark 0.29, 6.5), and ``<www....>``."""
+_EMAIL_AUTOLINK = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+>")
+"""An email autolink (CommonMark 0.29, 6.5), with a looser domain."""
+_BARE_URL = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.IGNORECASE)
+_MENTION = re.compile(
+    r"(?:@|&#0*64;|&#[xX]0*40;|&commat;)++([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9_.-]+)?)?"
+)
+"""A run of ``@`` (also written as HTML entities) and the login or team after it, if any:
+the run is taken whole (possessively), so a run is scanned once whatever follows it, and
+removing it leaves no ``@`` before the name."""
+_MARKUP = str.maketrans("", "", "[]()<>!@&")
+"""What ``sanitize`` removes when the markup does not settle: no link, image, HTML,
+entity or mention can be written without these characters."""
+_CROSS_REFERENCE = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#(\d+)")
+_URL_HOST = re.compile(r"^(?:https?://)?(?:www\.)?", re.IGNORECASE)
+_ENCODED_SEPARATOR = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+_CODE_REF = re.compile(r"[^\s:#()`]+(?::\d+(?:[-:]\d+)*|[:#][^\W\d][\w.:]*)?")
+"""A code ref as shown: the path, then a line (``:12``, ``:12-20``) or a symbol
+(``:lookup``, ``#L12``, ``:Parser::next``); the path is what the static evidence audit
+checks."""
+
+
+def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
+    """Agent-written ``text`` made safe to post on ``repo``.
+
+    Drops HTML comments, closed or not, and the tags of every HTML element (links, images,
+    media, frames, SVG and MathML among them), keeping the text between them; drops
+    images (inline, and reference-style with the definitions only they used); keeps the
+    text of links pointing outside ``repo`` and drops the link, judging each link by its
+    destination whatever its text holds (paired brackets included) and wherever its
+    definition stands (block quotes, list items); keeps no link whose parentheses hold
+    brackets past its destination; drops autolinks of any scheme outside ``repo`` and
+    email autolinks; removes ``@`` from every mention except the Reporter's,
+    wherever it stands and however it is written; turns references to other repositories
+    (``owner/name#12``) into code; then cuts to ``limit`` characters.
+
+    Removing one construct can join the text around it into another (``[@](x)bob``), so
+    the steps repeat until none changes the text. Only the first ``limit`` times
+    ``_INPUT_FACTOR`` characters are read, and every step takes time linear in its input;
+    text still changing after ``_MAX_PASSES`` rounds loses every character markup needs.
+    """
+
+    def keep(url: str) -> bool:
+        return _in_repo(url, repo)
+
+    def mention(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name is None or name.casefold() == reporter.casefold():
+            return match.group(0)
+        return name
+
+    text = text[: limit * _INPUT_FACTOR]
+    for _ in range(_MAX_PASSES):
+        cleaned = _HTML_COMMENT.sub("", text)
+        cleaned = _inline_links(cleaned, keep)
+        cleaned = _drop_image_references(cleaned)
+        cleaned = _html_tags(cleaned)
+        cleaned = _LINK_DEFINITION.sub(
+            lambda m: m.group(0) if keep(m[1].strip("<>")) else "", cleaned
+        )
+        cleaned = _AUTOLINK.sub(lambda m: m.group(0) if keep(m[1]) else "", cleaned)
+        cleaned = _EMAIL_AUTOLINK.sub("", cleaned)
+        cleaned = _BARE_URL.sub(lambda m: m.group(0) if keep(m[0]) else "", cleaned)
+        cleaned = _MENTION.sub(mention, cleaned)
+        if cleaned == text:
+            break
+        text = cleaned
+    else:
+        text = _BARE_URL.sub("", text.translate(_MARKUP))
+    text = _CROSS_REFERENCE.sub(
+        lambda m: m.group(0) if m.group(1).casefold() == repo.casefold() else code_span(m[0]),
+        text,
+    )
+    return _truncate(text.strip(), limit)
+
+
+def _inline_links(text: str, keep: Callable[[str], bool]) -> str:
+    """``text`` without inline images, and with the text alone of each inline link whose
+    destination ``keep`` refuses (protocol-relative and relative ones included).
+
+    Every unescaped ``](`` ends a link's text, which may hold paired brackets: the text
+    opens at the ``[`` balancing it, and an unescaped ``!`` before that makes an image.
+    A ``](`` with no such ``[`` loses its destination unless ``keep`` takes it, so no
+    link survives whatever bracket nesting or code span Markdown would read around it.
+    A link whose ``(...)`` holds a bracket is not kept, whatever its destination: what
+    follows the destination there may be no title, so Markdown makes no link of it and
+    reads the brackets as links of their own.
+
+    One scan pairs the brackets and parentheses; each ``](`` is then judged once, and
+    what goes is marked and dropped together at the end.
+    """
+    if "](" not in text:
+        return text
+    openers: dict[int, int] = {}
+    """Unescaped ``]`` -> the unescaped ``[`` balancing it."""
+    closers: dict[int, int] = {}
+    """Unescaped ``(`` -> the unescaped ``)`` balancing it."""
+    brackets: list[int] = []
+    parens: list[int] = []
+    backslashes = 0
+    for index, char in enumerate(text):
+        if char == "\\":
+            backslashes += 1
+            continue
+        if backslashes % 2 == 0:
+            if char == "[":
+                brackets.append(index)
+            elif char == "]" and brackets:
+                openers[index] = brackets.pop()
+            elif char == "(":
+                parens.append(index)
+            elif char == ")" and parens:
+                closers[parens.pop()] = index
+        backslashes = 0
+    drop = [0] * (len(text) + 1)
+
+    def mark(start: int, end: int) -> None:
+        drop[start] += 1
+        drop[end] -= 1
+
+    start = 0
+    while (close := text.find("](", start)) >= 0:
+        if _escaped(text, close):
+            start = close + 1
+            continue
+        closing = closers.get(close + 1)
+        if closing is not None:
+            url = _url(_DESTINATION.match(text, close + 2, closing))
+            end = closing + 1
+        else:
+            match = _DESTINATION.match(text, close + 2)
+            url, end = _url(match), match.end()
+        opener = openers.get(close)
+        if opener and text[opener - 1] == "!" and not _escaped(text, opener - 1):
+            mark(opener - 1, end)
+        elif keep(url) and not _BRACKET.search(text, close + 2, end):
+            pass
+        elif opener is None:
+            mark(close + 1, end)
+        else:
+            mark(opener, opener + 1)
+            mark(close, end)
+        start = max(end, close + 1)
+    kept: list[str] = []
+    depth = 0
+    for index, char in enumerate(text):
+        depth += drop[index]
+        if not depth:
+            kept.append(char)
+    return "".join(kept)
+
+
+def _escaped(text: str, index: int) -> bool:
+    """Whether an odd run of backslashes precedes ``text[index]``."""
+    before = index
+    while before > 0 and text[before - 1] == "\\":
+        before -= 1
+    return (index - before) % 2 == 1
+
+
+def _url(match: re.Match[str]) -> str:
+    return match.group(1) if match.group(1) is not None else match.group(2)
+
+
+def _html_tags(text: str) -> str:
+    """``text`` without the tags of the elements in ``_HTML_ELEMENTS``, the text between
+    them kept. A tag runs to the next ``>``; without one it is not a tag."""
+    parts: list[str] = []
+    done = 0
+    for match in _HTML_TAG.finditer(text):
+        if match.start() < done:
+            continue
+        end = text.find(">", match.end())
+        if end < 0:
+            break
+        parts.append(text[done : match.start()])
+        done = end + 1
+    return "".join(parts) + text[done:] if parts else text
+
+
+def _drop_image_references(text: str) -> str:
+    """``text`` without reference-style images, nor the definitions no remaining link
+    refers to. Brackets whose label has no definition are text, not an image."""
+    defined = {_label(label) for label in _DEFINITION_LINE.findall(text)}
+    labels: set[str] = set()
+
+    def drop(match: re.Match[str], label: str) -> str:
+        if _label(label) not in defined:
+            return match.group(0)
+        labels.add(_label(label))
+        return match.group(1)
+
+    text = _MD_IMAGE_REFERENCE.sub(lambda m: drop(m, m.group(3) or m.group(2)), text)
+    text = _MD_IMAGE_SHORTCUT.sub(lambda m: drop(m, m.group(2)), text)
+    if not labels:
+        return text
+    body = _DEFINITION_LINE.sub("", text)
+    unused = labels - {_label(label) for label in _BRACKETED.findall(body)}
+    return _DEFINITION_LINE.sub(lambda m: "" if _label(m.group(1)) in unused else m.group(0), text)
+
+
+_LABEL_LINE = re.compile(rf"\n{_CONTAINERS}")
+"""A line break inside a label, with the container markers opening the next line."""
+
+
+def _label(label: str) -> str:
+    """A link label as Markdown matches it: case and runs of whitespace do not matter, nor
+    the container markers opening each later line of a label in a block quote or list item
+    (``[foo\\n> bar]`` in a block quote is ``[foo bar]``)."""
+    return " ".join(_LABEL_LINE.sub(" ", label).split()).casefold()
+
+
+def _in_repo(url: str, repo: str) -> bool:
+    """Whether ``url`` is an absolute GitHub URL inside ``repo``. A path a browser would
+    normalize (``.`` or ``..`` segments, backslashes, percent-encoded dots or slashes) may
+    leave the repository and counts as outside."""
+    if not re.match(r"(?:https?://|www\.)", url, re.IGNORECASE):
+        return False
+    rest = _URL_HOST.sub("", url).casefold()
+    path = re.split(r"[?#]", rest, maxsplit=1)[0]
+    if "\\" in path or _ENCODED_SEPARATOR.search(path):
+        return False
+    if any(segment in (".", "..") for segment in path.split("/")):
+        return False
+    base = f"github.com/{repo.casefold()}"
+    return rest == base or (rest.startswith(base) and rest[len(base)] in "/#?")
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+# Rendering ----------------------------------------------------------------------------
+
+
+def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
+    """The issue comment for ``report``: skeleton first, the explanation last."""
+    h = _headings(style.language)
+
+    def clean(text: str) -> str:
+        return sanitize(
+            text, reporter=style.reporter, repo=style.repo, limit=style.explanation_limit
+        )
+
+    def line(text: str) -> str:
+        return " ".join(clean(text).split())
+
+    lines = [f"### {h.title}", ""]
+    primary = report.get("primary")
+    if primary:
+        heading = f"**{h.classification}:** {code_span(primary)}"
+        if primary == "bug" and report.get("priority"):
+            heading += f" · **{h.priority}:** {code_span(report['priority'])}"
+        lines += [heading, ""]
+    if report.get("duplicate_of"):
+        lines += [f"**{h.duplicate_of}:** #{int(report['duplicate_of'])}", ""]
+    if report.get("fixed_in"):
+        lines += [f"**{h.fixed_in}:** {line(report['fixed_in'])}", ""]
+    sections: Mapping[str, Callable[[], list[str]]] = {
+        "reproduction": lambda: _reproduction(report, h, clean, style.explanation_limit),
+        "platform_unavailable": lambda: _platform_unavailable(report, h, clean, line),
+        "stopped": lambda: _stopped(report, h, clean),
+    }
+    if report.get("kind") in sections:
+        lines += sections[report["kind"]]()
+    missing = [line(item) for item in report.get("missing_info") or ()]
+    if missing := [item for item in missing if item]:
+        lines += [f"**{h.missing_info}:**", "", *(f"- {item}" for item in missing), ""]
+    paragraphs = [report.get("explanation") or ""]
+    if not _unconfirmed(report):
+        paragraphs.append(report.get("reproduction_explanation") or "")
+    explanation = clean("\n\n".join(p.strip() for p in paragraphs if p.strip()))
+    if explanation:
+        lines += [f"**{h.details}:**", "", explanation, ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _stopped(report: Mapping[str, Any], h: _Headings, clean: Callable[[str], str]) -> list[str]:
+    notice = (
+        h.stopped_intended if report.get("stop") == "intended_design" else h.stopped_not_an_issue
+    )
+    lines = [notice, ""]
+    quote = clean(report.get("stop_quote") or "")
+    if quote:
+        lines += [f"**{h.stop_quote}:**", "", *(f"> {row}" for row in quote.splitlines()), ""]
+    return lines
+
+
+def _reproduction(
+    report: Mapping[str, Any], h: _Headings, clean: Callable[[str], str], limit: int
+) -> list[str]:
+    reproduced = report.get("outcome") == "reproduced"
+    lines = [f"**{h.reproduction}:** {h.reproduced if reproduced else h.not_reproduced}", ""]
+    if _unconfirmed(report):
+        # The audit did not confirm the run: none of the agent's account of it is shown.
+        return [*lines, h.unconfirmed, ""]
+    if report.get("summary") and (summary := clean(report["summary"])):
+        lines += [summary, ""]
+    commands = report.get("commands") or []
+    if commands:
+        lines += [f"**{h.commands}:**", ""]
+    for command in commands:
+        output = _truncate(command["output_excerpt"].rstrip(), limit)
+        lines += [
+            fenced(f"$ {command['command']}\n{output}".rstrip(), "console"),
+            f"{h.exit_code}: {code_span(str(command['exit_code']))}",
+            "",
+        ]
+    return lines
+
+
+def _unconfirmed(report: Mapping[str, Any]) -> bool:
+    return report.get("audit") == "failed"
+
+
+def _platform_unavailable(
+    report: Mapping[str, Any],
+    h: _Headings,
+    clean: Callable[[str], str],
+    line: Callable[[str], str],
+) -> list[str]:
+    platforms = ", ".join(code_span(line(p)) for p in report.get("required_platforms") or ())
+    lines = [
+        f"**{h.reproduction}:** {h.platform_unavailable}",
+        "",
+        f"**{h.required_platform}:** {platforms}",
+        "",
+    ]
+    if report.get("static_findings") and (findings := clean(report["static_findings"])):
+        lines += [f"**{h.static_findings}:**", "", findings, ""]
+    refs = [ref for ref in map(_code_ref, report.get("code_refs") or ()) if ref]
+    if refs:
+        lines += [f"**{h.code_refs}:** " + ", ".join(code_span(ref) for ref in refs), ""]
+    return lines
+
+
+def _code_ref(ref: str) -> str | None:
+    """``ref`` as shown in a comment: its path and line or symbol, nothing after them."""
+    match = _CODE_REF.match(ref.strip().strip("`"))
+    return match.group(0) if match else None
