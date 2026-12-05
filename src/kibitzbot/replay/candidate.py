@@ -80,7 +80,9 @@ def load_candidate(directory: Path, repo: str) -> Candidate:
         raise CandidateError(f"{path}: changed while it was read (now for {profile.repo})")
     try:
         image = images.exec_image(profile.exec_image, root)
-    except (OSError, UnicodeDecodeError) as exc:
+    except OSError as exc:
+        raise CandidateError(f"{exc.filename}: {exc.strerror}") from None
+    except UnicodeDecodeError as exc:
         where = root / images.PROFILE_IMAGES_DIR / profile.exec_image / images.EGRESS_FILE
         raise CandidateError(f"{where}: cannot read: {exc}") from None
     if image.definition is not None:

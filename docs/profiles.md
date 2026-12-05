@@ -157,28 +157,35 @@ profile 或事实报告已存在时命令拒绝执行，不覆盖。同一个提
 
 ### 3. 核对
 
-每次改完草稿，把它装进候选目录：由 `kibitz` 读出草稿，经管道交给 root 写进候选目录。先装 profile：
+每次改完草稿，把它装进候选目录。草稿先由 `kibitz` 读进运营者自己的临时文件，读取成功后再由 root 从临时文件装进候选目录：root 不解析草稿目录里的路径，读取失败时候选目录保持原样。先装 profile：
 
 ```bash
-sudo -u kibitz cat /var/lib/kibitz/onboarding/<owner>/<name>.yaml | sudo sh -c 'set -e
+(T=$(mktemp); trap 'rm -f "$T"' EXIT
+sudo -u kibitz cat /var/lib/kibitz/onboarding/<owner>/<name>.yaml > "$T" && sudo sh -c 'set -e
 C=/etc/kibitz/candidate
 install -d -o root -g kibitz -m 0750 "$C/<owner>"
-install -o root -g kibitz -m 0640 /dev/stdin "$C/<owner>/<name>.yaml"'
+install -o root -g kibitz -m 0640 "$1" "$C/<owner>/<name>.yaml"' sh "$T")
 ```
 
-profile 有自己的镜像目录时，再把候选目录里的整个镜像目录换成草稿里的这一份。`tar -h` 以 `kibitz` 的身份读草稿，把其中的符号链接换成它指向的文件内容，root 只解包：
+profile 有自己的镜像目录时，再把候选目录里的整个镜像目录换成草稿里的这一份。`tar -h` 以 `kibitz` 的身份打包，把符号链接换成它指向的文件内容，有文件读不了时整条命令失败。root 把包解到候选目录里只有 root 能进的暂存目录，确认里面只有普通文件和目录、整理好所有者和权限之后，才换下旧的镜像目录：
 
 ```bash
-sudo -u kibitz tar -C /var/lib/kibitz/onboarding/images -chf - <镜像名> | sudo sh -c 'set -e
+(T=$(mktemp); trap 'rm -f "$T"' EXIT
+sudo -u kibitz tar -C /var/lib/kibitz/onboarding/images -chf - <镜像名> > "$T" && sudo sh -c 'set -e
 C=/etc/kibitz/candidate I=<镜像名>
 install -d -o root -g kibitz -m 0750 "$C/images"
+S=$(mktemp -d "$C/images/.new-XXXXXX")
+trap "rm -rf \"$S\"" EXIT
+tar -C "$S" -xpf "$1" --no-same-owner "$I"
+[ -z "$(find "$S/$I" ! -type f ! -type d -print)" ] \
+  || { echo "$I: only regular files and directories are allowed" >&2; exit 1; }
+chown -R root:kibitz "$S/$I"
+chmod -R a-st,go-w,g+rX "$S/$I"
 rm -rf "$C/images/$I"
-tar -C "$C/images" -xpf - --no-same-owner "$I"
-chown -R root:kibitz "$C/images/$I"
-chmod -R go-w,g+rX "$C/images/$I"'
+mv "$S/$I" "$C/images/$I"' sh "$T")
 ```
 
-服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录。Docker 的 `COPY` 会把构建上下文里的权限位带进镜像，复制进去的文件归 root；Exec 镜像按约定以 uid 10001 运行，Dockerfile 在 `USER 10001` 之后执行的脚本要靠 other 的执行位。所以复制时保留草稿的权限位，只去掉组和其他人的写权限、让组 `kibitz` 能读，不统一改成 0640/0750。第 5 步部署时原样保留这些权限位，冒烟构建和部署后构建用的输入就一致。
+服务构建时用的是目录里的全部文件，包括点文件（如 `.dockerignore`）和子目录，镜像标签也按全部文件的内容计算，所以要复制整个目录。Docker 的 `COPY` 会把构建上下文里的权限位带进镜像，复制进去的文件归 root；Exec 镜像按约定以 uid 10001 运行，Dockerfile 在 `USER 10001` 之后执行的脚本要靠 other 的执行位。所以复制时保留草稿的权限位，只去掉 setuid、setgid、粘滞位和组与其他人的写权限、让组 `kibitz` 能读，不统一改成 0640/0750。第 5 步部署时原样保留这些权限位，冒烟构建和部署后构建用的输入就一致。
 
 然后核对：
 

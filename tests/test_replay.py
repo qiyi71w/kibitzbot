@@ -1423,6 +1423,12 @@ def _undecodable_allowlist(root: Path) -> str:
     return f"{allowlist}: cannot read"
 
 
+def _unreadable_image_file(root: Path) -> str:
+    dockerfile = root / "images" / "widgets" / "Dockerfile"
+    dockerfile.chmod(0o000)
+    return f"{dockerfile}: Permission denied"
+
+
 @pytest.mark.usefixtures("trusted")
 @pytest.mark.parametrize(
     "spoil",
@@ -1440,6 +1446,13 @@ def _undecodable_allowlist(root: Path) -> str:
         pytest.param(lambda root, _: _linked(root), id="symlink-in-image"),
         pytest.param(lambda root, _: _symlinked(root), id="candidate-dir-is-a-symlink"),
         pytest.param(lambda root, _: _undecodable_allowlist(root), id="undecodable-allowlist"),
+        pytest.param(
+            lambda root, _: _unreadable_image_file(root),
+            id="unreadable-image-file",
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root reads a file whatever its mode"
+            ),
+        ),
         pytest.param(lambda root, _: _unknown_label(root), id="label-not-in-repository"),
     ],
 )
