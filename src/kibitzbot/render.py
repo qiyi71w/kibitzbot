@@ -32,7 +32,11 @@ import bisect
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from html import unescape
 from typing import Any
+
+import cmarkgfm
+from cmarkgfm.cmark import Options
 
 from kibitzbot.drafts import code_span, fenced
 
@@ -248,15 +252,24 @@ _CODE_REF = re.compile(r"[^\s:#()`]+(?::\d+(?:[-:]\d+)*|[:#][^\W\d][\w.:]*)?")
 checks."""
 _SLOT_CHARS = re.compile("[\ue000\ue001]")
 """The private-use characters that delimit a code slot; removed from the input first."""
-_SLOT = re.compile("\ue000(\\d{1,9})>?\ue001")
-"""Where a protected code segment stood while the prose around it was cleaned."""
-_FENCE_OPEN = re.compile(r"( {0,3})(`{3,}|~{3,})(.*)")
-"""A fenced code block's opening line outside any container block."""
+_SLOT = re.compile("\ue000(\\d{1,9})\ue001")
+"""Where a code segment stands while the prose around it is cleaned."""
+_LINE_ENDING = re.compile(r"\r\n?")
+"""A line ending other than a line feed; GitHub reads a lone carriage return as one too."""
+_FENCE_OPEN = re.compile(r"((?:[ ]{0,3}>[ ]?+)*+)([ ]*+)(`{3,}|~{3,})(.*)")
+"""A fenced code block's opening line: block quote markers, indentation, fence, info. A
+marker takes the space after it (CommonMark 0.31, 5.1), so nothing is read two ways."""
+_QUOTE_MARKER = r"[ ]{0,3}>[ ]?+"
 _INFO = re.compile(r"[\w+#.-]{1,32}")
 """An info string (language name) kept on a fenced block written anew."""
 _TICKS = re.compile(r"`+")
 _HTML_BLOCK_START = re.compile(rf"^({_CONTAINERS})<(?=[A-Za-z/!?])", re.MULTILINE)
 """A ``<`` opening a line (inside its container blocks) the way an HTML block starts."""
+_RENDERED_CODE = re.compile(
+    r"<pre[^>]*><code[^>]*>(.*?)</code></pre>|<code>(.*?)</code>", re.DOTALL
+)
+"""A code element of cmark-gfm's HTML (which leaves raw HTML out): a block (group 1) or
+inline code (group 2), its text escaped."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,18 +279,22 @@ class _Code:
     text: str
     info: str | None
     """A fenced block's info string (``""`` for none); ``None`` for inline code."""
+    lead: str = ""
+    """What opens each line of a fenced block: its block quote markers and indentation."""
 
 
-def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
-    """Agent-written ``text`` made safe to post on ``repo``.
+def sanitize(text: str, *, reporter: str, repo: str, limit: int, one_line: bool = False) -> str:
+    """Agent-written ``text`` made safe to post on ``repo``; with ``one_line``, its words
+    joined on one line.
 
-    Code is kept as written: inline code on one line (none holding ``|``, which would split
-    a table cell) and fenced code blocks outside container blocks are set apart, the rest
-    is cleaned, and the code is put back between delimiters longer than any backtick run
-    of the result, so GitHub shows it as code however the agent's own delimiters would
-    have been read. Nothing in code links, shows media or mentions anyone.
+    Code is kept as written: inline code on one line and fenced code blocks (in block
+    quotes and list items too; none with ``one_line``) are set apart, the rest is cleaned,
+    and the code is put back between delimiters longer than any backtick run of the
+    result. GitHub's parser (cmark-gfm) then reads the result: unless it finds exactly
+    that code, in order, and no other, the whole text is cleaned instead, code included.
+    So code shows as code, and nothing outside code escapes the cleaning.
 
-    In the prose, drops HTML comments, closed or not, and the tags of every HTML element
+    The cleaning drops HTML comments, closed or not, and the tags of every HTML element
     (links, images, media, frames, SVG and MathML among them), keeping the text between
     them; drops images (inline, and reference-style with the definitions only they used);
     keeps the text of links pointing outside ``repo`` and drops the link, judging each link
@@ -287,30 +304,45 @@ def sanitize(text: str, *, reporter: str, repo: str, limit: int) -> str:
     email autolinks; removes ``@`` from every mention except the Reporter's, wherever it
     stands and however it is written; turns references to other repositories
     (``owner/name#12``) into code; escapes a ``<`` opening a line, so no HTML block starts
-    (in one, code delimiters would be plain text). Then cuts to ``limit`` characters, never
-    inside a code delimiter.
+    (one could hold the rest of the comment, template and code included, as raw HTML).
+    Then cuts to ``limit`` characters, never inside code.
 
-    A code segment holding ``>`` leaves a ``>`` in its place while the prose is cleaned: a
-    tag or autolink the prose opens before it and GitHub would close inside it goes, with
-    the code. Removing one construct can join the text around it into another
-    (``[@](x)bob``), so the steps repeat until none changes the text. Only the first
-    ``limit`` times ``_INPUT_FACTOR`` characters are read, and every step takes time linear
-    in its input; prose still changing after ``_MAX_PASSES`` rounds loses every character
-    markup needs.
+    Removing one construct can join the text around it into another (``[@](x)bob``), so
+    the steps repeat until none changes the text. Only the first ``limit`` times
+    ``_INPUT_FACTOR`` characters are read, and every step takes time linear in its input;
+    prose still changing after ``_MAX_PASSES`` rounds loses every character markup needs.
     """
 
     def keep(url: str) -> bool:
         return _in_repo(url, repo)
 
-    text = _SLOT_CHARS.sub("", text[: limit * _INPUT_FACTOR])
-    prose, codes = _protect_code(text)
-    prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep)
-    prose = _escape_html_block_starts(prose, keep)
-    return _assemble(prose, codes, limit)
+    text = _SLOT_CHARS.sub("", _LINE_ENDING.sub("\n", text[: limit * _INPUT_FACTOR]))
+    if one_line:
+        text = " ".join(text.split())
+    prose, codes = _protect_code(text, fences=not one_line)
+
+    def protect(reference: str) -> str:
+        codes.append(_Code(reference, None))
+        return f"\ue000{len(codes) - 1}\ue001"
+
+    prose = _clean_markup(prose, reporter=reporter, repo=repo, keep=keep, code=protect)
+    result, shown = _assemble(_escape_html_block_starts(prose, keep).strip(), codes, limit)
+    if _rendered_code(result) == shown:
+        return result
+    prose = _clean_markup(text, reporter=reporter, repo=repo, keep=keep, code=code_span)
+    return _truncate(_escape_html_block_starts(prose, keep).strip(), limit)
 
 
-def _clean_markup(text: str, *, reporter: str, repo: str, keep: Callable[[str], bool]) -> str:
-    """The prose steps of ``sanitize``, up to the references to other repositories."""
+def _clean_markup(
+    text: str,
+    *,
+    reporter: str,
+    repo: str,
+    keep: Callable[[str], bool],
+    code: Callable[[str], str],
+) -> str:
+    """The prose steps of ``sanitize``, up to the references to other repositories, which
+    ``code`` writes as code."""
 
     def mention(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -336,38 +368,45 @@ def _clean_markup(text: str, *, reporter: str, repo: str, keep: Callable[[str], 
     else:
         text = _BARE_URL.sub("", text.translate(_MARKUP))
     return _CROSS_REFERENCE.sub(
-        lambda m: m.group(0) if m.group(1).casefold() == repo.casefold() else code_span(m[0]),
+        lambda m: m.group(0) if m.group(1).casefold() == repo.casefold() else code(m[0]),
         text,
     )
 
 
-def _protect_code(text: str) -> tuple[str, list[_Code]]:
-    """``text`` with each code segment replaced by a slot, and the segments by number."""
+def _protect_code(text: str, *, fences: bool) -> tuple[str, list[_Code]]:
+    """``text`` with each code segment replaced by a slot, and the segments by number.
+
+    A fenced block runs to its closing fence, or to the end of its block quote or of the
+    text; its lines are kept without their quote markers and indentation. Whether GitHub
+    reads it the same way is checked on the result."""
     codes: list[_Code] = []
 
     def slot(code: _Code) -> str:
         codes.append(code)
-        closer = ">" if ">" in code.text else ""
-        return f"\ue000{len(codes) - 1}{closer}\ue001"
+        return f"\ue000{len(codes) - 1}\ue001"
 
     lines = text.split("\n")
     prose: list[str] = []
     index = 0
     while index < len(lines):
-        opening = _FENCE_OPEN.fullmatch(lines[index])
-        if opening and not (opening[2][0] == "`" and "`" in opening[3]):
-            indent, fence = len(opening[1]), opening[2]
-            closing = re.compile(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+        opening = _FENCE_OPEN.fullmatch(lines[index]) if fences else None
+        if opening and not (opening[3][0] == "`" and "`" in opening[4]):
+            indent, fence = len(opening[2]), opening[3]
+            inside = re.compile(rf"(?:{_QUOTE_MARKER}){{{opening[1].count('>')}}}")
+            closing = re.compile(
+                rf" {{0,{indent + 3}}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*"
+            )
             body: list[str] = []
             index += 1
-            while index < len(lines) and not closing.fullmatch(lines[index]):
-                line = lines[index]
-                body.append(line[min(indent, len(line) - len(line.lstrip(" "))) :])
+            while index < len(lines) and (marked := inside.match(lines[index])):
+                line = lines[index][marked.end() :]
                 index += 1
-            index += 1
-            words = opening[3].split()
+                if closing.fullmatch(line):
+                    break
+                body.append(line[min(indent, len(line) - len(line.lstrip(" "))) :])
+            words = opening[4].split()
             info = words[0] if words and _INFO.fullmatch(words[0]) else ""
-            prose.append(slot(_Code("\n".join(body), info)))
+            prose.append(slot(_Code("\n".join(body), info, opening[1] + opening[2])))
             continue
         prose.append(_protect_inline_code(lines[index], slot))
         index += 1
@@ -396,10 +435,8 @@ def _protect_inline_code(line: str, slot: Callable[[_Code], str]) -> str:
             number += 1
             continue
         closer = later[position]
-        content = line[end : runs[closer][0]]
-        if "|" not in content:
-            parts += [line[done:opener], slot(_Code(content, None))]
-            done = runs[closer][1]
+        parts += [line[done:opener], slot(_Code(line[end : runs[closer][0]], None))]
+        done = runs[closer][1]
         number = closer + 1
     return "".join(parts) + line[done:]
 
@@ -417,11 +454,11 @@ def _escape_html_block_starts(text: str, keep: Callable[[str], bool]) -> str:
     return _HTML_BLOCK_START.sub(escape, text)
 
 
-def _assemble(prose: str, codes: list[_Code], limit: int) -> str:
+def _assemble(prose: str, codes: list[_Code], limit: int) -> tuple[str, list[tuple[bool, str]]]:
     """``prose`` with each slot replaced by its code between delimiters no backtick run of
-    the whole can close, cut to ``limit`` characters outside any delimiter. A slot the
-    cleaning broke loses its code; what is left of it becomes U+FFFD, which no markup
-    pattern holds either."""
+    the whole can close, cut to ``limit`` characters outside any delimiter; and the code as
+    GitHub should read it back, in order. A slot the cleaning broke loses its code; what is
+    left of it becomes U+FFFD, which no markup pattern holds either."""
     longest = max(
         (len(run) for part in (prose, *(c.text for c in codes)) for run in _TICKS.findall(part)),
         default=0,
@@ -431,80 +468,124 @@ def _assemble(prose: str, codes: list[_Code], limit: int) -> str:
 
     def render(code: _Code, text: str) -> str:
         if code.info is None:
-            pad = " " if text.startswith("`") or text.endswith("`") else ""
+            pad = " " if text[:1] == "`" or text[-1:] == "`" else ""
             return f"{ticks}{pad}{text}{pad}{ticks}"
-        return f"{fence}{code.info}\n{text}\n{fence}"
+        rows = (fence + code.info, *text.split("\n"), fence)
+        return "\n".join(code.lead + row for row in rows)
 
-    pieces: list[str | _Code] = []
-    used: set[int] = set()
-    done = 0
-    for match in _SLOT.finditer(prose):
-        pieces.append(prose[done : match.start()])
-        number = int(match[1])
-        if number < len(codes) and number not in used:
-            used.add(number)
-            pieces.append(codes[number])
-        done = match.end()
-    pieces.append(prose[done:])
-
-    # What joins code to its neighbours: a backslash or backtick next to an inline code
-    # delimiter would change its run; a fenced block stands between blank lines.
+    # The pieces in order, each with what joins it to the text before: a backslash or
+    # backtick next to an inline code delimiter would change its run. Rendering stops
+    # once past the limit, so its work stays linear in the input.
     parts: list[tuple[str, str, _Code | None]] = []
+    size = 0
+    done = 0
     tail = ""
-    previous: _Code | None = None
-    for piece in pieces:
-        lead = ""
-        if isinstance(piece, _Code):
-            body = render(piece, piece.text)
-            if piece.info is None:
-                lead = " " if tail[-1:] in ("\\", "`") and tail else ""
-            elif tail and not tail.endswith("\n\n"):
-                lead = "\n" if tail.endswith("\n") else "\n\n"
-            previous = piece
-        else:
-            body = _SLOT_CHARS.sub("\ufffd", piece)
-            if previous is not None and body:
-                if previous.info is None:
-                    lead = " " if body.startswith("`") else ""
-                elif not body.startswith("\n\n"):
-                    lead = "\n" if body.startswith("\n") else "\n\n"
-                previous = None
-        parts.append((lead, body, piece if isinstance(piece, _Code) else None))
-        tail = (tail + lead + body)[-2:]
+    after_inline = False
+    used: set[int] = set()
+    slots = _SLOT.finditer(prose)
+    while size <= limit:
+        match = next(slots, None)
+        text = _SLOT_CHARS.sub("\ufffd", prose[done : match.start() if match else len(prose)])
+        if text:
+            lead = " " if after_inline and text[0] == "`" else ""
+            parts.append((lead, text, None))
+            size += len(lead) + len(text)
+            tail, after_inline = text[-1], False
+        if match is None:
+            break
+        done = match.end()
+        number = int(match[1])
+        if number >= len(codes) or number in used:
+            continue
+        used.add(number)
+        code = codes[number]
+        body = render(code, code.text)
+        lead = " " if code.info is None and tail in ("\\", "`") else ""
+        parts.append((lead, body, code))
+        size += len(lead) + len(body)
+        tail, after_inline = body[-1], code.info is None
 
-    whole = "".join(lead + body for lead, body, _ in parts).strip()
-    if len(whole) <= limit:
-        return whole
+    if size <= limit:
+        whole = "".join(lead + body for lead, body, _ in parts)
+        return whole, [_read_back(code, code.text) for _, _, code in parts if code is not None]
     # The cut text ends in "…", or in a line break and "…" after a fenced block.
     room = limit - 1
     out = ""
+    shown: list[tuple[bool, str]] = []
     last: _Code | None = None
     for lead, body, code in parts:
-        if not out:
-            lead, body = "", body.lstrip()
         block = code is not None and code.info is not None
-        if len(out) + len(lead + body) <= room - block:
+        if len(out) + len(lead) + len(body) <= room - block:
             out += lead + body
+            if code is not None:
+                shown.append(_read_back(code, code.text))
             if body.strip():
                 last = code
             continue
-        space = room - len(out)
         if code is None:
-            cut = (lead + body)[:space]
+            cut = (lead + body)[: room - len(out)]
             out += cut
             if cut.strip():
                 last = None
             break
-        space -= block
-        text = code.text[: max(0, space - len(lead + render(code, "")))]
-        while text and len(lead + render(code, text)) > space:
-            text = text[:-1]
-        if text:
-            out, last = out + lead + render(code, text), code
+        kept = _fit(code, room - len(out) - len(lead) - block, render)
+        if kept:
+            out += lead + render(code, kept)
+            shown.append(_read_back(code, kept))
+            last = code
         break
     if last is not None and last.info is not None:
-        return out.rstrip() + "\n…"
-    return out.rstrip() + "…"
+        return out.rstrip() + "\n…", shown
+    return out.rstrip() + "…", shown
+
+
+def _fit(code: _Code, space: int, render: Callable[[_Code, str], str]) -> str:
+    """The longest start of ``code``'s text that ``render`` writes in at most ``space``
+    characters ("" when none fits)."""
+    room = space - len(render(code, ""))
+    if code.info is None:
+        if code.text[:1] == "`":
+            room -= 2  # padded at both ends
+        kept = code.text[: max(room, 0)]
+        if kept[-1:] == "`" and code.text[:1] != "`":
+            kept = code.text[: max(room - 2, 0)]
+        return kept
+    # Each character takes one; a line break also repeats the block's lead.
+    used = 0
+    for index, char in enumerate(code.text):
+        used += 1 + (len(code.lead) if char == "\n" else 0)
+        if used > room:
+            return code.text[:index]
+    return code.text
+
+
+def _read_back(code: _Code, text: str) -> tuple[bool, str]:
+    """What GitHub reads in ``code`` written with ``text``: whether it is a block, and its
+    content. A block's lines each end in a line break; inline code loses a space at both
+    ends when it has one at both and is not all spaces (CommonMark 0.31, 6.1), which is
+    also what drops the padding ``_assemble`` puts around a backtick at either end."""
+    if code.info is not None:
+        return True, text + "\n"
+    padded = text[:1] == "`" or text[-1:] == "`"
+    if not padded and text[:1] == " " == text[-1:] and text.strip(" "):
+        return False, text[1:-1]
+    return False, text
+
+
+def _rendered_code(markdown: str) -> list[tuple[bool, str]] | None:
+    """The code GitHub's parser (cmark-gfm) finds in ``markdown``, in order: whether each
+    is a block, and its content; ``None`` when it cannot read the text (lone surrogates,
+    which JSON can carry)."""
+    try:
+        html = cmarkgfm.github_flavored_markdown_to_html(
+            markdown, options=Options.CMARK_OPT_FOOTNOTES
+        )
+    except UnicodeEncodeError:
+        return None
+    return [
+        (match[1] is not None, unescape(match[1] if match[1] is not None else match[2]))
+        for match in _RENDERED_CODE.finditer(html)
+    ]
 
 
 def _inline_links(text: str, keep: Callable[[str], bool]) -> str:
@@ -678,7 +759,13 @@ def render_comment(report: Mapping[str, Any], style: CommentStyle) -> str:
         )
 
     def line(text: str) -> str:
-        return " ".join(clean(text).split())
+        return sanitize(
+            text,
+            reporter=style.reporter,
+            repo=style.repo,
+            limit=style.explanation_limit,
+            one_line=True,
+        )
 
     lines = [f"### {h.title}", ""]
     primary = report.get("primary")
@@ -717,7 +804,7 @@ def _stopped(report: Mapping[str, Any], h: _Headings, clean: Callable[[str], str
     lines = [notice, ""]
     quote = clean(report.get("stop_quote") or "")
     if quote:
-        lines += [f"**{h.stop_quote}:**", "", *(f"> {row}" for row in quote.splitlines()), ""]
+        lines += [f"**{h.stop_quote}:**", "", *(f"> {row}" for row in quote.split("\n")), ""]
     return lines
 
 
