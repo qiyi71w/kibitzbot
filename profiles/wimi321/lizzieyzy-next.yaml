@@ -19,7 +19,7 @@ label_map:
 write_stage: shadow
 reply_language: null
 triage_maintainer_issues: false
-phase_models: {}
+phase_models: {classification: gemini-4-hydrogen-high}
 build_hints: |
   Java 17 sources (maven-compiler release 17) built with Maven on JDK 21; unit tests use
   JUnit 5. Quick loop: `mvn -B -q -Dfmt.skip=true -Djava.awt.headless=true -Dtest='SomeTest'
