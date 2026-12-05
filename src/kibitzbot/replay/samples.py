@@ -10,8 +10,11 @@ with its default branch:
   else one linked in the Development sidebar. A cross-reference alone is not a fix. Two or
   more at the deciding level make the sample ambiguous;
 - post-fix = the pull request's merge commit, pre-fix = that commit's first parent; a merge
-  commit outside the default branch's history excludes the sample; the commits only the
-  pull request brings (``rev-list <merge>^1..<merge>``) are recorded for scoring ``fixed_in``;
+  commit outside the default branch's history excludes the sample, and so does one that
+  changes nothing over its first parent (the fix reached the default branch another way
+  before the pull request merged, so the pre-fix version already holds it); the commits
+  only the pull request brings (``rev-list <merge>^1..<merge>``) are recorded for scoring
+  ``fixed_in``;
 - the issue's title and body are rebuilt as filed (cut off at its creation time); when the
   index withholds the body, the sample is excluded and listed, never run.
 """
@@ -31,6 +34,7 @@ from kibitzbot.replay.clone import (
     on_branch,
     pull_request_commits,
     resolve,
+    same_content,
 )
 from kibitzbot.store import ReplaySample
 
@@ -97,6 +101,11 @@ def select_sample(
         pre_fix_commit=pre_fix,
         pr_commits=pull_request_commits(source, merge),
     )
+    if same_content(source, pre_fix, merge):
+        return exclude(
+            f"fix pull request #{pr}: its merge commit changes nothing over its first parent;"
+            " the fix was already in the default branch before the pull request merged"
+        )
     if filed.body is None:
         return exclude("the issue text as filed cannot be rebuilt (withheld by the issue index)")
     return sample

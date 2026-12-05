@@ -76,6 +76,11 @@ def first_parent(source: Path, commit: str) -> str:
         raise ReplayCloneError(f"{commit} has no parent") from None
 
 
+def same_content(source: Path, a: str, b: str) -> bool:
+    """Whether commits ``a`` and ``b`` (both in ``source``) hold the same tree."""
+    return _git(source, "rev-parse", f"{a}^{{tree}}") == _git(source, "rev-parse", f"{b}^{{tree}}")
+
+
 def pull_request_commits(source: Path, merge: str) -> tuple[tuple[str, int], ...]:
     """The commits only the pull request merged at ``merge`` brings (``rev-list
     <merge>^1..<merge>``, ``merge`` included), each with the length of the shortest prefix

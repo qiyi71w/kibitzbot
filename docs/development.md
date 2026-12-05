@@ -184,7 +184,7 @@ Replay 在已关闭、并且有已合并修复 PR 的 issue 上重跑分诊：�
 ### 准备
 
 1. 同步 issue 索引：`kibitz index sync <owner/name>`。目标 issue 的标题和正文按它创建时的样子从索引重建；正文在之后被编辑过、又没有编辑历史可还原时，这个样本不运行，在报告里列为排除。
-2. 源 clone 来自 clone 池：`replay run` 选样本时和每个 Replay 任务开始时，都先像 live 运行一样把仓库的默认分支 fetch 进 `clone_pool` 下的裸 clone（不存在就新建，remote 由 `clone_remote` 决定）。修复 PR 的合并提交不在默认分支的历史里时，样本被排除并在报告里列出。
+2. 源 clone 来自 clone 池：`replay run` 选样本时和每个 Replay 任务开始时，都先像 live 运行一样把仓库的默认分支 fetch 进 `clone_pool` 下的裸 clone（不存在就新建，remote 由 `clone_remote` 决定）。修复 PR 的合并提交不在默认分支的历史里时，样本被排除并在报告里列出。合并提交和它的第一父内容完全相同时也排除：修复在这个 PR 合并之前已经从别的路径（例如先合并的集成 PR）进了默认分支，修复前版本里已经有修复，这个样本测不出修复前后的差别。
 3. `[quota]` 要配置好：Replay 受 Quota reserve 约束（R = 0.60），读不到额度时 Replay 任务不会开跑。
 
 ### 运行与报告

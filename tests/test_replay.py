@@ -342,6 +342,17 @@ def test_pre_fix_is_the_merge_commits_first_parent_and_post_fix_the_merge_commit
     assert sample.filed_labels == ("bug",)
 
 
+def _merge_bringing_nothing(h: History) -> str:
+    """A second pull request merging the fix branch into main after #6 already brought it:
+    its merge commit's tree is its first parent's. Returns the merge commit; main points
+    at it."""
+    repo = str(h.origin)
+    tree = git("-C", repo, "rev-parse", f"{h.later}^{{tree}}")
+    merge = git("-C", repo, "commit-tree", tree, "-p", h.later, "-p", h.fix, "-m", "Merge #11")
+    git("-C", repo, "update-ref", "refs/heads/main", merge)
+    return merge
+
+
 @pytest.mark.parametrize(
     ("records", "reason"),
     [
@@ -403,6 +414,14 @@ def test_pre_fix_is_the_merge_commits_first_parent_and_post_fix_the_merge_commit
             lambda h: [_issue(ISSUE, events=[_closed_by_pr()]), _pull_request(FIX_PR, h.side)],
             "is not in the default branch's history",
             id="merged-outside-the-default-branch",
+        ),
+        pytest.param(
+            lambda h: [
+                _issue(ISSUE, events=[_closed_by_pr(11)]),
+                _pull_request(11, _merge_bringing_nothing(h)),
+            ],
+            "the fix was already in the default branch before the pull request merged",
+            id="fix-already-in-the-default-branch",
         ),
     ],
 )
