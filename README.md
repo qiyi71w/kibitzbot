@@ -4,7 +4,7 @@
 
 ## 状态
 
-v1 已部署在一台 aarch64 Linux 主机上运行。写入阶段分 `shadow`（写操作全部转成 Draft）和 `publish`（直接执行全部写操作）两级。私有的测试仓库在受控测试中直接执行过 👀、标签、评论和以 duplicate 关闭（包括维护者 reopen 之后不再关闭和运行中急停），测完已恢复为 `shadow`；Reporter 回复后由 bot 重新打开 issue 还没有在真实 GitHub 上验收。第一个真实项目 `qiyi71w/readboard` 已达到[升档门槛](docs/operations.md#升档门槛)，仓库中它的 profile 为 `publish`：部署后 bot 在这个仓库直接打标签、发分诊评论，并以 duplicate 关闭判为重复的 issue。
+v1 已部署在一台 aarch64 Linux 主机上运行。写入阶段分 `shadow`（写操作全部转成 Draft）和 `publish`（直接执行全部写操作）两级。私有的测试仓库在受控测试中直接执行过 👀、标签、评论、以 duplicate 关闭（包括维护者 reopen 之后不再关闭和运行中急停）和 Reporter 回复后由 bot 重新打开 issue，测完已恢复为 `shadow`。第一个真实项目 `qiyi71w/readboard` 已达到[升档门槛](docs/operations.md#升档门槛)，仓库中它的 profile 为 `publish`：部署后 bot 在这个仓库直接打标签、发分诊评论，并以 duplicate 关闭判为重复的 issue。
 
 ## 快速开始
 
