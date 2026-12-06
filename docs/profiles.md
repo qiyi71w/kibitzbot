@@ -268,6 +268,9 @@ $K replay report <owner/name>
      || { echo "permissions differ" >&2; exit 1; }
    [ -z "$(find "$S/new" \( ! -perm -040 -o -type d ! -perm -010 \) -print)" ] \
      || { echo "group kibitz cannot read everything" >&2; exit 1; }
+   /opt/kibitzbot/current/.venv/bin/python -I -c "import sys, pathlib, kibitzbot.profiles as p; \
+   e = p.load_profile(pathlib.Path(sys.argv[1])).exec_image; sys.exit(e != sys.argv[2] and repr(e))" \
+     "$S/profile.yaml" "$I" || { echo "<owner>/<name>.yaml does not use image $I" >&2; exit 1; }
    systemctl disable --now kibitz.service
    echo "$I <owner>/<name> $R" > "$S/target.new"
    mv "$S/target.new" "$S/target"
@@ -286,7 +289,7 @@ $K replay report <owner/name>
    systemctl enable --now kibitz.service'
    ```
 
-   命令正常结束、没有输出，说明部署的镜像目录和冒烟时候选目录的构建输入一致，也没有组和其他人的写权限：`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限，有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位；之后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录。核对没通过时，命令在停服务之前退出并删掉暂存目录，profile、部署中的镜像目录和服务都不受影响。暂存目录里的 `profile.yaml` 是和镜像目录同时从候选目录取出的 profile，换上的就是这一份，之后候选目录再改也不影响这次部署。停服之后，暂存目录里的 `target` 记下这次部署的镜像名、profile 和 `R`，下面的恢复命令据此确认暂存目录属于哪次部署。删除暂存目录时先在原名后加上 `.done` 再删；删到一半被打断时，暂存目录已经不在，只留下一个 `.done` 结尾的目录，直接 `rm -rf` 掉即可。
+   命令正常结束、没有输出，说明部署的镜像目录和冒烟时候选目录的构建输入一致，也没有组和其他人的写权限，profile 引用的也正是这个镜像：`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限，有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位；之后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录；最后用服务自己的 Python 环境和 profile 解析读出暂存 profile 的 `exec_image`，原样与 `I` 比较，不同时先输出读到的镜像名，再报错 `does not use image …`。这种情况出现在 `I` 填错，或者复制镜像目录之后、复制 profile 之前有人刷新了候选目录、新 profile 引用了别的镜像时；不核对的话，服务会以引用未部署镜像的 profile 启动，把那个名字当成镜像引用直接使用。`-I` 让 Python 只加载服务环境里的模块，不读当前目录和 `PYTHON*` 环境变量，在哪个目录执行都一样。核对没通过时，命令在停服务之前退出并删掉暂存目录，profile、部署中的镜像目录和服务都不受影响。暂存目录里的 `profile.yaml` 是和镜像目录同时从候选目录取出的 profile，换上的就是这一份，之后候选目录再改也不影响这次部署。停服之后，暂存目录里的 `target` 记下这次部署的镜像名、profile 和 `R`，下面的恢复命令据此确认暂存目录属于哪次部署。删除暂存目录时先在原名后加上 `.done` 再删；删到一半被打断时，暂存目录已经不在，只留下一个 `.done` 结尾的目录，直接 `rm -rf` 掉即可。
 
    部署命令没有正常结束（报错退出、被打断，或者中途主机重启）时，服务可能停用着。下面两条命令用来收尾。启动命令只在没有未收尾的暂存目录时启用并启动服务：
 
@@ -298,14 +301,17 @@ $K replay report <owner/name>
    systemctl enable --now kibitz.service'
    ```
 
-   检查命令对比候选目录和部署目录，输出 `deployed`（镜像目录的内容和权限、profile 都与候选目录相同）或 `not deployed`：
+   检查命令对比候选目录和部署目录，输出 `deployed`（镜像目录的内容和权限、profile 都与候选目录相同，部署的 profile 引用的也是 `I`）或 `not deployed`：
 
    ```bash
    sudo sh -c 'C=/etc/kibitz/candidate D=/etc/kibitz/profiles I=<镜像名>
    modes() { find "$1" -printf "%P %M\n" | sort; }
    if diff -r "$C/images/$I" "$D/images/$I" >/dev/null 2>&1 \
      && [ "$(modes "$C/images/$I")" = "$(modes "$D/images/$I")" ] \
-     && cmp -s "$C/<owner>/<name>.yaml" "$D/<owner>/<name>.yaml"
+     && cmp -s "$C/<owner>/<name>.yaml" "$D/<owner>/<name>.yaml" \
+     && /opt/kibitzbot/current/.venv/bin/python -I -c "import sys, pathlib, kibitzbot.profiles as p; \
+   sys.exit(p.load_profile(pathlib.Path(sys.argv[1])).exec_image != sys.argv[2])" \
+       "$D/<owner>/<name>.yaml" "$I" 2>/dev/null
    then echo deployed; else echo "not deployed"; fi'
    ```
 
