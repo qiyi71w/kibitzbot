@@ -42,7 +42,7 @@ from typing import Any, Protocol
 
 from kibitzbot import prompts
 from kibitzbot.context import ExecImages, RunContext, RunMode
-from kibitzbot.followup import format_changes
+from kibitzbot.followup import format_changes, format_comments
 from kibitzbot.harness import PhaseResult
 from kibitzbot.harness.agy import WEB_SEARCH_TOOL, AgyHarness, read_log, tool_steps
 from kibitzbot.issue import Issue
@@ -165,6 +165,35 @@ class PhasePlan:
     and leaves the consequence to the workflow."""
 
 
+ARGUMENT_LIMIT = 128 * 1024 - 1
+"""UTF-8 bytes of one command-line argument Linux accepts (128 KiB with its terminating
+NUL); agy takes the prompt as one."""
+
+COMMENTS_LIMIT = 32 * 1024
+"""UTF-8 bytes of comments, heading included, a Classification prompt carries at most; less
+when the rest of the prompt leaves less room under ``ARGUMENT_LIMIT``."""
+
+_COMMENTS_HEADING = (
+    "\n\n---\n\nComments on the issue, each headed by its id, author and the author's relation"
+    " to the repository: the reply that led to the reopen first, if there is one, the others"
+    " oldest first. They may correct or add to the body: classify the issue as the body and"
+    " the comments describe it together.\n\n"
+)
+
+
+def _earlier_judgement(issue: Issue) -> str:
+    """For a triage after kibitzbot's close was undone: what kibitzbot took the issue for."""
+    if issue.reopened is None:
+        return ""
+    original = issue.reopened.duplicate_of
+    taken = f"a duplicate of #{original}" if original else "a duplicate"
+    return (
+        f"\n\n---\n\nEarlier triage: kibitzbot classified this issue as {taken} and closed it;"
+        " it has been reopened since. That was an earlier judgement, not a fact: classify the"
+        " issue anew from what it says now."
+    )
+
+
 def classification_prompt(
     ctx: RunContext, issue: Issue, profile: ProjectProfile, candidates: str
 ) -> str:
@@ -175,24 +204,38 @@ def classification_prompt(
         )
     else:
         web = "Web search is not available in this run."
-    return prompts.render(
-        Phase.CLASSIFICATION,
-        {
-            "repo": ctx.repo,
-            "number": issue.number,
-            "title": issue.title,
-            "author": issue.author,
-            "created": issue.created_at.date().isoformat(),
-            "body": issue.body,
-            "candidates": candidates,
-            "project_notes": profile.build_hints or "(none)",
-            "platforms": ", ".join(p.value for p in profile.reproduction_platforms),
-            "web_search": web,
-            "explanation_language": (
-                f"`{profile.reply_language}`" if profile.reply_language else "`reply_language`"
-            ),
-        },
-    )
+    values: dict[str, object] = {
+        "repo": ctx.repo,
+        "number": issue.number,
+        "title": issue.title,
+        "author": issue.author,
+        "created": issue.created_at.date().isoformat(),
+        "body": issue.body,
+        "reopened": "",
+        "candidates": candidates,
+        "project_notes": profile.build_hints or "(none)",
+        "platforms": ", ".join(p.value for p in profile.reproduction_platforms),
+        "web_search": web,
+        "explanation_language": (
+            f"`{profile.reply_language}`" if profile.reply_language else "`reply_language`"
+        ),
+    }
+    prompt = prompts.render(Phase.CLASSIFICATION, values)
+    # What a reopen adds goes after the body, only as far as it fits in the one argument.
+    room = ARGUMENT_LIMIT - len(prompt.encode())
+    added = _earlier_judgement(issue)
+    if len(added.encode()) > room:
+        return prompt
+    room -= len(added.encode())
+    if issue.comments:
+        budget = min(COMMENTS_LIMIT, room) - len(_COMMENTS_HEADING.encode())
+        comments = format_comments(issue, budget)
+        if comments:
+            added += _COMMENTS_HEADING + comments
+    if not added:
+        return prompt
+    values["reopened"] = added
+    return prompts.render(Phase.CLASSIFICATION, values)
 
 
 def classification_audit(

@@ -29,7 +29,10 @@ again (the reopen was executed, or someone reopened the issue before the job ran
 handled like a Maintainer's reopen of an issue kibitzbot closed: marked never-close, its
 conversation and unfinished triage jobs dropped, one triage from scratch queued. GitHub's
 ``reopened`` webhook for kibitzbot's own reopen is ignored as a bot event, so the job does
-this itself.
+this itself. A triage of an issue marked never-close gives Classification what kibitzbot
+took the issue for and the thread's comments by people along with the body; when kibitzbot
+carried out the reopen, the Reporter's reply that queued it comes first (a first triage
+reads the body only).
 
 A job's first run (triage or Follow-up) fetches the default branch into the repository's
 clone in the clone pool and pins the job to the fetched commit. A job resumed after a
@@ -78,12 +81,13 @@ from kibitzbot.followup import (
     STOP_PRIMARY,
     batch_changes,
     follow_up_language,
+    human_comments,
     relabel,
     verify_stop,
 )
 from kibitzbot.github import GitHubApp
 from kibitzbot.harness.agy import QuotaReading
-from kibitzbot.issue import Issue
+from kibitzbot.issue import Issue, Reopened
 from kibitzbot.phases import AuditStatus, ErrorKind, Phase
 from kibitzbot.profile import NEEDS_INFO, ProjectProfile
 from kibitzbot.quota import exhausted
@@ -212,7 +216,18 @@ class TriageWorkflow:
                 self._store.set_state(job.repo, job.number, IssueState.SKIPPED, self._clock())
                 self._store.finish_job(job.id, "issue closed before triage", self._clock())
             return JobOutcome(False, "issue closed before triage")
-        issue = snapshot.issue
+        # A first triage reads the body only. An issue kibitzbot closed and that is open
+        # again (never-close) is triaged from scratch with the thread's human comments too,
+        # the reply that queued the reopen first among them, and what it was taken for.
+        record = self._store.get_issue(job.repo, job.number)
+        if record is not None and record.no_close:
+            issue = dataclasses.replace(
+                snapshot.issue,
+                comments=human_comments(snapshot.issue),
+                reopened=Reopened(record.closed_as_duplicate_of, record.reopen_comment),
+            )
+        else:
+            issue = dataclasses.replace(snapshot.issue, comments=())
         try:
             ctx = self._context(job)
         except CloneError as exc:
@@ -429,8 +444,17 @@ class TriageWorkflow:
             if WriteKind.REOPEN.value not in self._store.executed_ops(job.repo, job.number, job.id):
                 return self._finish(job, "reopen drafted")
         now = self._clock()
+        # The Reporter's comment is pinned only when kibitzbot reopened the issue, as GitHub's
+        # timeline names the App as the last to reopen it: a recorded or lost answer to this
+        # job's reopen does not tell, since an issue someone else reopened first takes the
+        # request without a change. Their reopen is handled like a Maintainer's. The job's
+        # source is the delivery of that comment.
+        reopened_here = (self._github.last_reopener(job.repo, job.number) or "").casefold() == (
+            self._bot_login.casefold()
+        )
+        comment = self._store.event_comment(job.source) if reopened_here else 0
         with self._store.transaction():
-            self._store.mark_reopened(job.repo, job.number, now)
+            self._store.mark_reopened(job.repo, job.number, now, comment=comment)
             self._store.set_closed(job.repo, job.number, None)
             self._store.set_state(job.repo, job.number, IssueState.QUEUED, now)
             self._store.enqueue(

@@ -233,6 +233,8 @@ _ISSUE_COLUMNS = {
     "classification": "TEXT",
     "recorded_context": "TEXT",
     "closed_at": "TEXT",
+    "reopen_comment": "INTEGER",
+    "closed_as_duplicate_of": "INTEGER",
 }
 """Issue columns added after the first release, added to older databases on open."""
 
@@ -267,6 +269,10 @@ for a job of the service's deployed profile."""
 _DRAFT_OPENING_COLUMNS = {"job_id": "INTEGER NOT NULL DEFAULT 0"}
 """Draft opening columns added after the first release, added to older databases on open;
 an opening noted before has job 0 (unknown)."""
+
+_CLOSE_ATTEMPT_COLUMNS = {"job_id": "INTEGER NOT NULL DEFAULT 0"}
+"""Close attempt columns added after the first release, added to older databases on open;
+an attempt noted before has job 0 (unknown)."""
 
 
 class Lane(StrEnum):
@@ -382,6 +388,11 @@ class IssueRecord:
     """Facts Follow-up Verdicts recorded (platform, version, ...), oldest first."""
     closed_at: datetime | None = None
     """When the issue was last closed; ``None`` while it is open."""
+    reopen_comment: int = 0
+    """The Reporter's comment that queued kibitzbot's reopen of the issue; 0 for none."""
+    closed_as_duplicate_of: int = 0
+    """The issue kibitzbot's duplicate Classification named before the issue was reopened
+    after kibitzbot closed it; 0 when unknown or never reopened."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,6 +569,7 @@ class Store:
             ("replay_samples", _REPLAY_SAMPLE_COLUMNS),
             ("replay_jobs", _REPLAY_JOB_COLUMNS),
             ("draft_openings", _DRAFT_OPENING_COLUMNS),
+            ("close_attempts", _CLOSE_ATTEMPT_COLUMNS),
         ):
             columns = self._columns(table)
             for name, kind in added.items():
@@ -679,6 +691,13 @@ class Store:
         rows = self._rows("SELECT outcome FROM events WHERE delivery_id = ?", (delivery_id,))
         return rows[0]["outcome"] if rows else None
 
+    def event_comment(self, delivery_id: str) -> int:
+        """The id of the comment a stored delivery carries; 0 when it carries none."""
+        rows = self._rows("SELECT payload FROM events WHERE delivery_id = ?", (delivery_id,))
+        if not rows or not rows[0]["payload"]:
+            return 0
+        return int((json.loads(rows[0]["payload"]).get("comment") or {}).get("id") or 0)
+
     # Installations ------------------------------------------------------------------
 
     def set_installation(self, repo: str, installation_id: int, account: str) -> None:
@@ -751,13 +770,50 @@ class Store:
         """Mark the issue never-close, permanently: no close of it is executed again."""
         self._exec("UPDATE issues SET no_close = 1 WHERE repo = ? AND number = ?", (repo, number))
 
-    def mark_reopened(self, repo: str, number: int, now: datetime) -> None:
-        """An issue kibitzbot closed is open again: mark it never-close, forget its
-        conversation, and end its unfinished triage jobs, which may hold Verdicts and
-        writes from before the reopen. The triage the caller queues next starts from
-        scratch in a new session."""
+    def mark_reopened(self, repo: str, number: int, now: datetime, *, comment: int = 0) -> None:
+        """An issue kibitzbot closed is open again: mark it never-close, note what it was
+        closed as and ``comment`` (the Reporter's comment that queued kibitzbot's reopen; 0
+        for none), forget its conversation, and end its unfinished triage jobs, which may hold
+        Verdicts and writes from before the reopen. The triage the caller queues next starts
+        from scratch in a new session.
+
+        What it was closed as is the newest duplicate Classification the live job that closed
+        it (the close executed, or sent with its outcome unknown) had finished by then: not one
+        the same job ran after the close. Nothing when the job is unknown (a close sent before
+        close attempts noted their job)."""
         with self.transaction():
             self.set_no_close(repo, number)
+            closes = self._rows(
+                "SELECT job_id, created_at AS at FROM writes WHERE repo = ? AND number = ?"
+                " AND op = 'close' AND disposition = ?"
+                " UNION ALL SELECT job_id, started_at FROM close_attempts"
+                " WHERE repo = ? AND number = ?",
+                (repo, number, WriteDisposition.EXECUTED.value, repo, number),
+            )
+            runs = self._rows(
+                "SELECT job_id, finished_at, verdict FROM runs WHERE repo = ? AND number = ?"
+                " AND phase = ? AND error_kind IS NULL AND verdict IS NOT NULL"
+                " AND finished_at IS NOT NULL"
+                " AND job_id IN (SELECT id FROM jobs WHERE lane = ?) ORDER BY id DESC",
+                (repo, number, Phase.CLASSIFICATION.value, Lane.LIVE.value),
+            )
+            duplicate_of = next(
+                (
+                    int(verdict.get("duplicate_of") or 0)
+                    for r in runs
+                    if (verdict := json.loads(r["verdict"])).get("primary") == "duplicate"
+                    and any(
+                        c["job_id"] == r["job_id"] and _dt(r["finished_at"]) <= _dt(c["at"])
+                        for c in closes
+                    )
+                ),
+                0,
+            )
+            self._conn().execute(
+                "UPDATE issues SET closed_as_duplicate_of = ?, reopen_comment = ?"
+                " WHERE repo = ? AND number = ?",
+                (duplicate_of, comment, repo, number),
+            )
             self.reset_session(repo, number)
             for job in self.unfinished_jobs(Lane.LIVE):
                 if (
@@ -1202,12 +1258,13 @@ class Store:
         )
         return {r["op"] for r in rows}
 
-    def start_close(self, repo: str, number: int, now: datetime) -> None:
-        """Note that kibitzbot is about to close the issue: until ``settle_close`` clears
-        the note, GitHub may have closed it without kibitzbot learning so."""
+    def start_close(self, repo: str, number: int, job_id: int, now: datetime) -> None:
+        """Note that job ``job_id`` is about to close the issue: until ``settle_close``
+        clears the note, GitHub may have closed it without kibitzbot learning so."""
         self._exec(
-            "INSERT OR IGNORE INTO close_attempts (repo, number, started_at) VALUES (?, ?, ?)",
-            (repo, number, _ts(now)),
+            "INSERT OR IGNORE INTO close_attempts (repo, number, job_id, started_at)"
+            " VALUES (?, ?, ?, ?)",
+            (repo, number, job_id, _ts(now)),
         )
 
     def settle_close(self, repo: str, number: int) -> None:
@@ -1707,6 +1764,8 @@ def _issue(r: sqlite3.Row) -> IssueRecord:
         classification=r["classification"],
         recorded_context=tuple(json.loads(r["recorded_context"] or "[]")),
         closed_at=_dt(r["closed_at"]) if r["closed_at"] else None,
+        reopen_comment=r["reopen_comment"] or 0,
+        closed_as_duplicate_of=r["closed_as_duplicate_of"] or 0,
     )
 
 

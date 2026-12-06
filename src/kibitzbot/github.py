@@ -335,6 +335,15 @@ class GitHubApp:
             closed_by=closer.get("login") if data["state"] != "open" else None,
         )
 
+    def last_reopener(self, repo: str, number: int) -> str | None:
+        """Who reopened the issue last, as its timeline records it; ``None`` if nobody did."""
+        reopens = [
+            item
+            for item in read_pages(self, repo, f"/issues/{number}/timeline")
+            if item.get("event") == "reopened"
+        ]
+        return (reopens[-1].get("actor") or {}).get("login") if reopens else None
+
     # Writes (only ``kibitzbot.writes`` and the Draft publisher call these) ------------
 
     def create_issue(self, repo: str, title: str, body: str) -> tuple[int, datetime]:

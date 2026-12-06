@@ -8,10 +8,12 @@ and the issue state.
 
 from __future__ import annotations
 
+import dataclasses
+import itertools
 import re
 import sqlite3
 from contextlib import closing
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -26,11 +28,18 @@ from conftest import (
     write_config,
 )
 from kibitzbot.cli import main
+from kibitzbot.followup import format_comments
 from kibitzbot.harness.agy import QuotaReading
+from kibitzbot.issue import Issue, IssueComment, Reopened
 from kibitzbot.phases import Phase
 from kibitzbot.profile import WriteStage
 from kibitzbot.quota import RunType
 from kibitzbot.quota_guard import decision as quota_decision
+from kibitzbot.runtime.phase_runner import (
+    ARGUMENT_LIMIT,
+    COMMENTS_LIMIT,
+    classification_prompt,
+)
 from kibitzbot.store import Job, JobKind, JobStatus, ReviewDecision, Store
 from kibitzbot.testing.fake_github import RecordedWrite
 from kibitzbot.testing.fake_quota import FakeQuotaReader, quota_reading
@@ -39,7 +48,7 @@ from kibitzbot.testing.fake_runner import (
     reproduction_verdict,
     succeeded,
 )
-from kibitzbot.testing.webhooks import issue_closed, issue_comment, issue_reopened
+from kibitzbot.testing.webhooks import issue_closed, issue_comment, issue_opened, issue_reopened
 from kibitzbot.verdict import Primary, ReproductionOutcome
 
 DUPLICATE = classification_verdict(
@@ -293,12 +302,22 @@ def test_reopened_issue_is_triaged_again_and_never_closed_again(env: Env) -> Non
     assert env.github.issues_of(TARGET)[1]["state"] == "closed"
 
     env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.github.add_comment(
+        TARGET, 1, author="maint", body="Different stack trace.", association="MEMBER"
+    )
     env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
     env.step()
 
     # Triaged from scratch: a new Classification in a new session; the close is refused.
     assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
     assert env.runner.calls[1].session_ref.conversation_id is None
+    # The thread's human comments are part of the new Classification's input.
+    assert [c.body for c in env.runner.calls[1].issue.comments] == ["Different stack trace."]
+    # So is what kibitzbot took it for; no Reporter reply queued this reopen.
+    assert env.runner.calls[1].issue.reopened == Reopened(12, 0)
+    call = env.runner.calls[1]
+    prompt = classification_prompt(call.ctx, call.issue, call.profile, "")
+    assert "Earlier triage: kibitzbot classified this issue as a duplicate of #12" in prompt
     assert executed(env) == ["reaction", "labels", "comment", "close", "labels", "comment"]
     assert env.github.issues_of(TARGET)[1]["state"] == "open"
     assert env.state(TARGET, 1) == "reported"
@@ -421,6 +440,49 @@ def test_issue_reopened_before_its_webhook_arrives_is_not_closed_again(env: Env)
     assert record.no_close
 
 
+def test_earlier_judgement_names_the_issue_of_the_close_that_was_executed(env: Env) -> None:
+    env.set_profile(stage="publish")
+    rerun = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=34, needs_reproduction=False
+    )
+    env.start(
+        [
+            (Phase.CLASSIFICATION, succeeded(DUPLICATE)),
+            (Phase.CLASSIFICATION, succeeded(rerun)),
+            (Phase.CLASSIFICATION, succeeded(DUPLICATE)),
+        ]
+    )
+    env.open_issue(1)
+    env.step()
+    # Reopened on GitHub; a rerun before the webhook arrives names another issue, and its
+    # close is refused.
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    assert env.orchestrator is not None
+    env.orchestrator.retry(TARGET, 1)
+    env.step()
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert executed(env).count("close") == 1
+    assert env.runner.calls[-1].issue.reopened == Reopened(12, 0)
+
+
+def test_earlier_judgement_is_left_out_when_it_would_not_fit_one_argument(env: Env) -> None:
+    closed_by_kibitzbot(env)
+    call = env.runner.calls[0]
+    empty = dataclasses.replace(call.issue, body="")
+    size = len(classification_prompt(call.ctx, empty, call.profile, "").encode())
+    full = dataclasses.replace(
+        call.issue, body="a" * (ARGUMENT_LIMIT - size - 10), reopened=Reopened(12, 0)
+    )
+
+    prompt = classification_prompt(call.ctx, full, call.profile, "")
+    assert len(prompt.encode()) <= ARGUMENT_LIMIT
+    assert "Earlier triage" not in prompt
+    roomy = dataclasses.replace(full, body="short")
+    assert "Earlier triage" in classification_prompt(call.ctx, roomy, call.profile, "")
+
+
 def fail_once(
     env: Env, method: str, path: str, *, status: int = 502, lose_response: bool = False
 ) -> None:
@@ -495,6 +557,73 @@ def test_close_whose_response_was_lost_is_not_repeated_after_a_reopen(env: Env) 
     assert record is not None
     assert record.no_close
     assert env.state(TARGET, 1) == "reported"
+
+
+@pytest.mark.parametrize(("noted_before_upgrade", "named"), [(False, 12), (True, 0)])
+def test_earlier_judgement_names_the_issue_of_a_close_whose_response_was_lost(
+    env: Env, noted_before_upgrade: bool, named: int
+) -> None:
+    env.set_profile(stage="publish")
+    rerun = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=34, needs_reproduction=False
+    )
+    env.start(
+        [
+            (Phase.CLASSIFICATION, succeeded(DUPLICATE)),
+            (Phase.CLASSIFICATION, succeeded(rerun)),
+            (Phase.CLASSIFICATION, succeeded(DUPLICATE)),
+        ]
+    )
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", lose_response=True)
+    env.open_issue(1)
+    env.step()
+    if noted_before_upgrade:
+        # The attempt of an older version names no job: which run closed is unknown.
+        with closing(sqlite3.connect(env.db)) as conn:
+            conn.execute("UPDATE close_attempts SET job_id = 0")
+            conn.commit()
+    env.step()  # the job queued again finds the issue closed and ends
+    # Reopened on GitHub; a rerun before the webhook arrives names another issue.
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    assert env.orchestrator is not None
+    env.orchestrator.retry(TARGET, 1)
+    env.step()
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert [c.issue.reopened for c in env.runner.calls] == [None, None, Reopened(named, 0)]
+
+
+def test_earlier_judgement_ignores_what_the_closing_job_classified_after_the_close(
+    env: Env,
+) -> None:
+    env.set_profile(stage="publish")
+    rerun = classification_verdict(
+        primary=Primary.DUPLICATE, duplicate_of=34, needs_reproduction=False
+    )
+    env.start(
+        [
+            (Phase.CLASSIFICATION, succeeded(DUPLICATE)),
+            (Phase.CLASSIFICATION, succeeded(rerun)),
+            (Phase.CLASSIFICATION, succeeded(DUPLICATE)),
+        ]
+    )
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", lose_response=True)
+    env.open_issue(1)
+    env.step()
+    # The job queued again was begun by a release that did not pin commits, so it starts
+    # over; a Maintainer reopened the issue meanwhile and that webhook comes late.
+    with closing(sqlite3.connect(env.db)) as conn:
+        conn.execute("UPDATE jobs SET pinned_commit = NULL")
+        conn.commit()
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.clock.advance(timedelta(minutes=5))
+    env.step()
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert executed(env).count("close") == 1  # the rerun's close is refused
+    assert [c.issue.reopened for c in env.runner.calls] == [None, None, Reopened(12, 0)]
 
 
 def test_close_github_refused_leaves_later_closes_possible(env: Env) -> None:
@@ -584,6 +713,218 @@ def test_reporter_reply_reopens_the_issue_and_triages_it_again_once(env: Env) ->
     assert env.github.issues_of(TARGET)[1]["state"] == "open"
 
 
+def test_triage_after_the_reopen_reads_the_reply_and_a_first_triage_the_body_only(
+    env: Env,
+) -> None:
+    reply_text = "It is not a duplicate: mine fails on load, not on save."
+    env.set_profile(stage="publish")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
+    env.github.add_issue(TARGET, 1, title="Parser fails", body="It fails.", author=REPORTER)
+    env.github.add_comment(TARGET, 1, author="bystander", body="Same for me.")
+    env.deliver("issues", issue_opened(TARGET, 1, REPORTER))
+    env.step()
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+
+    posted = env.github.add_comment(TARGET, 1, author=REPORTER, body=reply_text)
+    reply(env, comment_id=posted["id"])
+    env.step()
+
+    first, again = env.runner.calls
+    assert first.issue.comments == ()
+    assert "Comments on the issue" not in classification_prompt(
+        first.ctx, first.issue, first.profile, ""
+    )
+    # kibitzbot's own duplicate comment is left out; the Reporter's reply is in.
+    assert [(c.author, c.body) for c in again.issue.comments] == [
+        ("bystander", "Same for me."),
+        (REPORTER, reply_text),
+    ]
+    assert again.issue.reopened == Reopened(12, posted["id"])
+    prompt = classification_prompt(again.ctx, again.issue, again.profile, "")
+    assert f"by {REPORTER} (NONE, Reporter)]\n{reply_text}" in prompt
+    # The reply that led to the reopen comes first, before the older comment.
+    section = comments_section(prompt)
+    assert section.index(reply_text) < section.index("Same for me.")
+    assert "Earlier triage: kibitzbot classified this issue as a duplicate of #12" in prompt
+    assert "Earlier triage" not in classification_prompt(first.ctx, first.issue, first.profile, "")
+    assert env.state(TARGET, 1) == "reported"
+
+
+def comments_section(prompt: str) -> str:
+    start = prompt.find("\n\n---\n\nComments on the issue")
+    return prompt[start : prompt.index("\n\n---\n\nClosest matches")] if start >= 0 else ""
+
+
+def test_reply_that_led_to_the_reopen_stays_in_when_later_comments_overflow(env: Env) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    reply_text = "It is not a duplicate: mine fails on load, not on save."
+    posted = env.github.add_comment(TARGET, 1, author=REPORTER, body=reply_text)
+    reply(env, comment_id=posted["id"])
+    # Before the triage runs, other people post long logs.
+    for n in range(4):
+        env.github.add_comment(TARGET, 1, author="bystander", body=f"log {n}\n" + "x" * 15_000)
+    env.step()
+
+    call = env.runner.calls[1]
+    section = comments_section(classification_prompt(call.ctx, call.issue, call.profile, ""))
+    assert len(section.encode()) <= COMMENTS_LIMIT
+    assert reply_text in section
+    # The newest logs whole, the next one cut, the oldest left out.
+    assert "[1 comment(s) left out: too long]\n\n[comment id=" in section
+    assert "log 3" in section
+    assert "log 2" in section
+    assert "log 1\nxxx" in section
+    assert "x\n[the rest of this comment is left out: too long]" in section
+    assert "log 0" not in section
+
+
+def test_reply_that_queued_the_reopen_comes_before_later_long_comments(env: Env) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    reply_text = "It is not a duplicate: mine fails on load, not on save."
+    posted = env.github.add_comment(TARGET, 1, author=REPORTER, body=reply_text)
+    reply(env, comment_id=posted["id"])
+    env.github.add_comment(TARGET, 1, author=REPORTER, body="Full log:\n" + "r" * 40_000)
+    env.github.add_comment(
+        TARGET, 1, author="maint", body="Trace:\n" + "m" * 20_000, association="MEMBER"
+    )
+    env.step()
+
+    call = env.runner.calls[1]
+    section = comments_section(classification_prompt(call.ctx, call.issue, call.profile, ""))
+    assert len(section.encode()) <= COMMENTS_LIMIT
+    assert f"(NONE, Reporter)]\n{reply_text}\n\n" in section
+    assert "[the rest of this comment is left out: too long]" in section
+
+
+def test_comments_never_push_the_prompt_past_one_command_line_argument(env: Env) -> None:
+    env.set_profile(stage="publish")
+    env.start([(Phase.CLASSIFICATION, succeeded(DUPLICATE))] * 2)
+    body = "解析" * 18_000  # 108,000 bytes: the first triage's prompt fits
+    env.github.add_issue(TARGET, 1, title="Parser fails", body=body, author=REPORTER)
+    env.deliver("issues", issue_opened(TARGET, 1, REPORTER, body=body))
+    env.step()
+    posted = env.github.add_comment(
+        TARGET, 1, author=REPORTER, body="Not a duplicate. " + "y" * 30_000
+    )
+    reply(env, comment_id=posted["id"])
+    env.step()
+
+    first, again = (classification_prompt(c.ctx, c.issue, c.profile, "") for c in env.runner.calls)
+    assert comments_section(first) == ""
+    assert len(again.encode()) <= ARGUMENT_LIMIT
+    assert "Not a duplicate. yyy" in again
+    assert again.endswith(first[first.index("\n\n---\n\nClosest matches") :])
+    assert "y\n[the rest of this comment is left out: too long]" in again
+
+
+def test_comments_fit_the_limit_exactly_or_the_first_kept_one_is_cut() -> None:
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    older = IssueComment(1, "someone", "NONE", "older", at)
+    reply_comment = IssueComment(2, REPORTER, "NONE", "é" * 600, at)
+    issue = Issue(1, "t", "b", REPORTER, at, comments=(older, reply_comment))
+
+    whole = format_comments(issue, 10_000)
+    assert format_comments(issue, len(whole.encode())) == whole
+    assert "left out" not in whole
+
+    cut = format_comments(issue, 1000)
+    assert len(cut.encode()) <= 1000
+    assert cut.startswith("[1 comment(s) left out: too long]\n\n[comment id=2 by ")
+    assert cut.endswith("é\n[the rest of this comment is left out: too long]")
+    assert format_comments(issue, 10) == ""
+
+
+CUT_MARK = "\n[the rest of this comment is left out: too long]"
+
+
+@pytest.mark.parametrize("trigger", [None, 10, 13])
+def test_comments_keep_their_rules_at_every_size(trigger: int | None) -> None:
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    bodies = ("Fails on load.", "解析失败，" + "字" * 40, "x" * 300, "Looking.")
+    people = ((REPORTER, "NONE"), ("maint", "MEMBER"), ("bystander", "NONE"), (REPORTER, "NONE"))
+    for order in itertools.permutations(bodies):
+        comments = tuple(
+            IssueComment(10 + k, people[k][0], people[k][1], body, at)
+            for k, body in enumerate(order)
+        )
+        reopened = Reopened(12, trigger) if trigger else None
+        issue = Issue(1, "t", "b", REPORTER, at, comments=comments, reopened=reopened)
+        full = format_comments(issue, 10**6)
+        parts = {int(p[12:14]): p for p in full.split("\n\n")}
+        # Importance: the reply that queued the reopen, then the Reporter's and Maintainers'
+        # (all but the bystander's, id 12), newer first.
+        ranked = sorted(parts, key=lambda c: (c != trigger, c == 12, -c))
+        for limit in range(len(full.encode()) + 2):
+            out = format_comments(issue, limit)
+            assert len(out.encode()) <= limit
+            note = re.match(r"\[(\d+) comment\(s\) left out: too long\]\n\n", out)
+            shown = out[note.end() :] if note else out
+            segments = re.split(r"\n\n(?=\[comment id=)", shown) if shown else []
+            whole = [c for c in ranked if parts[c] in segments]
+            cut = [s for s in segments if s not in parts.values()]
+            kept = ranked[: len(whole) + len(cut)]
+            assert whole == ranked[: len(whole)]
+            assert len(cut) <= 1
+            if cut:
+                assert cut[0].endswith(CUT_MARK)
+                heading_line = parts[kept[-1]].split("\n", 1)[0] + "\n"
+                assert cut[0].startswith(heading_line)
+                assert len(cut[0]) > len(heading_line + CUT_MARK)
+                assert parts[kept[-1]].startswith(cut[0][: -len(CUT_MARK)])
+            seen = [kept[-1] if s in cut else int(s[12:14]) for s in segments]
+            assert seen == sorted(kept, key=lambda c: (c != trigger, c))
+            left = len(parts) - len(kept)
+            if note:
+                assert int(note.group(1)) == left > 0
+            elif left and kept:  # the note goes only for want of room
+                missing = f"[{left} comment(s) left out: too long]\n\n"
+                assert len(out.encode()) + len(missing.encode()) > limit
+            if len(full.encode()) <= limit:
+                assert out == full
+            if trigger and len(parts[trigger].encode()) <= limit:
+                assert seen[0] == trigger
+                assert segments[0] == parts[trigger]
+            elif trigger:  # a cut of it, once its heading, a first character and the mark fit
+                smallest = parts[trigger][: parts[trigger].index("\n") + 2] + CUT_MARK
+                if limit >= len(smallest.encode()):
+                    assert seen[0] == trigger
+
+
+def test_reply_that_led_to_the_reopen_stays_whole_wherever_it_fits_the_argument(
+    env: Env,
+) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    env.github.add_comment(TARGET, 1, author="bystander", body="Same for me.")
+    posted = env.github.add_comment(TARGET, 1, author=REPORTER, body="Fails on load.")
+    reply(env, comment_id=posted["id"])
+    env.step()
+    call = env.runner.calls[1]
+    assert call.issue.reopened == Reopened(12, posted["id"])
+
+    def prompt(issue: Issue, body: str) -> str:
+        return classification_prompt(
+            call.ctx, dataclasses.replace(issue, body=body), call.profile, ""
+        )
+
+    bare = dataclasses.replace(call.issue, comments=(), reopened=None)
+    whole = prompt(call.issue, "")
+    start = whole.index("\n\n---\n\nComments on the issue")
+    judgement = whole[whole.index("\n\n---\n\nEarlier triage") : start]
+    heading = whole[start : whole.index("[", start)]
+    reply_part = f"[comment id={posted['id']} by {REPORTER} (NONE, Reporter)]\nFails on load."
+    needed = len((judgement + heading + reply_part).encode())
+    base = len(prompt(bare, "").encode())
+    # The room the body leaves, a byte at a time across where the reply stops fitting.
+    for room in range(needed - 150, needed + 150):
+        again = prompt(call.issue, "a" * (ARGUMENT_LIMIT - base - room))
+        assert len(again.encode()) <= ARGUMENT_LIMIT
+        assert ("Earlier triage" in again) == (room >= len(judgement.encode()))
+        if room >= needed:
+            section = comments_section(again)[len(heading) :]
+            section = re.sub(r"^\[\d+ comment\(s\) left out: too long\]\n\n", "", section)
+            assert section.startswith(reply_part)
+
+
 def test_reopen_in_shadow_mode_is_only_drafted_and_approving_it_executes_nothing(
     env: Env,
 ) -> None:
@@ -612,6 +953,25 @@ def test_reopen_in_shadow_mode_is_only_drafted_and_approving_it_executes_nothing
     assert len(env.runner.calls) == 1
 
 
+def test_reopen_carried_out_later_pins_its_own_reply_not_a_drafted_one(env: Env) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    env.store.set_stage_override(TARGET, WriteStage.SHADOW, env.clock())
+    drafted_reply = env.github.add_comment(TARGET, 1, author=REPORTER, body="A " * 20_000)
+    reply(env, comment_id=drafted_reply["id"])
+    env.step()
+    assert [job.result for job in jobs_of(env, JobKind.REOPEN)] == ["reopen drafted"]
+
+    env.store.set_stage_override(TARGET, WriteStage.PUBLISH, env.clock())
+    real_reply = env.github.add_comment(TARGET, 1, author=REPORTER, body="Not a duplicate.")
+    reply(env, comment_id=real_reply["id"])
+    env.step()
+
+    call = env.runner.calls[-1]
+    assert call.issue.reopened == Reopened(12, real_reply["id"])
+    section = comments_section(classification_prompt(call.ctx, call.issue, call.profile, ""))
+    assert "(NONE, Reporter)]\nNot a duplicate." in section
+
+
 def test_reporter_reply_after_a_human_carried_out_a_drafted_close_is_ignored(env: Env) -> None:
     run(env, DUPLICATE)  # Shadow mode: the close is only drafted
     env.github.issues_of(TARGET)[1]["state"] = "closed"
@@ -624,6 +984,74 @@ def test_reporter_reply_after_a_human_carried_out_a_drafted_close_is_ignored(env
     assert "reopen" not in drafted(env)
     assert env.target_writes() == []
     assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+
+
+def test_reopen_whose_answer_was_lost_still_pins_the_reply(env: Env) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    reply_text = "It is not a duplicate: mine fails on load, not on save."
+    posted = env.github.add_comment(TARGET, 1, author=REPORTER, body=reply_text)
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", lose_response=True)
+    reply(env, comment_id=posted["id"])
+    env.step()
+    # GitHub reopened the issue; kibitzbot never saw the answer and queued the job again.
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+    assert len(env.runner.calls) == 1
+    env.github.add_comment(TARGET, 1, author=REPORTER, body="Full log:\n" + "r" * 40_000)
+    env.step()
+
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
+    call = env.runner.calls[1]
+    assert call.issue.reopened == Reopened(12, posted["id"])
+    section = comments_section(classification_prompt(call.ctx, call.issue, call.profile, ""))
+    assert f"(NONE, Reporter)]\n{reply_text}\n\n" in section
+    assert env.github.issues_of(TARGET)[1]["state"] == "open"
+
+
+def test_reopen_github_did_not_apply_pins_no_reply_when_a_maintainer_reopened(
+    env: Env,
+) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    fail_once(env, "PATCH", f"/repos/{TARGET}/issues/1", status=502)
+    reply(env)
+    env.step()
+    # The reopen failed and the job went back to the queue; a Maintainer reopens the issue
+    # before it runs again, and that webhook comes late.
+    assert env.github.issues_of(TARGET)[1]["state"] == "closed"
+    env.github.issues_of(TARGET)[1]["state"] = "open"
+    env.step()
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
+    assert env.runner.calls[1].issue.reopened == Reopened(12, 0)
+
+
+def test_issue_a_maintainer_reopens_while_the_reopen_is_sent_keeps_the_comment_order(
+    env: Env,
+) -> None:
+    closed_by_kibitzbot(env, runs=2)
+    env.github.add_comment(TARGET, 1, author="maint", body="Looking.", association="MEMBER")
+    reply_text = "It is not a duplicate: mine fails on load, not on save."
+    posted = env.github.add_comment(TARGET, 1, author=REPORTER, body=reply_text)
+    handle = env.github._handle
+
+    def maintainer_first(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH" and request.url.path == f"/repos/{TARGET}/issues/1":
+            # The Maintainer reopens the issue after the job read it as closed.
+            env.github.issues_of(TARGET)[1]["state"] = "open"
+        return handle(request)
+
+    env.github._handle = maintainer_first  # type: ignore[method-assign]
+    reply(env, comment_id=posted["id"])
+    env.step()
+    env.deliver("issues", issue_reopened(TARGET, 1, "maint"))
+    env.step()
+
+    assert [c.phase for c in env.runner.calls] == [Phase.CLASSIFICATION] * 2
+    call = env.runner.calls[1]
+    assert call.issue.reopened == Reopened(12, 0)
+    section = comments_section(classification_prompt(call.ctx, call.issue, call.profile, ""))
+    assert section.index("Looking.") < section.index(reply_text)
 
 
 def test_issue_reopened_before_the_reopen_job_runs_is_triaged_again_once(env: Env) -> None:
@@ -641,6 +1069,8 @@ def test_issue_reopened_before_the_reopen_job_runs_is_triaged_again_once(env: En
     assert env.runner.calls[1].session_ref.conversation_id is None
     assert no_close(env)
     assert env.state(TARGET, 1) == "reported"
+    # The Maintainer, not kibitzbot, reopened it: no reply is pinned.
+    assert env.runner.calls[1].issue.reopened == Reopened(12, 0)
 
 
 def test_reopen_runs_below_the_quota_reserve(env: Env) -> None:

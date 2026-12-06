@@ -23,7 +23,7 @@ Reporter: @{{author}}, filed {{created}}
 
 ---
 
-{{body}}
+{{body}}{{reopened}}
 
 ---
 

@@ -1,5 +1,6 @@
-"""Follow-up rules that need no I/O: the batch as the agent sees it, the stop check, the
-label change of a new Classification and the reply language.
+"""Follow-up rules that need no I/O: the batch (and the comments a triage after a reopen
+reads) as the agent sees it, the stop check, the label change of a new Classification and
+the reply language.
 
 The workflow (``kibitzbot.workflow``) applies a Follow-up Verdict with these. Its fields
 combine: a verified Maintainer stop wins over everything else; otherwise the
@@ -12,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from kibitzbot.drafts import WriteKind, WriteOp
-from kibitzbot.issue import ChangeKind, Issue, IssueChange
+from kibitzbot.issue import ChangeKind, Issue, IssueChange, IssueComment
 from kibitzbot.profile import ProjectProfile
 from kibitzbot.render import detect_language
 from kibitzbot.store import FollowUpEvent
@@ -51,27 +52,94 @@ _CHANGE_HEADINGS = {
 }
 
 
+def _role(author: str, association: str, issue: Issue) -> str:
+    """``author``'s role in the thread: Maintainer, Reporter or other."""
+    if is_maintainer(association):
+        return "Maintainer"
+    return "Reporter" if author.casefold() == issue.author.casefold() else "other"
+
+
 def format_changes(issue: Issue) -> str:
     """The batch for the Follow-up prompt: each change headed by id, author and relation."""
     parts = []
     for change in issue.changes:
-        role = "Reporter" if change.author.casefold() == issue.author.casefold() else "other"
-        if is_maintainer(change.author_association):
-            role = "Maintainer"
         heading = f"[{_CHANGE_HEADINGS[change.kind]}"
         if change.kind is not ChangeKind.BODY_EDITED:
             heading += f" id={change.comment_id}"
+        role = _role(change.author, change.author_association, issue)
         heading += f" by {change.author} ({change.author_association}, {role})]"
         parts.append(f"{heading}\n{change.body.strip()}")
     return "\n\n".join(parts) if parts else "(no changes)"
 
 
+_CUT = "\n[the rest of this comment is left out: too long]"
+
+
+def format_comments(issue: Issue, limit: int) -> str:
+    """``issue.comments`` for the Classification prompt in at most ``limit`` UTF-8 bytes,
+    each headed by id, author and relation: the Reporter's comment that queued kibitzbot's
+    reopen first, the others oldest first; ``""`` when none fits.
+
+    When they do not all fit, comments are taken in order of importance (that comment first,
+    then the Reporter's and Maintainers' before other people's, newer before older) while
+    they fit; the first that does not is cut short to the room left, if that holds its
+    heading and some of its text, and the rest are left out, counted in a note at the top.
+    Room for the note goes before every comment but the one that queued the reopen: that one
+    is kept, whole or cut, without the note if both do not fit."""
+    trigger = issue.reopened.comment if issue.reopened is not None else 0
+    parts: list[str] = []
+    first: list[bool] = []
+    for c in issue.comments:
+        role = _role(c.author, c.author_association, issue)
+        parts.append(
+            f"[comment id={c.id} by {c.author} ({c.author_association}, {role})]\n{c.body.strip()}"
+        )
+        first.append(role != "other")
+
+    def note(kept: int) -> str:
+        left = len(parts) - kept
+        return f"[{left} comment(s) left out: too long]\n\n" if left else ""
+
+    kept: dict[int, str] = {}
+    size = 0  # the kept comments with the separators between them
+    for i in sorted(
+        range(len(parts)),
+        key=lambda i: (issue.comments[i].id != trigger, not first[i], -i),
+    ):
+        separator = 2 if kept else 0
+        grown = size + separator + len(parts[i].encode())
+        noted = len(note(len(kept) + 1).encode())
+        pinned = issue.comments[i].id == trigger
+        if grown + noted <= limit or (pinned and grown <= limit):
+            kept[i] = parts[i]
+            size = grown
+            continue
+        room = limit - size - separator - len(_CUT.encode())
+        heading = len(parts[i].split("\n", 1)[0].encode()) + 1
+        text = parts[i].encode()[: max(room - noted, 0)].decode(errors="ignore")
+        if len(text.encode()) <= heading and pinned:
+            text = parts[i].encode()[: max(room, 0)].decode(errors="ignore")
+        if len(text.encode()) > heading:
+            kept[i] = text + _CUT
+            size += separator + len(kept[i].encode())
+        break
+    if not kept:
+        return ""
+    order = sorted(kept, key=lambda i: (issue.comments[i].id != trigger, i))
+    shown = "\n\n".join(kept[i] for i in order)
+    head = note(len(kept))
+    return head + shown if size + len(head.encode()) <= limit else shown
+
+
+def human_comments(issue: Issue) -> tuple[IssueComment, ...]:
+    """The comments not written by a bot account."""
+    return tuple(c for c in issue.comments if not c.author.endswith("[bot]"))
+
+
 def latest_human_text(issue: Issue) -> str:
     """The latest comment not written by a bot account, else the issue body."""
-    for comment in reversed(issue.comments):
-        if not comment.author.endswith("[bot]"):
-            return comment.body
-    return issue.body
+    comments = human_comments(issue)
+    return comments[-1].body if comments else issue.body
 
 
 def follow_up_language(issue: Issue) -> str:
