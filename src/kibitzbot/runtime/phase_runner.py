@@ -184,9 +184,10 @@ _BODY_CUT = "\n[the rest of the body is left out: too long]"
 
 
 def _cut_body(body: str, limit: int) -> str:
-    """``body`` cut short to at most ``limit`` UTF-8 bytes, a note included."""
-    room = max(limit - len(_BODY_CUT.encode()), 0)
-    return body.encode()[:room].decode(errors="ignore") + _BODY_CUT
+    """``body`` cut short to at most ``limit`` UTF-8 bytes, with a note when that fits."""
+    note = _BODY_CUT if limit >= len(_BODY_CUT.encode()) else ""
+    room = max(limit - len(note.encode()), 0)
+    return body.encode()[:room].decode(errors="ignore") + note
 
 
 def _earlier_judgement(issue: Issue) -> str:

@@ -78,7 +78,7 @@ clone 池 fetch 失败（任何阶段之前）─▶ failed
 
 ### Follow-up
 
-Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是这一批的变化：每条评论带评论 ID、作者和作者关系，同一条评论在批内多次编辑只给最新内容。整批超过 128 KiB 的命令行参数上限时，按重新分诊评论的规则取舍：Reporter 和 Maintainer 的变化优先、新的优先，第一条放不下的截短，其余略去并在开头注明条数。Follow-up Verdict 的各字段可以组合：
+Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是这一批的变化：每条评论带评论 ID、作者和作者关系，同一条评论在批内多次编辑只给最新内容。整段提示词会超过 128 KiB 的命令行参数上限时，这一批只用模板其余部分留下的空间，按重新分诊评论的规则取舍：Reporter 和 Maintainer 的变化优先、新的优先，第一条放不下的截短，其余略去并在开头注明条数。Follow-up Verdict 的各字段可以组合：
 
 1. **停止信号**必须能核实，三个条件都满足才算：`maintainer_stop` 不是 `none`；`stop_source_comment_id` 指向本批里一条作者关系为 OWNER、MEMBER 或 COLLABORATOR 的评论；`stop_quote` 不为空并原样出现在这条评论里。核实通过时忽略其他字段：“有意设计”改为 `wontfix`、“不是问题”改为 `invalid`，按 profile 映射重新打标签（没有映射就不打），issue 进入 `stopped`，只发一条确认，确认里引用这段原话，方便 Maintainer 纠正误判。核实不通过时当作没有停止信号，原因记在这次运行记录的备注里。引文核对只能证明理由出自 Maintainer 的原话，这段话是否真的要求停止仍是模型的判断。
 2. 否则依次执行：`classification_change`（重新打标签）、`rerun_reproduction`（续接会话跑 Reproduction，照常核查；profile 没有可执行平台时忽略并记录）、`reply_needed`（发回复）。重跑了 Reproduction 时总会发评论报告结果，issue 按结果进入 `reported` 或 `needs-info`；没有重跑时状态不变。

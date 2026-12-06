@@ -833,6 +833,27 @@ def test_longest_body_is_cut_to_one_command_line_argument(env: Env) -> None:
         assert "Earlier triage" not in prompt
 
 
+def test_body_cut_stays_within_the_argument_when_project_notes_leave_little_room(
+    env: Env,
+) -> None:
+    closed_by_kibitzbot(env)
+    call = env.runner.calls[0]
+    mark = "\n[the rest of the body is left out: too long]"
+
+    def prompt(hints: str, body: str) -> str:
+        profile = dataclasses.replace(call.profile, build_hints=hints)
+        return classification_prompt(
+            call.ctx, dataclasses.replace(call.issue, body=body), profile, ""
+        )
+
+    one = len(prompt("x", "").encode())
+    for room in (0, 1, len(mark) - 1, len(mark), len(mark) + 3):
+        hints = "x" * (1 + ARGUMENT_LIMIT - one - room)  # leaves ``room`` for the body
+        cut = prompt(hints, "解" * 65_536)
+        assert len(cut.encode()) <= ARGUMENT_LIMIT
+        assert (mark in cut) == (room >= len(mark))
+
+
 def test_long_follow_up_batch_is_cut_to_one_command_line_argument(env: Env) -> None:
     closed_by_kibitzbot(env)
     call = env.runner.calls[0]
