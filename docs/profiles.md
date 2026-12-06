@@ -220,39 +220,149 @@ $K replay report <owner/name>
 ### 5. 启用 Shadow mode
 
 1. 在 kibitzbot App 的安装设置里把这个仓库加入可访问的仓库（私有仓库在第 1 步之前就要加入，否则读不到）。
-2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 从候选目录装进服务的 `profiles_dir`，然后重启服务（profile 在服务启动时加载）。权限与已有的一致：profile 文件和它所在的目录归 root、组 `kibitz`，文件 0640、目录 0750；镜像定义归 root、组 `kibitz`，权限位与候选目录里的相同（第 3 步）。先装 profile：
+2. 把 profile 和镜像定义合入 kibitzbot 仓库，再由 root 从候选目录装进服务的 `profiles_dir`，然后重启服务（profile 在服务启动时加载）。权限与已有的一致：profile 文件和它所在的目录归 root、组 `kibitz`，文件 0640、目录 0750；镜像定义归 root、组 `kibitz`，权限位与候选目录里的相同（第 3 步）。下面改动 `profiles_dir` 或启动服务的命令都先锁住 `profiles_dir`（`flock`），拿不到锁就直接失败（`flock -n` 不打印提示，退出码为 1），所以部署、恢复和启动服务不会互相穿插。profile 没有自己的镜像目录时，装好 profile 再重启服务；还有没收尾的镜像部署（见下文）时，命令不做任何事就退出：
 
    ```bash
-   sudo sh -c 'set -e
+   sudo flock -n /etc/kibitz/profiles sh -c 'set -e
    C=/etc/kibitz/candidate D=/etc/kibitz/profiles
+   for x in "$D"/.new-*; do
+     case "$x" in "$D/.new-*"|*.done) ;; *) echo "$x: unfinished deployment" >&2; exit 1 ;; esac
+   done
    install -d -o root -g kibitz -m 0750 "$D/<owner>"
-   install -o root -g kibitz -m 0640 "$C/<owner>/<name>.yaml" "$D/<owner>/"'
+   install -o root -g kibitz -m 0640 "$C/<owner>/<name>.yaml" "$D/<owner>/"
+   systemctl enable kibitz.service
+   systemctl restart kibitz.service'
    ```
 
-   profile 有自己的镜像目录时，再把整个目录原样复制过去，保留权限位。外层的 `profiles_dir` 是 root:kibitz 0750，其他用户进不来，镜像目录里留着读和执行位不会因此暴露。部署目录里已经有同名的镜像目录时，命令拒绝覆盖；更新已有镜像时，先把旧目录移出 `profiles_dir`：
+   这条命令可以重复执行：没有正常结束时，再执行一次。
+
+   profile 有自己的镜像目录时，用下面一条命令把 profile 和整个镜像目录一起装上，镜像目录保留权限位。外层的 `profiles_dir` 是 root:kibitz 0750，其他用户进不来，镜像目录里留着读和执行位不会因此暴露。服务在每个阶段开始时才从 `profiles_dir/images/<镜像名>/` 读镜像定义，profile 则在服务启动时读。所以命令先把镜像目录和 profile 一起复制到 `profiles_dir` 下只有 root 能进的暂存目录（不在 `images/` 里）并核对镜像目录；核对通过后停用并停下服务（`systemctl disable --now`），拿到运行锁（服务停着时 `kibitz retry` 这类命令会自己执行队列，锁在别人手里时它们只排队；有命令正在执行队列时，这里等它跑完），从暂存目录换上镜像目录和 profile，删掉暂存目录，放开锁，再启用并启动服务。这样阶段只会看到换之前或换之后的完整定义，新的 profile 也只在它的镜像目录就位之后才加载；服务停用期间主机重启，它也不会在换到一半时自己启动。这次启动就是本步需要的重启。
+
+   - `images/` 下已经有同名目录时，命令默认拒绝覆盖：镜像名默认取仓库名，别的项目可能在用同名镜像。确实要更新这个项目自己的镜像时，把 `R=no` 改成 `R=yes`，旧目录在服务停下之后才换下。停服之后、拿到运行锁时才出现同名目录的（例如期间有人装了别的项目的同名镜像），命令报错 `appeared meanwhile` 退出，什么都没有换：服务保持停用、暂存目录留着，按下文退回即可，那个同名目录原样保留。
+   - `L` 是运行锁，即服务配置里 `database` 的路径加上 `.lock`；按[安装](install.md)的配置是 `/var/lib/kibitz/kibitz.db.lock`。找不到这个文件时命令在停服之前退出。
+   - 另一次部署锁着 `profiles_dir` 时，命令报错 `another deployment is running` 并退出。`profiles_dir` 下还有没收尾的暂存目录（`.new-` 开头、不以 `.done` 结尾）时，命令同样在做任何事之前退出，所以同一时刻最多只有一次部署的暂存目录：先按下文把那次部署做完或退回。
+   - 从开始执行到服务重新启动，不要运行 `kibitz retry`、`kibitz replay run`：这两个命令在拿锁之前就读入了 profile，跨过这次部署再执行时会用旧 profile 配新镜像。
 
    ```bash
    sudo sh -c 'set -e
-   C=/etc/kibitz/candidate D=/etc/kibitz/profiles I=<镜像名>
-   [ -d "$D/images" ] || install -d -o root -g kibitz -m 0750 "$D/images"
-   test ! -e "$D/images/$I" || { echo "$D/images/$I already exists" >&2; exit 1; }
+   C=/etc/kibitz/candidate D=/etc/kibitz/profiles I=<镜像名> R=no L=/var/lib/kibitz/kibitz.db.lock
+   [ -e "$L" ] || { echo "$L not found" >&2; exit 1; }
+   exec 8<"$D"
+   flock -n 8 || { echo "another deployment is running" >&2; exit 1; }
+   for x in "$D"/.new-*; do
+     case "$x" in "$D/.new-*"|*.done) ;; *) echo "$x: unfinished deployment" >&2; exit 1 ;; esac
+   done
+   [ ! -e "$D/images/$I" ] || [ "$R" = yes ] \
+     || { echo "$D/images/$I already exists; set R=yes to replace it" >&2; exit 1; }
    [ -z "$(find "$C/images/$I" -perm /022 -print)" ] \
      || { echo "$C/images/$I is group or other writable" >&2; exit 1; }
-   cp -rT --preserve=mode "$C/images/$I" "$D/images/$I"
-   chown -R root:kibitz "$D/images/$I"
-   diff -r "$C/images/$I" "$D/images/$I"
+   S=$(mktemp -d "$D/.new-XXXXXX")
+   drop() { mv "$S" "$S.done" && rm -rf "$S.done"; }
+   trap drop EXIT
+   cp -rT --preserve=mode "$C/images/$I" "$S/new"
+   chown -R root:kibitz "$S/new"
+   install -o root -g kibitz -m 0640 "$C/<owner>/<name>.yaml" "$S/profile.yaml"
+   diff -r "$C/images/$I" "$S/new"
    modes() { find "$1" -printf "%P %M\n" | sort; }
-   [ "$(modes "$C/images/$I")" = "$(modes "$D/images/$I")" ] \
+   [ "$(modes "$C/images/$I")" = "$(modes "$S/new")" ] \
      || { echo "permissions differ" >&2; exit 1; }
-   [ -z "$(find "$D/images/$I" \( ! -perm -040 -o -type d ! -perm -010 \) -print)" ] \
-     || { echo "group kibitz cannot read everything" >&2; exit 1; }'
+   [ -z "$(find "$S/new" \( ! -perm -040 -o -type d ! -perm -010 \) -print)" ] \
+     || { echo "group kibitz cannot read everything" >&2; exit 1; }
+   systemctl disable --now kibitz.service
+   echo "$I <owner>/<name> $R" > "$S/target.new"
+   mv "$S/target.new" "$S/target"
+   trap - EXIT
+   exec 9<"$L"
+   flock 9
+   if [ -e "$D/images/$I" ] && [ "$R" != yes ]; then
+     echo "$D/images/$I appeared meanwhile; roll this deployment back" >&2; exit 1
+   fi
+   install -d -o root -g kibitz -m 0750 "$D/images" "$D/<owner>"
+   [ ! -e "$D/images/$I" ] || mv "$D/images/$I" "$S/old"
+   mv "$S/new" "$D/images/$I"
+   install -o root -g kibitz -m 0640 "$S/profile.yaml" "$D/<owner>/<name>.yaml"
+   drop
+   exec 9<&-
+   systemctl enable --now kibitz.service'
    ```
 
-   命令正常结束、没有输出，说明部署目录和冒烟时候选目录的构建输入一致，部署的镜像目录也没有组和其他人的写权限：`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限，有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位；最后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录。然后重启服务：
+   命令正常结束、没有输出，说明部署的镜像目录和冒烟时候选目录的构建输入一致，也没有组和其他人的写权限：`diff -r` 核对内容；`modes` 逐个比较两边文件和目录的权限，有一处不同就报错，因为 `diff -r` 和镜像标签都不看权限位；之后一步确认服务（组 `kibitz`）能读到每个文件、进入每个目录。核对没通过时，命令在停服务之前退出并删掉暂存目录，profile、部署中的镜像目录和服务都不受影响。暂存目录里的 `profile.yaml` 是和镜像目录同时从候选目录取出的 profile，换上的就是这一份，之后候选目录再改也不影响这次部署。停服之后，暂存目录里的 `target` 记下这次部署的镜像名、profile 和 `R`，下面的恢复命令据此确认暂存目录属于哪次部署。删除暂存目录时先在原名后加上 `.done` 再删；删到一半被打断时，暂存目录已经不在，只留下一个 `.done` 结尾的目录，直接 `rm -rf` 掉即可。
+
+   部署命令没有正常结束（报错退出、被打断，或者中途主机重启）时，服务可能停用着。下面两条命令用来收尾。启动命令只在没有未收尾的暂存目录时启用并启动服务：
 
    ```bash
-   sudo systemctl restart kibitz.service
+   sudo flock -n /etc/kibitz/profiles sh -c 'D=/etc/kibitz/profiles
+   for x in "$D"/.new-*; do
+     case "$x" in "$D/.new-*"|*.done) ;; *) echo "$x: unfinished deployment" >&2; exit 1 ;; esac
+   done
+   systemctl enable --now kibitz.service'
    ```
+
+   检查命令对比候选目录和部署目录，输出 `deployed`（镜像目录的内容和权限、profile 都与候选目录相同）或 `not deployed`：
+
+   ```bash
+   sudo sh -c 'C=/etc/kibitz/candidate D=/etc/kibitz/profiles I=<镜像名>
+   modes() { find "$1" -printf "%P %M\n" | sort; }
+   if diff -r "$C/images/$I" "$D/images/$I" >/dev/null 2>&1 \
+     && [ "$(modes "$C/images/$I")" = "$(modes "$D/images/$I")" ] \
+     && cmp -s "$C/<owner>/<name>.yaml" "$D/<owner>/<name>.yaml"
+   then echo deployed; else echo "not deployed"; fi'
+   ```
+
+   先看 `profiles_dir` 下有没有暂存目录（`.new-` 开头、不以 `.done` 结尾）：
+
+   - 没有：profile 和镜像目录要么还是部署之前的样子，要么已经整套换好，不会只换了一半。执行启动命令，再执行检查命令：`deployed` 就是部署已经完成；`not deployed` 就按报错处理好原因后重新部署。`R=no` 时报 `already exists`，说明 `images/` 下的同名目录在这次部署之前就有，不是这次部署装上的：按上面第一条决定改用 `R=yes`（它是这个项目自己的旧镜像）还是换一个镜像名（它属于别的项目）。
+   - 有，但里面没有 `target`：命令停在写下 `target` 之前，什么都没有换。执行 `sudo flock -n /etc/kibitz/profiles sh -ec 'case "$1" in /etc/kibitz/profiles/.new-??????) ;; *) exit 1 ;; esac; test -d "$1"; test ! -e "$1/target"; rm -rf "$1"' - <暂存目录>` 删掉它，再执行启动命令，然后重新部署。删除命令在锁里再确认一遍目录还在、没有 `target`：有部署或恢复正在运行，或者目录已经有了 `target`，它都直接失败，不删任何东西。
+   - 有，里面也有 `target`：用下面的命令把部署做完，或者退回。
+
+   有 `target` 的暂存目录里，核对过的新镜像目录还没换上时在 `new` 里，已经换下的旧镜像目录在 `old` 里，要装的 profile 是 `profile.yaml`；profile 在新镜像目录换上之后才装，恢复命令装的也是 `profile.yaml`，不再读候选目录，所以部署中断之后改过候选目录也不影响恢复。恢复完成、服务启动之前，不要运行 `kibitz retry`、`kibitz replay run` 这类会自己执行队列的命令。下面两条命令先拿部署锁，停用并停下服务，再拿运行锁，才移动目录和装 profile，成功之后才启用并启动服务；`I`、`<owner>/<name>`、`L` 与部署时相同，`S` 填留下的暂存目录。以下情况命令在改动任何东西之前退出：另一次部署或恢复正在运行；`S` 不是 `profiles_dir` 下的 `.new-` 暂存目录；`S` 的 `target` 记的不是这个镜像和 profile；新镜像还没换上、`images/` 下却有同名目录，而部署时没有设 `R=yes`。按报错处理好原因后，把部署做完：
+
+   ```bash
+   sudo flock -n /etc/kibitz/profiles sh -c 'set -e
+   D=/etc/kibitz/profiles I=<镜像名> S=/etc/kibitz/profiles/.new-…
+   L=/var/lib/kibitz/kibitz.db.lock
+   case "$S" in "$D"/.new-??????) ;; *) echo "$S is not a staging directory" >&2; exit 1 ;; esac
+   read -r i p r < "$S/target"
+   [ "$i $p" = "$I <owner>/<name>" ] || { echo "$S stages $p with image $i" >&2; exit 1; }
+   if [ -e "$S/new" ] && [ -e "$D/images/$I" ] && [ "$r" != yes ]; then
+     echo "$D/images/$I exists and the deployment did not set R=yes" >&2; exit 1
+   fi
+   systemctl disable --now kibitz.service
+   exec 9<"$L"
+   flock 9
+   install -d -o root -g kibitz -m 0750 "$D/images" "$D/<owner>"
+   if [ -e "$S/new" ]; then
+     [ ! -e "$D/images/$I" ] || mv "$D/images/$I" "$S/old"
+     mv "$S/new" "$D/images/$I"
+   fi
+   install -o root -g kibitz -m 0640 "$S/profile.yaml" "$D/<owner>/<name>.yaml"
+   mv "$S" "$S.done"
+   rm -rf "$S.done"
+   exec 9<&-
+   systemctl enable --now kibitz.service'
+   ```
+
+   也可以退回原样，但只限 `new` 还在暂存目录里的时候：这时 profile 还没换，部署目录里只可能少了已经移进 `old` 的旧镜像目录。暂存目录还在而 `new` 不在了，说明新镜像目录已经换上，用上面的命令把部署做完。退回命令在把 `old` 移回之后、删掉暂存目录之前被打断时，`new` 仍在暂存目录里，两条命令都还能用：再执行退回命令就退回完成，执行上面的命令就把部署做完。
+
+   ```bash
+   sudo flock -n /etc/kibitz/profiles sh -c 'set -e
+   D=/etc/kibitz/profiles I=<镜像名> S=/etc/kibitz/profiles/.new-…
+   L=/var/lib/kibitz/kibitz.db.lock
+   case "$S" in "$D"/.new-??????) ;; *) echo "$S is not a staging directory" >&2; exit 1 ;; esac
+   read -r i p r < "$S/target"
+   [ "$i $p" = "$I <owner>/<name>" ] || { echo "$S stages $p with image $i" >&2; exit 1; }
+   test -e "$S/new" || { echo "the new image is in place: finish the deployment" >&2; exit 1; }
+   systemctl disable --now kibitz.service
+   exec 9<"$L"
+   flock 9
+   [ ! -e "$S/old" ] || mv "$S/old" "$D/images/$I"
+   mv "$S" "$S.done"
+   rm -rf "$S.done"
+   exec 9<&-
+   systemctl enable --now kibitz.service'
+   ```
+
+   这两条命令没有正常结束时：暂存目录还在，处理好报错的原因后再执行同一条命令（`new` 还在时也可以改为退回）；暂存目录已经不在，说明恢复已经做完，执行启动命令即可，起不来就按服务日志处理，不要再执行任何一条恢复命令。
 
    事实报告（`.facts.md`）不用装。重启时正在跑的任务被打断，服务启动后把它重新排进队列。服务在启用之前处理过的这个仓库的投递都记为 `ignored: no profile`，重投也不会再处理；重启时已经收到、还没处理的投递（例如服务正忙着跑任务时到达的），启动后按已启用的 profile 处理。所以重启之后，先等 `kibitz status` 的 `deliveries not yet routed` 变成 0：这时重启前收到的投递都已处理，按已启用的 profile 排了分诊的 issue 都出现在 issue 列表里。之后需要分诊、却没有列出的 issue，用 `kibitz retry <owner/name>#<n>` 排一次。
 3. `kibitz status` 里能看到这个仓库，写入阶段为 `shadow`。
@@ -295,7 +405,7 @@ $K replay report <owner/name>
    ```
 
    报告先列已部署 profile 的一节，再按候选各列一节，可以逐项对比。候选结果不计入升档门槛，也不会顶替已部署 profile 在同一 issue、同一提交上的结果。
-4. 满意后把改动合入 kibitzbot 仓库，按第 5 步的命令装进 `profiles_dir` 并重启服务；更新已有的镜像目录时，先把旧目录移出 `profiles_dir`。已部署 profile 已有的 Replay 结果是改动之前跑出来的，要让升档门槛反映改动，用 `replay run … --again` 重跑这些样本。
+4. 满意后把改动合入 kibitzbot 仓库，按第 5 步的命令装进 `profiles_dir` 并重启服务；profile 有自己的镜像目录时用第 5 步那条一起装 profile 和镜像目录的命令，更新已部署的镜像目录要设 `R=yes`，旧镜像目录在服务停下之后才换下。已部署 profile 已有的 Replay 结果是改动之前跑出来的，要让升档门槛反映改动，用 `replay run … --again` 重跑这些样本。
 
 ## 已接入的仓库
 
