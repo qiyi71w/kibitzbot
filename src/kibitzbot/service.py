@@ -423,16 +423,26 @@ class Orchestrator:
 
     def _route(self, delivery: str, name: str, payload: dict[str, Any]) -> str:
         if name in ("installation", "installation_repositories"):
-            return self._finish(delivery, self._installation(name, payload))
+            outcome = self._installation(name, payload)
+            listed = [
+                repo["full_name"]
+                for key in ("repositories", "repositories_added", "repositories_removed")
+                for repo in payload.get(key) or []
+            ]
+            return self._finish(delivery, outcome, keep_payload=any(map(self._ours, listed)))
         repo = (payload.get("repository") or {}).get("full_name")
         if not repo:
-            return self._finish(delivery, f"ignored: {name} event without a repository")
+            return self._finish(
+                delivery, f"ignored: {name} event without a repository", keep_payload=False
+            )
+        if not self._ours(repo):
+            # Any account can install the App: deliveries for its repositories pass the
+            # signature check but are none of kibitzbot's business, so their content goes.
+            return self._finish(delivery, "ignored: no profile", keep_payload=False)
         if repo.casefold() == self._shadow_repo.casefold():
             return self._finish(delivery, self._review(name, payload))
         if name not in ("issues", "issue_comment"):
             return self._finish(delivery, f"ignored: {name} event")
-        if not self._registry.has_profile(repo):
-            return self._finish(delivery, "ignored: no profile")
         if self.index is not None:
             # Every change to an issue or its comments, triaged or not, reaches the index.
             self.index.mark(repo, payload["issue"]["number"])
@@ -445,8 +455,12 @@ class Orchestrator:
         comment_id = int((payload.get("comment") or {}).get("id") or 0)
         return self._apply_trigger(delivery, profile, payload["issue"]["number"], event, comment_id)
 
-    def _finish(self, delivery: str, outcome: str) -> str:
-        self.store.finish_event(delivery, outcome, self._clock())
+    def _ours(self, repo: str) -> bool:
+        """Whether ``repo`` is the shadow repository or has a profile."""
+        return repo.casefold() == self._shadow_repo.casefold() or self._registry.has_profile(repo)
+
+    def _finish(self, delivery: str, outcome: str, *, keep_payload: bool = True) -> str:
+        self.store.finish_event(delivery, outcome, self._clock(), keep_payload=keep_payload)
         return outcome
 
     def _installation(self, name: str, payload: dict[str, Any]) -> str:

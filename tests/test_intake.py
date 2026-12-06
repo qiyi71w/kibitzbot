@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
+from contextlib import closing
 from datetime import timedelta
 
 import httpx
@@ -106,6 +108,61 @@ def test_repository_without_profile_is_ignored(env: Env) -> None:
     assert env.state(UNPROFILED, 1) is None
     assert env.runner.calls == []
     assert env.github.writes == []
+
+
+def stored_payloads(env: Env) -> dict[str, str]:
+    with closing(sqlite3.connect(env.db)) as conn:
+        return dict(conn.execute("SELECT delivery_id, payload FROM events"))
+
+
+def test_deliveries_for_repositories_without_a_profile_keep_no_payload(env: Env) -> None:
+    env.start(triage_script())
+    foreign = "stranger/private"
+    env.deliver(
+        "issues", issue_opened(foreign, 1, "someone", body="private text"), delivery_id="theirs"
+    )
+    env.deliver(
+        "issue_comment", issue_comment(foreign, 1, "someone", "more"), delivery_id="theirs-2"
+    )
+    env.github.add_issue(TARGET, 1, title="t", body="b", author="reporter")
+    env.deliver("issues", issue_opened(TARGET, 1, "reporter"), delivery_id="ours")
+    env.step()
+
+    payloads = stored_payloads(env)
+    assert (payloads["theirs"], payloads["theirs-2"]) == ("", "")
+    assert env.store.event_outcome("theirs") == "ignored: no profile"
+    assert "reporter" in payloads["ours"]
+    assert env.state(TARGET, 1) == "reported"
+
+
+def test_installation_by_another_account_keeps_no_payload(env: Env) -> None:
+    env.deliver(
+        "installation", installation("created", 77, "example", [TARGET, SHADOW]), delivery_id="a"
+    )
+    env.deliver(
+        "installation",
+        installation("created", 99, "stranger", ["stranger/private"]),
+        delivery_id="b",
+    )
+    env.step()
+
+    payloads = stored_payloads(env)
+    assert payloads["a"] != ""
+    assert payloads["b"] == ""
+    assert env.store.installations() == {TARGET: 77, SHADOW: 77, "stranger/private": 99}
+
+
+def test_payloads_an_earlier_release_kept_for_repositories_without_a_profile_go(
+    env: Env,
+) -> None:
+    store = env.store
+    for delivery_id, outcome in (("theirs", "ignored: no profile"), ("ours", "triage: new")):
+        store.insert_event(delivery_id, "issues", '{"action": "opened"}', env.clock())
+        store.finish_event(delivery_id, outcome, env.clock())
+
+    env.start()
+
+    assert stored_payloads(env) == {"theirs": "", "ours": '{"action": "opened"}'}
 
 
 def test_shadow_repository_events_never_trigger_triage(env: Env) -> None:

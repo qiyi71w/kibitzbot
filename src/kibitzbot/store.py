@@ -570,6 +570,11 @@ class Store:
             "DELETE FROM stage_overrides WHERE stage NOT IN (?, ?)",
             tuple(stage.value for stage in WriteStage),
         )
+        # Deliveries for repositories without a profile were stored whole by earlier
+        # releases; routing now drops their payload, so drop the ones kept before.
+        self._conn().execute(
+            "UPDATE events SET payload = '' WHERE outcome = 'ignored: no profile' AND payload != ''"
+        )
         self._key_samples_by_candidate()
 
     def _columns(self, table: str) -> set[str]:
@@ -669,10 +674,15 @@ class Store:
         rows = self._rows("SELECT COUNT(*) AS n FROM events WHERE handled_at IS NULL")
         return int(rows[0]["n"])
 
-    def finish_event(self, delivery_id: str, outcome: str, now: datetime) -> None:
+    def finish_event(
+        self, delivery_id: str, outcome: str, now: datetime, *, keep_payload: bool = True
+    ) -> None:
+        """Record the delivery as handled; without ``keep_payload`` only its id, event name,
+        times and outcome stay."""
         self._exec(
-            "UPDATE events SET handled_at = ?, outcome = ? WHERE delivery_id = ?",
-            (_ts(now), outcome, delivery_id),
+            "UPDATE events SET handled_at = ?, outcome = ?,"
+            " payload = CASE WHEN ? THEN payload ELSE '' END WHERE delivery_id = ?",
+            (_ts(now), outcome, keep_payload, delivery_id),
         )
 
     def event_outcome(self, delivery_id: str) -> str | None:
