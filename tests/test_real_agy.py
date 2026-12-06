@@ -67,6 +67,7 @@ _ISSUE = {
     "author": "reporter",
     "created": "2026-12-01",
     "body": "`calc.mean([2, 4])` returns 6.0, but the mean of 2 and 4 is 3.0.",
+    "reopened": "",
     "candidates": "(none)",
     "project_notes": "Pure Python, no dependencies.",
     "platforms": "linux",

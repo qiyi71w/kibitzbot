@@ -206,7 +206,7 @@ class WritePublisher:
             if op.kind is WriteKind.LABELS:
                 noted = self._store.note_label_additions(job.id, done.payload["labels"])
             if op.kind is WriteKind.CLOSE:
-                self._store.start_close(job.repo, job.number, self._clock())
+                self._store.start_close(job.repo, job.number, job.id, self._clock())
             try:
                 self._execute(job.repo, job.number, op)
             except GitHubError as exc:
