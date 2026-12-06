@@ -180,6 +180,15 @@ _COMMENTS_HEADING = (
     " the comments describe it together.\n\n"
 )
 
+_BODY_CUT = "\n[the rest of the body is left out: too long]"
+
+
+def _cut_body(body: str, limit: int) -> str:
+    """``body`` cut short to at most ``limit`` UTF-8 bytes, with a note when that fits."""
+    note = _BODY_CUT if limit >= len(_BODY_CUT.encode()) else ""
+    room = max(limit - len(note.encode()), 0)
+    return body.encode()[:room].decode(errors="ignore") + note
+
 
 def _earlier_judgement(issue: Issue) -> str:
     """For a triage after kibitzbot's close was undone: what kibitzbot took the issue for."""
@@ -221,8 +230,14 @@ def classification_prompt(
         ),
     }
     prompt = prompts.render(Phase.CLASSIFICATION, values)
+    size = len(prompt.encode())
+    if size > ARGUMENT_LIMIT:
+        # The body alone overflows the one argument: it goes in cut short, which leaves no
+        # room for what a reopen adds.
+        values["body"] = _cut_body(issue.body, ARGUMENT_LIMIT - size + len(issue.body.encode()))
+        return prompts.render(Phase.CLASSIFICATION, values)
     # What a reopen adds goes after the body, only as far as it fits in the one argument.
-    room = ARGUMENT_LIMIT - len(prompt.encode())
+    room = ARGUMENT_LIMIT - size
     added = _earlier_judgement(issue)
     if len(added.encode()) > room:
         return prompt
@@ -285,16 +300,17 @@ def _downgrade_reproduction(verdict: Verdict) -> Verdict:
 def follow_up_prompt(
     ctx: RunContext, issue: Issue, profile: ProjectProfile, candidates: str
 ) -> str:
-    """The batch's changes (``issue.changes``) for the conversation to continue from."""
+    """The batch's changes (``issue.changes``) for the conversation to continue from, as
+    many as fit in the one argument."""
     language = (
         f"`{profile.reply_language}`"
         if profile.reply_language
         else "the language of the latest human comment in the thread"
     )
-    return prompts.render(
-        Phase.FOLLOW_UP,
-        {"number": issue.number, "changes": format_changes(issue), "reply_language": language},
-    )
+    values: dict[str, object] = {"number": issue.number, "changes": "", "reply_language": language}
+    room = ARGUMENT_LIMIT - len(prompts.render(Phase.FOLLOW_UP, values).encode())
+    values["changes"] = format_changes(issue, room)
+    return prompts.render(Phase.FOLLOW_UP, values)
 
 
 def follow_up_audit(

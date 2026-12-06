@@ -59,9 +59,14 @@ def _role(author: str, association: str, issue: Issue) -> str:
     return "Reporter" if author.casefold() == issue.author.casefold() else "other"
 
 
-def format_changes(issue: Issue) -> str:
-    """The batch for the Follow-up prompt: each change headed by id, author and relation."""
-    parts = []
+def format_changes(issue: Issue, limit: int) -> str:
+    """The batch for the Follow-up prompt in at most ``limit`` UTF-8 bytes: each change
+    headed by id, author and relation, in batch order.
+
+    When they do not all fit, the Reporter's and Maintainers' changes are kept before other
+    people's, newer before older (see ``_fit``)."""
+    parts: list[str] = []
+    important: list[bool] = []
     for change in issue.changes:
         heading = f"[{_CHANGE_HEADINGS[change.kind]}"
         if change.kind is not ChangeKind.BODY_EDITED:
@@ -69,10 +74,10 @@ def format_changes(issue: Issue) -> str:
         role = _role(change.author, change.author_association, issue)
         heading += f" by {change.author} ({change.author_association}, {role})]"
         parts.append(f"{heading}\n{change.body.strip()}")
-    return "\n\n".join(parts) if parts else "(no changes)"
-
-
-_CUT = "\n[the rest of this comment is left out: too long]"
+        important.append(role != "other")
+    if not parts:
+        return "(no changes)"
+    return _fit(parts, important, None, limit, "change")
 
 
 def format_comments(issue: Issue, limit: int) -> str:
@@ -80,53 +85,63 @@ def format_comments(issue: Issue, limit: int) -> str:
     each headed by id, author and relation: the Reporter's comment that queued kibitzbot's
     reopen first, the others oldest first; ``""`` when none fits.
 
-    When they do not all fit, comments are taken in order of importance (that comment first,
-    then the Reporter's and Maintainers' before other people's, newer before older) while
-    they fit; the first that does not is cut short to the room left, if that holds its
-    heading and some of its text, and the rest are left out, counted in a note at the top.
-    Room for the note goes before every comment but the one that queued the reopen: that one
-    is kept, whole or cut, without the note if both do not fit."""
+    When they do not all fit, that comment is kept first, then the Reporter's and
+    Maintainers' before other people's, newer before older (see ``_fit``)."""
     trigger = issue.reopened.comment if issue.reopened is not None else 0
     parts: list[str] = []
-    first: list[bool] = []
-    for c in issue.comments:
+    important: list[bool] = []
+    pinned: int | None = None
+    for i, c in enumerate(issue.comments):
         role = _role(c.author, c.author_association, issue)
         parts.append(
             f"[comment id={c.id} by {c.author} ({c.author_association}, {role})]\n{c.body.strip()}"
         )
-        first.append(role != "other")
+        important.append(role != "other")
+        if c.id == trigger:
+            pinned = i
+    return _fit(parts, important, pinned, limit, "comment")
+
+
+def _fit(
+    parts: Sequence[str], important: Sequence[bool], pinned: int | None, limit: int, noun: str
+) -> str:
+    """``parts`` (each a heading line and its text) in at most ``limit`` UTF-8 bytes, joined
+    by blank lines: ``pinned`` first, the others in order; ``""`` when none fits.
+
+    When they do not all fit, parts are taken in order of importance (``pinned`` first, then
+    the ``important`` ones before the others, later before earlier) while they fit; the first
+    that does not is cut short to the room left, if that holds its heading and some of its
+    text, and the rest are left out, counted in a note at the top. Room for the note goes
+    before every part but ``pinned``: that one is kept, whole or cut, without the note if
+    both do not fit."""
+    cut = f"\n[the rest of this {noun} is left out: too long]"
 
     def note(kept: int) -> str:
         left = len(parts) - kept
-        return f"[{left} comment(s) left out: too long]\n\n" if left else ""
+        return f"[{left} {noun}(s) left out: too long]\n\n" if left else ""
 
     kept: dict[int, str] = {}
-    size = 0  # the kept comments with the separators between them
-    for i in sorted(
-        range(len(parts)),
-        key=lambda i: (issue.comments[i].id != trigger, not first[i], -i),
-    ):
+    size = 0  # the kept parts with the separators between them
+    for i in sorted(range(len(parts)), key=lambda i: (i != pinned, not important[i], -i)):
         separator = 2 if kept else 0
         grown = size + separator + len(parts[i].encode())
         noted = len(note(len(kept) + 1).encode())
-        pinned = issue.comments[i].id == trigger
-        if grown + noted <= limit or (pinned and grown <= limit):
+        if grown + noted <= limit or (i == pinned and grown <= limit):
             kept[i] = parts[i]
             size = grown
             continue
-        room = limit - size - separator - len(_CUT.encode())
+        room = limit - size - separator - len(cut.encode())
         heading = len(parts[i].split("\n", 1)[0].encode()) + 1
         text = parts[i].encode()[: max(room - noted, 0)].decode(errors="ignore")
-        if len(text.encode()) <= heading and pinned:
+        if len(text.encode()) <= heading and i == pinned:
             text = parts[i].encode()[: max(room, 0)].decode(errors="ignore")
         if len(text.encode()) > heading:
-            kept[i] = text + _CUT
+            kept[i] = text + cut
             size += separator + len(kept[i].encode())
         break
     if not kept:
         return ""
-    order = sorted(kept, key=lambda i: (issue.comments[i].id != trigger, i))
-    shown = "\n\n".join(kept[i] for i in order)
+    shown = "\n\n".join(kept[i] for i in sorted(kept, key=lambda i: (i != pinned, i)))
     head = note(len(kept))
     return head + shown if size + len(head.encode()) <= limit else shown
 

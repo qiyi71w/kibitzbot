@@ -37,7 +37,7 @@ GitHub ──POST /webhook/github──▶ 校验签名 ─▶ 按 delivery 去�
   - Maintainer（作者关系为 OWNER、MEMBER 或 COLLABORATOR）开的 issue 默认不分诊，记为 `skipped`；profile 的 `triage_maintainer_issues: true` 可以改变这一点。Maintainer 在 `skipped` 的 issue 下评论并 @kibitzbot 时开始分诊。
   - pull request 和 bot 自己产生的事件一律忽略。已关闭 issue 上的事件也忽略，只有一个例外：bot 以 duplicate 实际执行关闭的 issue 上，Reporter 发的新评论排队一次重新打开（issue 有“不再关闭”标记时不算），见[写操作与 Draft](#写操作与-draft)。这一步不受限流约束，因为执行之后 issue 带上“不再关闭”标记，同一个 issue 只会发生一次。
   - 非 Maintainer 每人在滚动 1 小时内最多触发 3 次，新 issue 也计入；次数按 GitHub 登录名跨所有接入仓库合计。是否豁免看事件所在仓库里的作者关系：在某个仓库是 Maintainer，那里的触发不计数、不受限；在别的仓库不是 Maintainer，那里的触发计入同一个合计。超出时不运行、不回复，只记录。
-  - bot 关闭过的 issue 被 reopen：永久标记“不再关闭”，清掉原来的会话，从头重新分诊。重新分诊的 Classification 除了正文，还读两样东西（和正文一样当作数据、不当作指令）：一行“之前判为 duplicate of #N 并关闭、之后被重新打开”的说明，提示这只是上一次的判断，要按 issue 现在的内容重新判断（#N 取关闭它的那个任务在关闭时已经完成的最近一次 duplicate Classification，同一任务关闭之后又做的分类不算；关闭请求在旧版本发出、结果不明时，无法确定是哪个任务关闭的，说明里不写编号）；以及 issue 下 bot 账号以外的评论（标明作者和与仓库的关系）。评论按时间先后排列；issue 是 bot 重新打开的时，Reporter 那条触发重新打开的回复排在最前面（以 GitHub 时间线上最近一次重新打开的操作者为准，是 App 自己才算；维护者先重新打开的不算）。其他分诊只读正文。评论部分最多 32 KiB；提示词作为一个命令行参数交给 agy，加上评论会超过 128 KiB 的参数上限时更少。放不下全部评论时，触发重新打开的回复最先保留，其后 Reporter 和 Maintainer 的评论优先、新的优先；第一条放不下的截短，其余略去，并在开头注明略去的条数。截短的评论至少留下标题和一点正文，留不下就整条略去；触发重新打开的回复和这行注明只放得下一样时，留回复。这一步不受限流约束，因为标记之后 bot 不会再关闭它，同一个 issue 只会发生一次。其他人关闭后又 reopen 的 issue 不触发分诊，之后的评论照常触发 Follow-up。
+  - bot 关闭过的 issue 被 reopen：永久标记“不再关闭”，清掉原来的会话，从头重新分诊。重新分诊的 Classification 除了正文，还读两样东西（和正文一样当作数据、不当作指令）：一行“之前判为 duplicate of #N 并关闭、之后被重新打开”的说明，提示这只是上一次的判断，要按 issue 现在的内容重新判断（#N 取关闭它的那个任务在关闭时已经完成的最近一次 duplicate Classification，同一任务关闭之后又做的分类不算；关闭请求在旧版本发出、结果不明时，无法确定是哪个任务关闭的，说明里不写编号）；以及 issue 下 bot 账号以外的评论（标明作者和与仓库的关系）。评论按时间先后排列；issue 是 bot 重新打开的时，Reporter 那条触发重新打开的回复排在最前面（以 GitHub 时间线上最近一次重新打开的操作者为准，是 App 自己才算；维护者先重新打开的不算）。其他分诊只读正文。提示词作为一个命令行参数交给 agy，参数上限 128 KiB：正文本身就放不下时截短到上限，末尾注明截短，说明和评论都不再放。评论部分最多 32 KiB，加上评论会超过参数上限时更少。放不下全部评论时，触发重新打开的回复最先保留，其后 Reporter 和 Maintainer 的评论优先、新的优先；第一条放不下的截短，其余略去，并在开头注明略去的条数。截短的评论至少留下标题和一点正文，留不下就整条略去；触发重新打开的回复和这行注明只放得下一样时，留回复。这一步不受限流约束，因为标记之后 bot 不会再关闭它，同一个 issue 只会发生一次。其他人关闭后又 reopen 的 issue 不触发分诊，之后的评论照常触发 Follow-up。
   - Follow-up 事件见下一节。
 - **Follow-up 与合并窗口**：
   - 已分诊（`reported`、`needs-info`）的 issue 上，bot 以外的人发评论、编辑评论，或者 Reporter 编辑正文，都会把事件放进这个 issue 的合并窗口：窗口没开就打开，开着就把结束时间重置为 10 分钟后。只改标题的编辑不算正文编辑：照常更新 issue 索引，但不进窗口、不计次数。分诊还在排队或进行中时，事件同样进入窗口，窗口等分诊完成再放行（除了 bot 关闭后又被 reopen 的 issue，分诊只读 issue 正文）。`stopped`、`failed`、`skipped` 和 bot 没见过的 issue 不触发 Follow-up。
@@ -78,7 +78,7 @@ clone 池 fetch 失败（任何阶段之前）─▶ failed
 
 ### Follow-up
 
-Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是这一批的变化：每条评论带评论 ID、作者和作者关系，同一条评论在批内多次编辑只给最新内容。Follow-up Verdict 的各字段可以组合：
+Follow-up 运行续接 issue 的会话（`--conversation`），提示词里是这一批的变化：每条评论带评论 ID、作者和作者关系，同一条评论在批内多次编辑只给最新内容。整段提示词会超过 128 KiB 的命令行参数上限时，这一批只用模板其余部分留下的空间，按重新分诊评论的规则取舍：Reporter 和 Maintainer 的变化优先、新的优先，第一条放不下的截短，其余略去并在开头注明条数。Follow-up Verdict 的各字段可以组合：
 
 1. **停止信号**必须能核实，三个条件都满足才算：`maintainer_stop` 不是 `none`；`stop_source_comment_id` 指向本批里一条作者关系为 OWNER、MEMBER 或 COLLABORATOR 的评论；`stop_quote` 不为空并原样出现在这条评论里。核实通过时忽略其他字段：“有意设计”改为 `wontfix`、“不是问题”改为 `invalid`，按 profile 映射重新打标签（没有映射就不打），issue 进入 `stopped`，只发一条确认，确认里引用这段原话，方便 Maintainer 纠正误判。核实不通过时当作没有停止信号，原因记在这次运行记录的备注里。引文核对只能证明理由出自 Maintainer 的原话，这段话是否真的要求停止仍是模型的判断。
 2. 否则依次执行：`classification_change`（重新打标签）、`rerun_reproduction`（续接会话跑 Reproduction，照常核查；profile 没有可执行平台时忽略并记录）、`reply_needed`（发回复）。重跑了 Reproduction 时总会发评论报告结果，issue 按结果进入 `reported` 或 `needs-info`；没有重跑时状态不变。

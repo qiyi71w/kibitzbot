@@ -30,7 +30,7 @@ from conftest import (
 from kibitzbot.cli import main
 from kibitzbot.followup import format_comments
 from kibitzbot.harness.agy import QuotaReading
-from kibitzbot.issue import Issue, IssueComment, Reopened
+from kibitzbot.issue import ChangeKind, Issue, IssueChange, IssueComment, Reopened
 from kibitzbot.phases import Phase
 from kibitzbot.profile import WriteStage
 from kibitzbot.quota import RunType
@@ -39,6 +39,7 @@ from kibitzbot.runtime.phase_runner import (
     ARGUMENT_LIMIT,
     COMMENTS_LIMIT,
     classification_prompt,
+    follow_up_prompt,
 )
 from kibitzbot.store import Job, JobKind, JobStatus, ReviewDecision, Store
 from kibitzbot.testing.fake_github import RecordedWrite
@@ -815,6 +816,68 @@ def test_comments_never_push_the_prompt_past_one_command_line_argument(env: Env)
     assert "Not a duplicate. yyy" in again
     assert again.endswith(first[first.index("\n\n---\n\nClosest matches") :])
     assert "y\n[the rest of this comment is left out: too long]" in again
+
+
+def test_longest_body_is_cut_to_one_command_line_argument(env: Env) -> None:
+    closed_by_kibitzbot(env)
+    call = env.runner.calls[0]
+    short = classification_prompt(call.ctx, call.issue, call.profile, "")
+    body = "解" * 65_536  # GitHub's longest body, 196,608 bytes
+
+    for reopened in (None, Reopened(12, 0)):
+        issue = dataclasses.replace(call.issue, body=body, reopened=reopened)
+        prompt = classification_prompt(call.ctx, issue, call.profile, "")
+        assert len(prompt.encode()) <= ARGUMENT_LIMIT
+        tail = short[short.index("\n\n---\n\nClosest matches") :]
+        assert prompt.endswith("解\n[the rest of the body is left out: too long]" + tail)
+        assert "Earlier triage" not in prompt
+
+
+def test_body_cut_stays_within_the_argument_when_project_notes_leave_little_room(
+    env: Env,
+) -> None:
+    closed_by_kibitzbot(env)
+    call = env.runner.calls[0]
+    mark = "\n[the rest of the body is left out: too long]"
+
+    def prompt(hints: str, body: str) -> str:
+        profile = dataclasses.replace(call.profile, build_hints=hints)
+        return classification_prompt(
+            call.ctx, dataclasses.replace(call.issue, body=body), profile, ""
+        )
+
+    one = len(prompt("x", "").encode())
+    for room in (0, 1, len(mark) - 1, len(mark), len(mark) + 3):
+        hints = "x" * (1 + ARGUMENT_LIMIT - one - room)  # leaves ``room`` for the body
+        cut = prompt(hints, "解" * 65_536)
+        assert len(cut.encode()) <= ARGUMENT_LIMIT
+        assert (mark in cut) == (room >= len(mark))
+
+
+def test_long_follow_up_batch_is_cut_to_one_command_line_argument(env: Env) -> None:
+    closed_by_kibitzbot(env)
+    call = env.runner.calls[0]
+    people = (("bystander", "NONE"), (REPORTER, "NONE"), ("bystander", "NONE"), ("maint", "MEMBER"))
+    changes = tuple(
+        IssueChange(ChangeKind.COMMENT, who, association, f"log {n}\n" + "日" * 15_000, 100 + n)
+        for n, (who, association) in enumerate(people)
+    )
+    issue = dataclasses.replace(call.issue, changes=changes)
+
+    prompt = follow_up_prompt(call.ctx, issue, call.profile, "")
+    assert len(prompt.encode()) <= ARGUMENT_LIMIT
+    # The Maintainer's and the Reporter's whole, the newer bystander's cut, the oldest left out.
+    assert "[1 change(s) left out: too long]\n\n[new comment id=101" in prompt
+    for n in (1, 3):
+        assert f"log {n}\n{'日' * 15_000}\n" in prompt
+    assert "日\n[the rest of this change is left out: too long]\n\n[new comment id=103" in prompt
+    assert "log 0" not in prompt
+    assert prompt.index("log 1") < prompt.index("log 2") < prompt.index("log 3")
+
+    small = dataclasses.replace(issue, changes=(dataclasses.replace(changes[1], body="Fails."),))
+    prompt = follow_up_prompt(call.ctx, small, call.profile, "")
+    assert f"\n[new comment id=101 by {REPORTER} (NONE, Reporter)]\nFails.\n" in prompt
+    assert "left out" not in prompt
 
 
 def test_comments_fit_the_limit_exactly_or_the_first_kept_one_is_cut() -> None:
