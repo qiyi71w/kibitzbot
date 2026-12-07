@@ -8,6 +8,7 @@ positive evidence, never because a probe failed to run.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import pwd
 import subprocess
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from kibitzbot.runtime.docker import DockerError
 from kibitzbot.runtime.environment import CACHE_MOUNT
 from kibitzbot.runtime.execution import Captured
 from kibitzbot.runtime.settings import WORKDIR, WORKSPACE_CUSTOMIZATION_DIRS
@@ -77,7 +79,7 @@ GVISOR_MOUNTS = [
 
 
 class FakeHost:
-    """The run user's slice and rootless Docker daemon as the host shows them."""
+    """The run user's slice and rootless Docker daemons as the host shows them."""
 
     def __init__(self, root: Path) -> None:
         uid = os.getuid()
@@ -89,9 +91,13 @@ class FakeHost:
         self.service.mkdir(parents=True)
         self.oom_kill = 4
         self._events()
-        self._process(100, "rootlesskit", 5000)
-        self._process(120, "dockerd", 5100)
-        (self.service / "cgroup.procs").write_text("100\n120\n")
+        self.pids = {"rootlesskit": 100, "dockerd": 120, "containerd": 130}
+        for name, pid in self.pids.items():
+            self._process(pid, name, 5000 + pid)
+        self._procs()
+
+    def _procs(self) -> None:
+        (self.service / "cgroup.procs").write_text("".join(f"{p}\n" for p in self.pids.values()))
 
     def _events(self) -> None:
         (self.slice / "memory.events").write_text(
@@ -109,29 +115,49 @@ class FakeHost:
         self.oom_kill += n
         self._events()
 
-    def restart_dockerd(self) -> None:
-        self._process(140, "dockerd", 9100)
-        (self.service / "cgroup.procs").write_text("100\n140\n")
+    def restart(self, daemon: str) -> None:
+        """The same pid again with a later start time: the case only the start time tells."""
+        pid = self.pids[daemon]
+        (self.run_host.proc / str(pid) / "stat").unlink()
+        (self.run_host.proc / str(pid) / "comm").unlink()
+        self.run_host.proc.joinpath(str(pid)).rmdir()
+        self._process(pid, daemon, 9000 + pid)
+
+    def stop(self, daemon: str) -> None:
+        del self.pids[daemon]
+        self._procs()
 
 
 def ok(exit_code: int | None = 0, stdout: str = "", stderr: str = "") -> Captured:
     return Captured(exit_code, exit_code is None, stdout, stderr, 1.0)
 
 
+ANSWERS: dict[str, object] = {
+    "hog": ok(128),
+    "mounts": ok(stdout="".join(f"{p} {t}\n" for p, t in STANDARD_MOUNTS)),
+    "scan": ok(),
+}
+
+
 class FakeSandbox:
-    def __init__(self, container: dict, answers: dict, host: FakeHost) -> None:
+    def __init__(self, container: dict, backend: FakeBackend) -> None:
         self.container = container
-        self.answers = answers
-        self.host = host
+        self.backend = backend
+        self.answers = backend.answers
+        self.host = backend.host
         self.names = {"exec": "exec-1", "xproxy": "xproxy-1"}
 
     def run(self, command: str, cwd: str) -> Captured:
         if "/dev/zero" in command:
             self.host.oom_kills(self.answers.get("oom kills", 1))
-            if self.answers.get("dockerd restarts"):
-                self.host.restart_dockerd()
+            if "restarts" in self.answers:
+                self.host.restart(self.answers["restarts"])
+            if "dies" in self.answers:
+                self.host.stop(self.answers["dies"])
             if self.answers.get("hog kills the container"):
                 self.container["running"] = False
+            if self.answers.get("no new container"):
+                self.backend.broken = True
             return self.answers["hog"]
         if "mountinfo" in command:
             return self.answers["mounts"]
@@ -153,31 +179,39 @@ class FakeBackend:
         self.answers = answers
         self.host = host
         self.containers: dict[str, dict] = {}
+        self.broken = False
+        """No container starts on the daemon any more."""
         self.config = SimpleNamespace(docker=self.docker)
 
     def open_exec(self, spec) -> FakeSandbox:
+        if self.broken:
+            raise DockerError(f"container kibitz-exec-{spec.run_id} did not start")
         container = {"running": True}
         self.containers["exec-1"] = container
-        return FakeSandbox(container, self.answers, self.host)
+        return FakeSandbox(container, self)
 
     def docker(self, *args: str, check: bool = True, **_: object):
+        if args[0] == "ps":
+            if self.answers.get("docker ps hangs"):
+                raise subprocess.TimeoutExpired(["docker", *args], 600)
+            if self.answers.get("docker ps fails"):
+                return subprocess.CompletedProcess(args, 1, b"", b"Cannot connect to the daemon")
+            names = ["exec-1", "xproxy-1", *self.answers.get("other containers", [])]
+            return subprocess.CompletedProcess(args, 0, "".join(f"{n}\n" for n in names).encode())
         assert args[:3] == ("inspect", "--format", "{{.State.Running}}")
         running = self.containers[args[3]]["running"]
         return subprocess.CompletedProcess(args, 0, b"true\n" if running else b"false\n", b"")
 
     def remove(self, path: Path) -> None:
-        pass
+        if self.broken:  # the helper container that deletes it cannot start either
+            raise DockerError("docker run failed (125): cannot start the helper")
 
 
 def results(tmp_path: Path, host: FakeHost | None = None, **answers: object) -> dict[str, dict]:
-    defaults: dict[str, object] = {
-        "hog": ok(128),
-        "mounts": ok(stdout="".join(f"{p} {t}\n" for p, t in STANDARD_MOUNTS)),
-        "scan": ok(),
-    }
     host = host or FakeHost(tmp_path / "host")
-    backend = FakeBackend(tmp_path / "runs", {**defaults, **answers}, host)
-    found = n1.exec_checks(backend, "image", [], [], memory=host.run_host)
+    backend = FakeBackend(tmp_path / "runs", {**ANSWERS, **answers}, host)
+    found: list[dict] = []
+    n1.exec_checks(found, backend, "image", [], [], memory=host.run_host)
     return {r["check"]: r for r in found if r["check"] != "exec-direct-denied"}
 
 
@@ -210,7 +244,9 @@ def test_the_memory_check_reports_what_it_concluded_from(tmp_path):
     got = results(tmp_path)["exec-memory-killed"]
     assert got["ok"]
     assert (got["host_before"]["oom_kill"], got["host_after"]["oom_kill"]) == (4, 5)
-    assert got["host_before"]["dockerd"] == got["host_after"]["dockerd"]
+    assert set(got["host_before"]["daemons"]) == {"rootlesskit", "dockerd", "containerd"}
+    assert got["host_before"]["daemons"] == got["host_after"]["daemons"]
+    assert got["daemons_changed"] == []
 
 
 @pytest.mark.parametrize(
@@ -235,8 +271,18 @@ def test_a_hog_that_was_not_stopped_is_no_memory_kill(tmp_path, hog):
     assert not verdicts(tmp_path, hog=hog)["exec-memory-killed"]
 
 
-def test_a_restarted_docker_daemon_fails_the_memory_check(tmp_path):
-    assert not verdicts(tmp_path, **{"dockerd restarts": True})["exec-memory-killed"]
+@pytest.mark.parametrize("daemon", n1.DAEMONS)
+def test_a_restarted_docker_daemon_fails_the_memory_check(tmp_path, daemon):
+    got = results(tmp_path, restarts=daemon)["exec-memory-killed"]
+    assert not got["ok"]
+    assert got["daemons_changed"] == [daemon]
+
+
+@pytest.mark.parametrize("daemon", n1.DAEMONS)
+def test_a_docker_daemon_gone_after_the_hog_fails_the_memory_check(tmp_path, daemon):
+    got = results(tmp_path, dies=daemon)["exec-memory-killed"]
+    assert not got["ok"]
+    assert f"0 {daemon} processes" in got["host_after"]["error"]
 
 
 @pytest.mark.parametrize(
@@ -245,7 +291,7 @@ def test_a_restarted_docker_daemon_fails_the_memory_check(tmp_path):
         pytest.param(lambda h: (h.slice / "memory.events").unlink(), id="no memory.events"),
         pytest.param(lambda h: (h.slice / "memory.events").write_text("oom 1\n"), id="no count"),
         pytest.param(lambda h: (h.service / "cgroup.procs").unlink(), id="no docker.service"),
-        pytest.param(lambda h: (h.service / "cgroup.procs").write_text("100\n"), id="no dockerd"),
+        *(pytest.param(lambda h, d=d: h.stop(d), id=f"no {d}") for d in n1.DAEMONS),
         pytest.param(
             lambda h: setattr(h, "run_host", n1.RunHost("no-such-user-n1")), id="no run user"
         ),
@@ -257,6 +303,86 @@ def test_unreadable_host_evidence_fails_the_memory_check_with_a_reason(tmp_path,
     got = results(tmp_path, host=host)["exec-memory-killed"]
     assert not got["ok"]
     assert got["host_before"]["error"]
+
+
+@pytest.mark.parametrize(
+    ("answers", "found"),
+    [
+        pytest.param(
+            {"other containers": ["kibitz-exec-r1", "kibitz-agy-r1"]},
+            {"other_containers": ["kibitz-agy-r1", "kibitz-exec-r1"]},
+            id="a run's containers",
+        ),
+        pytest.param(
+            {"docker ps fails": True},
+            {"error": "docker ps failed (1): Cannot connect to the daemon"},
+            id="no container list",
+        ),
+    ],
+)
+def test_other_containers_on_the_daemon_fail_the_memory_check_without_the_hog(
+    tmp_path, answers, found
+):
+    host = FakeHost(tmp_path / "host")
+    got = results(tmp_path, host=host, **answers)
+    assert not got["exec-memory-killed"]["ok"]
+    assert found.items() <= got["exec-memory-killed"].items()
+    assert host.oom_kill == 4  # the hog never ran
+    assert "exec-starts-after-oom" not in got
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_an_unset_or_empty_run_user_is_the_default(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("KIBITZ_RUN_USER", raising=False)
+    else:
+        monkeypatch.setenv("KIBITZ_RUN_USER", value)
+    assert n1.run_user() == "kibitz-run"
+
+
+def run_main(tmp_path, monkeypatch, capsys, harness, **answers) -> tuple[int, list[dict], FakeHost]:
+    host = FakeHost(tmp_path / "host")
+    backend = FakeBackend(tmp_path / "runs", {**ANSWERS, **answers}, host)
+    monkeypatch.setattr(n1, "load_config", lambda path: None)
+    monkeypatch.setattr(n1, "runtime_config", lambda config: None)
+    monkeypatch.setattr(n1, "DockerBackend", lambda config: backend)
+    monkeypatch.setattr(n1, "RunHost", lambda user: host.run_host)
+    monkeypatch.setattr(n1, "harness_checks", harness)
+    code = n1.main(["--exec-image", "image", "--memory"])
+    return code, [json.loads(line) for line in capsys.readouterr().out.splitlines()], host
+
+
+def no_harness(*_: object) -> None:
+    raise DockerError("docker network failed (1): Cannot connect to the daemon")
+
+
+def test_no_new_container_after_the_hog_fails_with_the_reason_and_a_summary(
+    tmp_path, monkeypatch, capsys
+):
+    code, lines, _ = run_main(
+        tmp_path, monkeypatch, capsys, no_harness, **{"no new container": True}
+    )
+    checks = {line.get("check"): line for line in lines}
+    assert code == 1
+    assert not checks["exec-starts-after-oom"]["ok"]
+    assert "did not start" in checks["exec-starts-after-oom"]["error"]
+    assert not checks["harness-aborted"]["ok"]
+    assert "Cannot connect" in checks["harness-aborted"]["error"]
+    failed = sum(not line["ok"] for line in lines[:-1])
+    assert lines[-1] == {"summary": {"checks": len(lines) - 1, "failed": failed}}
+
+
+def test_a_hanging_container_list_fails_the_memory_check_and_still_summarizes(
+    tmp_path, monkeypatch, capsys
+):
+    code, lines, host = run_main(
+        tmp_path, monkeypatch, capsys, lambda *_: None, **{"docker ps hangs": True}
+    )
+    checks = {line.get("check"): line for line in lines}
+    assert code == 1
+    assert "timed out" in checks["exec-memory-killed"]["error"]
+    assert host.oom_kill == 4  # the hog never ran
+    assert lines[-1] == {"summary": {"checks": len(lines) - 1, "failed": 1}}
 
 
 def test_a_found_credential_fails(tmp_path):

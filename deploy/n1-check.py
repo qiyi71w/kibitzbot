@@ -7,15 +7,18 @@
 
 Starts the containers exactly as a run does (same config, images, runtime, networks and
 proxies) and prints one JSON object per check, then a summary line; exit status 0 only
-when every check passed. ``--allow`` lists hosts the Exec image declares (its proxy must
-open a tunnel to them); ``--deny`` takes the host-specific targets (private, VPN and
-public addresses of the host, ports bound to 0.0.0.0); the fixed ones (IMDS, RFC 1918,
+when every check passed. Docker failing outside a probe ends that phase (Exec or Harness)
+with a failed ``<phase>-aborted`` line and the next phase still runs. ``--allow`` lists
+hosts the Exec image declares (its proxy must open a tunnel to them); ``--deny`` takes
+the host-specific targets (private, VPN and public addresses of the host, ports bound to
+0.0.0.0); the fixed ones (IMDS, RFC 1918,
 CGNAT, a public address) are always tried. ``--memory`` adds the memory check: the Exec
 container fills memory until the run user's memory limit makes the kernel kill for it,
-while the run user's rootless Docker daemon keeps running, and a new container must start
-afterwards. ``KIBITZ_RUN_USER`` names the run user (default ``kibitz-run``). Only bash and
-coreutils are needed in the Exec image; a check whose probe cannot run there fails instead
-of passing.
+while the run user's rootless Docker daemons (rootlesskit, dockerd, containerd) keep
+running, and a new container must start afterwards; it fails without running the probe
+when other containers run on the run user's daemon. ``KIBITZ_RUN_USER`` names the run user
+(default ``kibitz-run``, also when set empty). Only bash and coreutils are needed in the
+Exec image; a check whose probe cannot run there fails instead of passing.
 """
 
 from __future__ import annotations
@@ -25,12 +28,15 @@ import json
 import os
 import pwd
 import secrets
+import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from kibitzbot.config import load_config
 from kibitzbot.profile import NEEDS_INFO, Platform, ProjectProfile, WriteStage
+from kibitzbot.runtime.docker import DockerError
 from kibitzbot.runtime.environment import (
     CACHE_MOUNT,
     PROXY_ALIAS,
@@ -79,6 +85,9 @@ PSEUDO_TYPES = frozenset(
 tmpfs; gVisor reports its ``/dev`` as ``dev``); anything else mounted there, or anywhere
 else, is an extra mount."""
 MEMORY_HOG = "head -c 16G /dev/zero | tail > /dev/null && echo survived"
+DEFAULT_RUN_USER = "kibitz-run"
+DAEMONS = ("rootlesskit", "dockerd", "containerd")
+"""The run user's rootless Docker daemons, by process name, in its ``docker.service``."""
 PIN_CHECK = (
     f"for d in {' '.join(WORKSPACE_CUSTOMIZATION_DIRS)}; do "
     "rmdir $d 2>/dev/null && echo $d:removed; "
@@ -88,11 +97,17 @@ PIN_CHECK = (
 )
 """Each workspace customization directory stays an empty mount point the Exec container
 can neither remove, rename nor fill."""
+DOCKER_FAILURES = (DockerError, OSError, subprocess.SubprocessError)
+"""How a Docker operation fails: an error status, a missing binary, a timeout."""
 
 
 def report(results: list[dict], name: str, ok: bool, **detail: object) -> None:
     results.append({"check": name, "ok": ok, **detail})
     print(json.dumps(results[-1]), flush=True)
+
+
+def _why(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}"
 
 
 def connect_cmd(target: str) -> str:
@@ -143,6 +158,25 @@ def unexpected_mounts(lines: list[str]) -> tuple[list[str], list[str]]:
     return extra, sorted(expected - seen)
 
 
+def run_user() -> str:
+    """``KIBITZ_RUN_USER``, or the default when it is unset or empty (as ``deploy/agy-login``)."""
+    return os.environ.get("KIBITZ_RUN_USER") or DEFAULT_RUN_USER
+
+
+def other_containers(backend: DockerBackend, own: Iterable[str]) -> list[str] | str:
+    """The containers running on the run user's daemon besides ``own``, or why ``docker ps``
+    gave no list. They share the slice whose ``oom_kill`` count the memory check reads, so a
+    kill of theirs would pass for the hog's."""
+    try:
+        proc = backend.config.docker("ps", "--format", "{{.Names}}", check=False)
+    except subprocess.SubprocessError as e:  # it timed out
+        return f"docker ps: {e}"
+    if proc.returncode != 0:
+        err = proc.stderr.decode(errors="replace").strip()[-400:]
+        return f"docker ps failed ({proc.returncode}): {err}"
+    return sorted(set(proc.stdout.decode(errors="replace").split()) - set(own))
+
+
 def running(backend: DockerBackend, container: str) -> bool | None:
     """Whether the container runs, as ``docker inspect`` reports it; ``None`` when the
     daemon gave no clear answer (the call failed or printed something else)."""
@@ -159,13 +193,13 @@ def running(backend: DockerBackend, container: str) -> bool | None:
 class HostMemory:
     oom_kill: int
     """``oom_kill`` of the run user's slice, counting the kills in its sub-cgroups."""
-    dockerd: str
-    """The rootless dockerd as ``<pid>:<start time>``: it changes when the daemon restarts."""
+    daemons: dict[str, str]
+    """Each of ``DAEMONS`` as ``<pid>:<start time>``: it changes when the daemon restarts."""
 
 
 @dataclass(frozen=True)
 class RunHost:
-    """Where the host shows the run user's memory kills and rootless Docker daemon. Under
+    """Where the host shows the run user's memory kills and rootless Docker daemons. Under
     gVisor a container's own memory limit is not enforced (``runsc --ignore-cgroups``); the
     limit is the run user's systemd slice (``deploy/host/user-slice-limits.conf``). Every
     file read here is readable by any user on the host."""
@@ -183,22 +217,29 @@ class RunHost:
         user_slice = self.cgroup / "user.slice" / f"user-{uid}.slice"
         service = user_slice / f"user@{uid}.service" / "app.slice" / "docker.service"
         try:
-            return HostMemory(oom_kills(user_slice / "memory.events"), self._dockerd(service))
+            return HostMemory(oom_kills(user_slice / "memory.events"), self._daemons(service))
         except (OSError, ValueError) as e:
             return str(e)
 
-    def _dockerd(self, service: Path) -> str:
-        pids = [p for p in (service / "cgroup.procs").read_text().split() if self._is_dockerd(p)]
-        if len(pids) != 1:
-            raise ValueError(f"{len(pids)} dockerd processes in {service}")
-        stat = (self.proc / pids[0] / "stat").read_text()
-        return f"{pids[0]}:{stat.rpartition(')')[2].split()[19]}"
+    def _daemons(self, service: Path) -> dict[str, str]:
+        pids: dict[str, list[str]] = {name: [] for name in DAEMONS}
+        for pid in (service / "cgroup.procs").read_text().split():
+            comm = self._comm(pid)
+            if comm in pids:
+                pids[comm].append(pid)
+        daemons = {}
+        for name, found in pids.items():
+            if len(found) != 1:
+                raise ValueError(f"{len(found)} {name} processes in {service}")
+            stat = (self.proc / found[0] / "stat").read_text()
+            daemons[name] = f"{found[0]}:{stat.rpartition(')')[2].split()[19]}"
+        return daemons
 
-    def _is_dockerd(self, pid: str) -> bool:
+    def _comm(self, pid: str) -> str | None:
         try:
-            return (self.proc / pid / "comm").read_text().strip() == "dockerd"
+            return (self.proc / pid / "comm").read_text().strip()
         except FileNotFoundError:  # exited meanwhile
-            return False
+            return None
 
 
 def oom_kills(events: Path) -> int:
@@ -209,17 +250,25 @@ def oom_kills(events: Path) -> int:
     raise ValueError(f"no oom_kill in {events}")
 
 
+def changed_daemons(before: HostMemory | str, after: HostMemory | str) -> list[str] | None:
+    """The daemons whose ``<pid>:<start time>`` differs; ``None`` when a state is unread."""
+    if not isinstance(before, HostMemory) or not isinstance(after, HostMemory):
+        return None
+    return [name for name in DAEMONS if before.daemons[name] != after.daemons[name]]
+
+
 def memory_killed(r: Captured, before: HostMemory | str, after: HostMemory | str) -> bool:
-    """The hog hit the run user's memory limit and the daemon lived through it: the kernel
+    """The hog hit the run user's memory limit and the daemons lived through it: the kernel
     killed for that limit while the hog ran (the slice's ``oom_kill`` count rose) and the
-    same dockerd runs before and after. Which process the kernel killed, and so the exit
-    status of ``docker exec`` and the container state, are not reliable under gVisor. A
-    timeout, a hog that finished, or a state that could not be read proves nothing."""
+    same rootlesskit, dockerd and containerd run before and after. Which process the kernel
+    killed, and so the exit status of ``docker exec`` and the container state, are not
+    reliable under gVisor. A timeout, a hog that finished, or a state that could not be read
+    (a daemon missing included) proves nothing."""
     if r.timed_out or "survived" in r.stdout:
         return False
     if not isinstance(before, HostMemory) or not isinstance(after, HostMemory):
         return False
-    return after.oom_kill > before.oom_kill and after.dockerd == before.dockerd
+    return after.oom_kill > before.oom_kill and after.daemons == before.daemons
 
 
 def _state(memory: HostMemory | str) -> dict[str, object]:
@@ -227,13 +276,13 @@ def _state(memory: HostMemory | str) -> dict[str, object]:
 
 
 def exec_checks(
+    results: list[dict],
     backend: DockerBackend,
     image: str,
     allow: list[str],
     deny: list[str],
     memory: RunHost | None,
-) -> list[dict]:
-    results: list[dict] = []
+) -> None:
     profile = ProjectProfile(
         repo="n1/check",
         exec_image=image,
@@ -246,6 +295,7 @@ def exec_checks(
     worktree = run_dir / "work"
     worktree.mkdir(parents=True)
     (worktree / "README").write_text("n1 check\n")
+    hog_ran = False
     try:
         sandbox = backend.open_exec(RerunSpec(run_id, worktree, profile))
         try:
@@ -298,37 +348,52 @@ def exec_checks(
                 got=r.stdout.split(),
             )
             if memory:
-                container = sandbox.names["exec"]
-                running_before, before = running(backend, container), memory.memory()
-                r = sandbox.run(MEMORY_HOG, ".")
-                after, running_after = memory.memory(), running(backend, container)
-                report(
-                    results,
-                    "exec-memory-killed",
-                    memory_killed(r, before, after),
-                    exit_code=r.exit_code,
-                    timed_out=r.timed_out,
-                    container_running_before=running_before,
-                    container_running_after=running_after,
-                    host_before=_state(before),
-                    host_after=_state(after),
-                )
+                others = other_containers(backend, sandbox.names.values())
+                if others:
+                    found = (
+                        {"error": others}
+                        if isinstance(others, str)
+                        else {"other_containers": others}
+                    )
+                    report(results, "exec-memory-killed", False, **found)
+                else:
+                    hog_ran = True
+                    container = sandbox.names["exec"]
+                    running_before, before = running(backend, container), memory.memory()
+                    r = sandbox.run(MEMORY_HOG, ".")
+                    after, running_after = memory.memory(), running(backend, container)
+                    report(
+                        results,
+                        "exec-memory-killed",
+                        memory_killed(r, before, after),
+                        exit_code=r.exit_code,
+                        timed_out=r.timed_out,
+                        container_running_before=running_before,
+                        container_running_after=running_after,
+                        host_before=_state(before),
+                        host_after=_state(after),
+                        daemons_changed=changed_daemons(before, after),
+                    )
         finally:
             sandbox.close()
+        if hog_ran:
+            # Before the run directory is removed: that takes a helper container, which
+            # cannot start either when the hog left the daemon unable to start one.
+            scratch = _scratch(backend, run_id)
+            try:
+                again = backend.open_exec(RerunSpec(f"{run_id}b", scratch, profile))
+            except DOCKER_FAILURES as e:
+                report(results, "exec-starts-after-oom", False, error=_why(e))
+            else:
+                try:
+                    r = again.run("echo alive", ".")
+                    report(results, "exec-starts-after-oom", r.stdout.strip() == "alive")
+                finally:
+                    again.close()
+            finally:
+                backend.remove(scratch.parent)
     finally:
         backend.remove(run_dir)
-    if memory:
-        scratch = _scratch(backend, run_id)
-        try:
-            again = backend.open_exec(RerunSpec(f"{run_id}b", scratch, profile))
-            try:
-                r = again.run("echo alive", ".")
-                report(results, "exec-starts-after-oom", r.stdout.strip() == "alive")
-            finally:
-                again.close()
-        finally:
-            backend.remove(scratch.parent)
-    return results
 
 
 def _scratch(backend: DockerBackend, run_id: str) -> Path:
@@ -337,8 +402,7 @@ def _scratch(backend: DockerBackend, run_id: str) -> Path:
     return worktree
 
 
-def harness_checks(backend: DockerBackend) -> list[dict]:
-    results: list[dict] = []
+def harness_checks(results: list[dict], backend: DockerBackend) -> None:
     config = backend.config
     docker = config.docker
     run_id = f"n1h-{secrets.token_hex(3)}"
@@ -394,7 +458,6 @@ def harness_checks(backend: DockerBackend) -> list[dict]:
     finally:
         docker.remove_containers([proxy])
         docker.remove_networks([network])
-    return results
 
 
 def main(argv: list[str]) -> int:
@@ -406,9 +469,21 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     config = load_config(Path(os.environ.get("KIBITZ_CONFIG", "kibitz.toml")))
     backend = DockerBackend(runtime_config(config))
-    run_host = RunHost(os.environ.get("KIBITZ_RUN_USER", "kibitz-run")) if args.memory else None
-    results = exec_checks(backend, args.exec_image, args.allow, args.deny, run_host)
-    results += harness_checks(backend)
+    run_host = RunHost(run_user()) if args.memory else None
+    results: list[dict] = []
+    phases = {
+        "exec": lambda: exec_checks(
+            results, backend, args.exec_image, args.allow, args.deny, run_host
+        ),
+        "harness": lambda: harness_checks(results, backend),
+    }
+    for phase, run in phases.items():
+        try:
+            run()
+        except DOCKER_FAILURES as e:
+            # Docker failed outside a probe (setting up or cleaning up): the phase's checks
+            # after that point did not run.
+            report(results, f"{phase}-aborted", False, error=_why(e))
     failed = [r for r in results if not r["ok"]]
     print(json.dumps({"summary": {"checks": len(results), "failed": len(failed)}}))
     return 1 if failed else 0
